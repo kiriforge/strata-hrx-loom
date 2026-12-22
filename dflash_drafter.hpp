@@ -1195,22 +1195,50 @@ struct DFlashDrafter {
     }
     if (out_gpu_us) *out_gpu_us = gu;
 
+    uint32_t K = cfg.selector_top_k;
+    uint32_t R = cfg.selector_rank;
+    h_dr_cands_buf.resize((size_t)B * K);
+    h_dr_unary_buf.resize((size_t)B * K);
+    h_dr_gates_buf.resize((size_t)B * R);
+    if (hrx_hal_buffer_download(rt, dr_cand_ids, h_dr_cands_buf.data(), h_dr_cands_buf.size() * 4ULL, err, sizeof(err)) != 0 ||
+        hrx_hal_buffer_download(rt, dr_unary_vals, h_dr_unary_buf.data(), h_dr_unary_buf.size() * 4ULL, err, sizeof(err)) != 0 ||
+        hrx_hal_buffer_download(rt, dr_gate, h_dr_gates_buf.data(), h_dr_gates_buf.size() * 4ULL, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DFLASH] download selector inputs: %s\n", err);
+      std::exit(1);
+    }
+
+    // Apply target output transforms (logit_scale + pre-softcap) strictly on the 256 Top-K values!
+    // Valid because logit_scale > 0 and tanh are strictly monotonic, so Top-K identity is exact.
+    float ls = cfg.logit_scale;
+    float cap = cfg.final_softcap;
+    for (float& u : h_dr_unary_buf) {
+      if (ls != 1.0f && ls != 0.0f) u *= ls;
+      if (cap > 0.0f && !cfg.softcap_post) {
+        u = cap * std::tanh(u / cap);
+      }
+    }
+
+    run_selector_cpu(anchor_id, h_dr_cands_buf.data(), h_dr_unary_buf.data(), h_dr_gates_buf.data(), draft_out);
+
+    // Run isolated op profiler AFTER downloading outputs so live selector buffers are never corrupted.
     if (!df_ops_profiled && draft_cmd && !draft_descs.empty()) {
       const char* ed = std::getenv("STRATA_HRX_PROFILE_DF");
       if (ed && std::string(ed) == "1") {
         df_ops_profiled = true;
         std::unordered_map<std::string, std::vector<hrx_hal_dispatch_desc_t>> groups;
         for (size_t i = 0; i < draft_descs.size(); ++i) {
-          auto dd = draft_descs[i];
-          dd.barrier_after = 0;
           std::string sym = "unknown";
-          auto sit = kernel_sym.find(dd.kernel);
+          auto sit = kernel_sym.find(draft_descs[i].kernel);
           if (sit != kernel_sym.end()) {
             sym = sit->second;
           } else {
-            auto tsit = target_eng.kernel_sym.find(dd.kernel);
+            auto tsit = target_eng.kernel_sym.find(draft_descs[i].kernel);
             if (tsit != target_eng.kernel_sym.end()) sym = tsit->second;
           }
+          // Skip KV-writing kernels so drafter KV cache is never overwritten during profiling.
+          if (sym.find("kv_write") != std::string::npos || sym.find("rope_kv") != std::string::npos) continue;
+          auto dd = draft_descs[i];
+          dd.barrier_after = 0;
           if (i < draft_items.size()) {
             for (auto* b : draft_items[i].bufs) {
               if (b == dr_logits && sym.find("gemm") != std::string::npos) {
@@ -1260,31 +1288,6 @@ struct DFlashDrafter {
         std::fflush(stdout);
       }
     }
-
-    uint32_t K = cfg.selector_top_k;
-    uint32_t R = cfg.selector_rank;
-    h_dr_cands_buf.resize((size_t)B * K);
-    h_dr_unary_buf.resize((size_t)B * K);
-    h_dr_gates_buf.resize((size_t)B * R);
-    if (hrx_hal_buffer_download(rt, dr_cand_ids, h_dr_cands_buf.data(), h_dr_cands_buf.size() * 4ULL, err, sizeof(err)) != 0 ||
-        hrx_hal_buffer_download(rt, dr_unary_vals, h_dr_unary_buf.data(), h_dr_unary_buf.size() * 4ULL, err, sizeof(err)) != 0 ||
-        hrx_hal_buffer_download(rt, dr_gate, h_dr_gates_buf.data(), h_dr_gates_buf.size() * 4ULL, err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL [DFLASH] download selector inputs: %s\n", err);
-      std::exit(1);
-    }
-
-    // Apply target output transforms (logit_scale + pre-softcap) strictly on the 256 Top-K values!
-    // Valid because logit_scale > 0 and tanh are strictly monotonic, so Top-K identity is exact.
-    float ls = cfg.logit_scale;
-    float cap = cfg.final_softcap;
-    for (float& u : h_dr_unary_buf) {
-      if (ls != 1.0f && ls != 0.0f) u *= ls;
-      if (cap > 0.0f && !cfg.softcap_post) {
-        u = cap * std::tanh(u / cap);
-      }
-    }
-
-    run_selector_cpu(anchor_id, h_dr_cands_buf.data(), h_dr_unary_buf.data(), h_dr_gates_buf.data(), draft_out);
   }
 
   void run_selector_cpu(int32_t anchor_id,

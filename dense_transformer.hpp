@@ -9,6 +9,7 @@
 
 #include "hrx_hal_runtime.h"
 #include "ggml_quant_tables_all.h"
+#include "repack_r4.hpp"
 
 #include <algorithm>
 #include <array>
@@ -950,6 +951,9 @@ struct DenseTransformerEngine {
     hrx_hal_buffer_t* wg = nullptr;
     hrx_hal_buffer_t* wu = nullptr;
     hrx_hal_buffer_t* wd = nullptr;
+    // Bitmask for in-place RP_Q4_IQ3S (136 B / 256w) repacked tensors:
+    // bit0=q, bit1=k, bit2=v, bit3=o, bit4=gate, bit5=g, bit6=u, bit7=d
+    uint8_t rp_mask = 0;
     // Host backing for LOC_STAGING (file-backed offset read or RAM cache)
     bool has_host_ram = false;
     std::vector<uint8_t> hq, hk, hv, ho, hgate, hg, hu, hd;
@@ -1017,6 +1021,7 @@ struct DenseTransformerEngine {
   struct DispatchItem {
     hrx_hal_kernel_t* kernel = nullptr;
     std::vector<hrx_hal_buffer_t*> bufs;
+    uint32_t grid_z = 0;
   };
   hrx_hal_cmdbuf_t* full_cmd = nullptr;
   std::vector<DispatchItem> full_items;
@@ -1101,6 +1106,13 @@ struct DenseTransformerEngine {
   hrx_hal_buffer_t* vf_logits = nullptr;
   hrx_hal_buffer_t* vf_out_ids = nullptr;
   hrx_hal_buffer_t* vf_meta = nullptr;
+  hrx_hal_buffer_t* vf_splitk_buf = nullptr;
+  std::unordered_map<uint64_t, hrx_hal_buffer_t*> vf_w1_meta_map;
+  struct W1MetaEntry { int32_t sk; int32_t rows; hrx_hal_buffer_t* buf; };
+  std::vector<W1MetaEntry> vf_w1_meta_list;
+  int n_r4_repacked = 0;
+  int n_r4_eligible = 0;
+  uint64_t r4_vram_bytes = 0;
   std::vector<float> vf_h_flat_buf;
   std::vector<float> vf_row_buf;
   hrx_hal_cmdbuf_t* vf_cmd = nullptr;
@@ -1272,9 +1284,18 @@ struct DenseTransformerEngine {
     list.push_back(std::move(it));
   }
 
+  void push_gz(std::vector<DispatchItem>& list, hrx_hal_kernel_t* k,
+               std::initializer_list<hrx_hal_buffer_t*> bs, uint32_t gz) {
+    DispatchItem it;
+    it.kernel = k;
+    it.bufs.assign(bs.begin(), bs.end());
+    it.grid_z = gz;
+    list.push_back(std::move(it));
+  }
+
   void emit_gemv_q8(std::vector<DispatchItem>& list, const DenseTensorDesc& ti,
                     hrx_hal_buffer_t* wb, hrx_hal_buffer_t* x_q8, hrx_hal_buffer_t* y,
-                    hrx_hal_buffer_t* x_f32) {
+                    hrx_hal_buffer_t* x_f32, bool is_rp = false) {
     uint64_t cols = ti.dims[0];
     uint64_t rows = ti.dims[1];
     std::ostringstream c;
@@ -1303,6 +1324,13 @@ struct DenseTransformerEngine {
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_iq4_xs_dp4a_lds"), {wb, b_iq4xs_pair, x_q8, y});
     } else if (ti.type == 18 || ti.type == 21 || ti.type == 22) { // IQ3_XXS, IQ3_S, IQ2_S
+      if (is_rp && ti.type == repack::kIq3sTypeId) {
+        c << "config.def @r4.rows = " << rows << " : index\n"
+          << "config.def @r4.bpr = " << (cols / 256) << " : index\n"
+          << "config.def @r4.wg = 256 : index\n";
+        push(list, get_kernel("repack_r4_ops.loom", c.str(), "gemv_rp_iq3s_dp4a"), {wb, x_q8, y});
+        return;
+      }
       hrx_hal_buffer_t* grid = nullptr;
       const char* sym = nullptr;
       if (ti.type == 18) {
@@ -1826,6 +1854,7 @@ struct DenseTransformerEngine {
                             eg.nbytes + eu.nbytes + ed.nbytes;
         drop_layer_mats(elw, (uint32_t)ev, true);
         n_layers_vram--;
+        n_tensors_vram -= (egate ? 8 : 7);
         elw.loc = LOC_STAGING;
         elw.has_host_ram = read_tensor_bytes(eq, elw.hq) && read_tensor_bytes(ek, elw.hk) &&
                            read_tensor_bytes(ev_t, elw.hv) && read_tensor_bytes(eo, elw.ho) &&
@@ -1863,6 +1892,124 @@ struct DenseTransformerEngine {
                  n_layers_vram, cfg.n_layer,
                  n_tensors_vram, n_tensors_vram + n_tensors_gtt,
                  tied_output ? "YES" : "NO");
+  }
+
+  // In-place lossless repack of VRAM-resident IQ3_S (type 21, 110 B) matrices into RP_Q4_IQ3S (136 B).
+  // Only delta (+26 B / 256w) increases net VRAM; transactionally allocates new buffer before dropping old.
+  void repack_iq_to_r4(const std::string& mode, FILE* gguf_fp, uint64_t data_offset, FILE* log_fp) {
+    if (mode == "0" || mode == "off") return;
+    if (!gguf_fp || n_layers_gtt > 0 || n_layers_staging > 0) return;
+    if (hrx_hal_runtime_is_gfx12(rt) == 0) return;
+    double t0 = now_ms();
+    struct Cand {
+      LayerWeights* lw;
+      uint8_t bit;
+      const DenseTensorDesc* desc;
+      hrx_hal_buffer_t** slot;
+      size_t n_blocks;
+      uint64_t orig_bytes;
+      uint64_t rp_bytes;
+      uint64_t delta_bytes;
+    };
+    std::vector<Cand> cands;
+    auto maybe_add = [&](LayerWeights& lw, uint8_t bit, const DenseTensorDesc& td, hrx_hal_buffer_t** slot) {
+      if (!slot || !(*slot) || (lw.rp_mask & bit) != 0) return;
+      if (td.type != repack::kIq3sTypeId) return;
+      if (td.dims.size() < 2 || (td.dims[0] % 256) != 0) return;
+      size_t nblk = ((size_t)td.dims[0] / 256ULL) * (size_t)td.dims[1];
+      uint64_t rpb = (uint64_t)nblk * repack::kIq3sRpBlockBytes;
+      uint64_t origb = (uint64_t)nblk * repack::kIq3sSrcBlockBytes;
+      cands.push_back({&lw, bit, &td, slot, nblk, origb, rpb, rpb - origb});
+    };
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      auto& lw = layers[l];
+      if (lw.loc != LOC_VRAM) continue;
+      std::string pfx = "blk." + std::to_string(l) + ".";
+      maybe_add(lw, 1u << 0, tmeta.at(pfx + "attn_q.weight"), &lw.wq);
+      maybe_add(lw, 1u << 1, tmeta.at(pfx + "attn_k.weight"), &lw.wk);
+      maybe_add(lw, 1u << 2, tmeta.at(pfx + "attn_v.weight"), &lw.wv);
+      maybe_add(lw, 1u << 3, tmeta.at(pfx + "attn_output.weight"), &lw.wo);
+      if (has_attn_gate && lw.wgate) maybe_add(lw, 1u << 4, tmeta.at(pfx + "attn_gate.weight"), &lw.wgate);
+      maybe_add(lw, 1u << 5, tmeta.at(pfx + "ffn_gate.weight"), &lw.wg);
+      maybe_add(lw, 1u << 6, tmeta.at(pfx + "ffn_up.weight"), &lw.wu);
+      maybe_add(lw, 1u << 7, tmeta.at(pfx + "ffn_down.weight"), &lw.wd);
+    }
+    n_r4_eligible = (int)cands.size();
+    if (cands.empty()) return;
+
+    // Largest tensors first (ffn_gate/up/down -> attn_q/o -> others).
+    std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+      return a.desc->nbytes > b.desc->nbytes;
+    });
+
+    // Budget strictly against vram_budget_bytes (Windows PAL raw free may ignore other-process VRAM)
+    // and cap net delta bytes to prevent WDDM page-outs while keeping prefill_chunk=512 intact.
+    int pf_hint = (prefill_chunk > 0) ? std::max(prefill_chunk, 512) : 512;
+    uint64_t pf_ws = estimate_pf_workspace_bytes(cfg.n_embd, cfg.q_dim, cfg.kv_dim, cfg.n_ff, pf_hint);
+    uint64_t margin = pf_ws + (1024ULL * 1024ULL * 1024ULL);
+    uint64_t avail = (vram_budget_bytes > resident_vram_bytes + margin)
+                         ? (vram_budget_bytes - resident_vram_bytes - margin)
+                         : 0ULL;
+    uint64_t q_tot = 0, q_free = 0;
+    char q_err[128] = {};
+    if (hrx_hal_query_vram_info(rt, &q_tot, &q_free, q_err, sizeof(q_err)) == 0 && q_free > 0) {
+      uint64_t live_avail = (q_free > margin) ? (q_free - margin) : 0ULL;
+      avail = std::min(avail, live_avail);
+    }
+    uint64_t max_delta_cap = (mode == "1") ? (1024ULL * 1024ULL * 1024ULL) : (384ULL * 1024ULL * 1024ULL);
+    if (const char* ecap = std::getenv("STRATA_HRX_REPACK_MAX_MIB")) {
+      int mib = std::atoi(ecap);
+      if (mib >= 0) max_delta_cap = (uint64_t)mib * 1024ULL * 1024ULL;
+    }
+    avail = std::min(avail, max_delta_cap);
+
+    std::vector<uint8_t> raw_buf, rp_buf;
+    char err[512] = {};
+    for (const auto& c : cands) {
+      if (c.delta_bytes > avail) continue;
+      if (resident_vram_bytes + c.delta_bytes + pf_ws > vram_budget_bytes) continue;
+      // Ensure transient allocation (new + old briefly live) fits safely; otherwise skip gracefully.
+      hrx_hal_buffer_t* nb = alloc_vram((size_t)c.rp_bytes, false, /*allow_fail=*/true);
+      if (!nb) break;
+      raw_buf.resize((size_t)c.desc->nbytes);
+      uint64_t fpos = data_offset + c.desc->offset;
+      if (dt_fseek64(gguf_fp, (int64_t)fpos, SEEK_SET) != 0 ||
+          std::fread(raw_buf.data(), 1, (size_t)c.desc->nbytes, gguf_fp) != (size_t)c.desc->nbytes) {
+        drop_buf(nb, (size_t)c.rp_bytes, true);
+        break;
+      }
+      if (!repack::repack_iq3s_to_rp136_parallel(raw_buf.data(), c.n_blocks, rp_buf)) {
+        drop_buf(nb, (size_t)c.rp_bytes, true);
+        continue;
+      }
+      const size_t kChunk = 64ULL * 1024ULL * 1024ULL;
+      size_t off = 0, rem = rp_buf.size();
+      bool up_ok = true;
+      while (rem > 0) {
+        size_t n = std::min(rem, kChunk);
+        if (hrx_hal_buffer_upload_slice(rt, nb, off, rp_buf.data() + off, n, err, sizeof(err)) != 0) {
+          up_ok = false;
+          break;
+        }
+        off += n; rem -= n;
+      }
+      if (!up_ok) {
+        drop_buf(nb, (size_t)c.rp_bytes, true);
+        break;
+      }
+      hrx_hal_buffer_t* old_b = *(c.slot);
+      *(c.slot) = nb;
+      c.lw->rp_mask |= c.bit;
+      drop_buf(old_b, (size_t)c.orig_bytes, true);
+      avail -= c.delta_bytes;
+      r4_vram_bytes += c.delta_bytes;
+      n_r4_repacked++;
+    }
+    if (log_fp) {
+      std::fprintf(log_fp, "[REPACK-R4] mode=%s fmt=RP_Q4_IQ3S(136B) repacked=%d/%d (+%.3f GiB delta, %.0f ms)\n",
+                   mode.c_str(), n_r4_repacked, n_r4_eligible,
+                   r4_vram_bytes / (1024.0 * 1024.0 * 1024.0), now_ms() - t0);
+    }
   }
 
   static double now_ms() {
@@ -1999,17 +2146,17 @@ struct DenseTransformerEngine {
       push(list, k_norm_q8, {b_x, lw.attn_norm, b_xn, b_q8_embd, b_params_norm});
     }
     // 2. Q / K / V (/ optional attn_gate) projections (+ optional QKV biases for Qwen2/Qwen2.5)
-    emit_gemv_q8(list, tmeta.at(pfx + "attn_q.weight"), wq, b_q8_embd, b_q, b_xn);
+    emit_gemv_q8(list, tmeta.at(pfx + "attn_q.weight"), wq, b_q8_embd, b_q, b_xn, (wq == lw.wq) && ((lw.rp_mask & (1u << 0)) != 0));
     if (lw.bq) {
       std::string bc = "config.def @dt.bias_len = " + std::to_string(cfg.q_dim) + " : index\n";
       push(list, get_kernel("dense_transformer_ops.loom", bc, "dt_add_bias_f32"), {b_q, lw.bq});
     }
-    emit_gemv_q8(list, tmeta.at(pfx + "attn_k.weight"), wk, b_q8_embd, b_k, b_xn);
+    emit_gemv_q8(list, tmeta.at(pfx + "attn_k.weight"), wk, b_q8_embd, b_k, b_xn, (wk == lw.wk) && ((lw.rp_mask & (1u << 1)) != 0));
     if (lw.bk) {
       std::string bc = "config.def @dt.bias_len = " + std::to_string(cfg.kv_dim) + " : index\n";
       push(list, get_kernel("dense_transformer_ops.loom", bc, "dt_add_bias_f32"), {b_k, lw.bk});
     }
-    emit_gemv_q8(list, tmeta.at(pfx + "attn_v.weight"), wv, b_q8_embd, b_v, b_xn);
+    emit_gemv_q8(list, tmeta.at(pfx + "attn_v.weight"), wv, b_q8_embd, b_v, b_xn, (wv == lw.wv) && ((lw.rp_mask & (1u << 2)) != 0));
     if (lw.bv) {
       std::string bc = "config.def @dt.bias_len = " + std::to_string(cfg.kv_dim) + " : index\n";
       push(list, get_kernel("dense_transformer_ops.loom", bc, "dt_add_bias_f32"), {b_v, lw.bv});
@@ -2023,7 +2170,7 @@ struct DenseTransformerEngine {
     push(list, k_qknorm_rope, {b_q, b_k, b_v, qn, kn, cs_buf, lw.kcache, lw.vcache, b_pos,
                                layer_qk_flags5[l]});
     if (wgate) {
-      emit_gemv_q8(list, tmeta.at(pfx + "attn_gate.weight"), wgate, b_q8_embd, b_attn_gate, b_xn);
+      emit_gemv_q8(list, tmeta.at(pfx + "attn_gate.weight"), wgate, b_q8_embd, b_attn_gate, b_xn, (wgate == lw.wgate) && ((lw.rp_mask & (1u << 4)) != 0));
     }
     // 4. GQA Decode Attention (Global or SWA, KV ring + F32/F16/Q8_0)
     push(list, k_gqa, {b_q, lw.kcache, lw.vcache, b_attn_out, b_pos, layer_attn_params4[l]});
@@ -2034,7 +2181,7 @@ struct DenseTransformerEngine {
     } else {
       push(list, k_q_qdim, {b_attn_out, b_q8_qdim});
     }
-    emit_gemv_q8(list, tmeta.at(pfx + "attn_output.weight"), wo, b_q8_qdim, b_proj_out, b_attn_out);
+    emit_gemv_q8(list, tmeta.at(pfx + "attn_output.weight"), wo, b_q8_qdim, b_proj_out, b_attn_out, (wo == lw.wo) && ((lw.rp_mask & (1u << 3)) != 0));
     // 6+7. Residual (+ optional fused Post-Attn RMSNorm + Pre-FFN RMSNorm + Q8_1)
     if (can_fuse_post_pre_decode_attn(l)) {
       push(list, get_kernel("dense_transformer_ops.loom", dc, "dt_fused_postnorm_res_prenorm_q8_1"),
@@ -2048,10 +2195,10 @@ struct DenseTransformerEngine {
       push(list, k_norm_q8, {b_x, lw.ffn_norm, b_xn, b_q8_embd, b_params_norm});
     }
     // 8. FFN gate & up -> GeGLU/SwiGLU + Q8_1 -> down
-    emit_gemv_q8(list, tmeta.at(pfx + "ffn_gate.weight"), wg, b_q8_embd, b_ff_gate, b_xn);
-    emit_gemv_q8(list, tmeta.at(pfx + "ffn_up.weight"), wu, b_q8_embd, b_ff_up, b_xn);
+    emit_gemv_q8(list, tmeta.at(pfx + "ffn_gate.weight"), wg, b_q8_embd, b_ff_gate, b_xn, (wg == lw.wg) && ((lw.rp_mask & (1u << 5)) != 0));
+    emit_gemv_q8(list, tmeta.at(pfx + "ffn_up.weight"), wu, b_q8_embd, b_ff_up, b_xn, (wu == lw.wu) && ((lw.rp_mask & (1u << 6)) != 0));
     push(list, k_act_q8, {b_ff_gate, b_ff_up, b_q8_ff});
-    emit_gemv_q8(list, tmeta.at(pfx + "ffn_down.weight"), wd, b_q8_ff, b_proj_out, b_ff_gate);
+    emit_gemv_q8(list, tmeta.at(pfx + "ffn_down.weight"), wd, b_q8_ff, b_proj_out, b_ff_gate, (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0));
     // 9. Residual (+ optional fused Post-FFN RMSNorm + next layer Pre-Attn RMSNorm + Q8_1)
     if (can_fuse_post_pre_decode_ffn(l)) {
       push(list, get_kernel("dense_transformer_ops.loom", dc, "dt_fused_postnorm_res_prenorm_q8_1"),
@@ -2082,7 +2229,7 @@ struct DenseTransformerEngine {
   hrx_hal_cmdbuf_t* compile_decode_minbar(std::vector<DispatchItem>& items, std::vector<hrx_hal_dispatch_desc_t>& descs, const char* label, FILE* log_fp) {
     descs.resize(items.size());
     for (size_t i = 0; i < items.size(); ++i) {
-      descs[i] = {items[i].kernel, items[i].bufs.data(), items[i].bufs.size(), 0, 0, 0, 0};
+      descs[i] = {items[i].kernel, items[i].bufs.data(), items[i].bufs.size(), 0, 0, items[i].grid_z, 0};
     }
     std::unordered_set<hrx_hal_buffer_t*> mut_bufs;
     auto add_mut = [&](hrx_hal_buffer_t* b) { if (b) mut_bufs.insert(b); };
@@ -2154,7 +2301,7 @@ struct DenseTransformerEngine {
   hrx_hal_cmdbuf_t* compile_list(std::vector<DispatchItem>& items, std::vector<hrx_hal_dispatch_desc_t>& descs, const char* label, FILE* log_fp) {
     descs.resize(items.size());
     for (size_t i = 0; i < items.size(); ++i) {
-      descs[i] = {items[i].kernel, items[i].bufs.data(), items[i].bufs.size(), 0, 0, 0, 1};
+      descs[i] = {items[i].kernel, items[i].bufs.data(), items[i].bufs.size(), 0, 0, items[i].grid_z, 1};
     }
     double rec_us = 0.0;
     char err[512] = {};
@@ -2404,6 +2551,9 @@ struct DenseTransformerEngine {
     bool force_i8 = false;
     hrx_hal_buffer_t* df_feats_f16 = nullptr;
     const std::vector<hrx_hal_buffer_t*>* df_pack_meta = nullptr;
+    bool allow_w1 = false;
+    hrx_hal_buffer_t* splitk_buf = nullptr;
+    const std::function<hrx_hal_buffer_t*(int, uint64_t)>* w1_meta_fn = nullptr;
   };
 
   static bool is_dp4a_gemm16_type(uint32_t t) {
@@ -2620,13 +2770,101 @@ struct DenseTransformerEngine {
     return select_wmma_16xn_suffix_for_req(default_wmma_16xn(), type, cols, rows, m_cap, use_wmma_16x16_opt());
   }
 
+  static bool use_wmma_16x16_w1() {
+    if (const char* e = std::getenv("STRATA_HRX_WMMA_16X16_W1")) {
+      if (std::string(e) == "0") return false;
+      if (std::string(e) == "1") return true;
+    }
+    return false; // default OFF: 16x16_opt (38.13 ms/rd) beats w1 Split-K (48.27 ms/rd)
+  }
+
+  static bool is_w1_type(uint32_t type) {
+    return type == 12 || type == 13 || type == 18 || type == 21 || type == 22 || type == 30;
+  }
+
+  static int select_w1_split_k(uint64_t rows, uint64_t cols, int m_cap) {
+    if (m_cap != 16 || (rows % 16) != 0 || rows > 6656) return 1;
+    uint64_t bpr = std::max<uint64_t>(1, cols / 256);
+    int sk = (rows <= 512) ? 8 : 4;
+    if (const char* e = std::getenv("STRATA_HRX_W1_SPLIT_K")) {
+      int v = std::atoi(e);
+      if (v == 1 || v == 2 || v == 4 || v == 8) sk = v;
+    }
+    while (sk > 1 && (bpr / (uint64_t)sk) < 2) sk >>= 1;
+    return sk;
+  }
+
   void emit_pf_wmma_gemm_for_m(std::vector<DispatchItem>& list, const DenseTensorDesc& ti,
                                hrx_hal_buffer_t* wb, hrx_hal_buffer_t* x_f16, hrx_hal_buffer_t* y_f32,
-                               hrx_hal_buffer_t* meta_buf, int m_cap) {
+                               hrx_hal_buffer_t* meta_buf, int m_cap,
+                               bool is_rp = false,
+                               bool allow_w1 = false,
+                               hrx_hal_buffer_t* splitk_buf = nullptr,
+                               const std::function<hrx_hal_buffer_t*(int, uint64_t)>* w1_meta_fn = nullptr) {
     uint64_t cols = ti.dims[0];
     uint64_t rows = ti.dims[1];
     uint64_t bpr32 = std::max<uint64_t>(1, cols / 32);
     uint64_t bpr256 = std::max<uint64_t>(1, cols / 256);
+    // Only dispatch w1 when Split-K > 1 and rows <= 6656; large N keeps fast 16x16_opt (wg=256).
+    int sk = (allow_w1 && use_wmma_16x16_w1() && splitk_buf && w1_meta_fn && m_cap == 16 &&
+              rows >= 16 && rows <= 6656 && (cols % 256) == 0 && (is_rp || is_w1_type(ti.type)))
+                 ? select_w1_split_k(rows, cols, m_cap)
+                 : 1;
+    if (sk > 1) {
+      hrx_hal_buffer_t* wm = (*w1_meta_fn)(sk, rows);
+      std::ostringstream c;
+      c << "config.def @wd.rows = " << rows << " : index\n"
+        << "config.def @wd.cols = " << cols << " : index\n"
+        << "config.def @wd.bpr32 = " << bpr32 << " : index\n"
+        << "config.def @wd.bpr256 = " << bpr256 << " : index\n"
+        << "config.def @wd.max_m = " << m_cap << " : index\n"
+        << "config.def @wd.wg = 256 : index\n"
+        << "config.def @wd.split_k = " << sk << " : index\n";
+      if (is_rp && ti.type == repack::kIq3sTypeId) {
+        push_gz(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), "wmma_gemm_rp_iq3s_16x16_w1"),
+                {wb, x_f16, splitk_buf, wm}, (uint32_t)sk);
+      } else if (ti.type == 12) {
+        push_gz(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), "wmma_gemm_q4_k_16x16_w1"),
+                {wb, x_f16, splitk_buf, wm}, (uint32_t)sk);
+      } else if (ti.type == 13) {
+        push_gz(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), "wmma_gemm_q5_k_16x16_w1"),
+                {wb, x_f16, splitk_buf, wm}, (uint32_t)sk);
+      } else if (ti.type == 30) {
+        push_gz(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), "wmma_gemm_bf16_16x16_w1"),
+                {wb, x_f16, splitk_buf, wm}, (uint32_t)sk);
+      } else if (ti.type == 18) {
+        if (!b_iq3xxs_grid) b_iq3xxs_grid = upload_new_vram(kIq3xxsGridU32, sizeof(kIq3xxsGridU32));
+        push_gz(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), "wmma_gemm_iq3_xxs_16x16_w1"),
+                {wb, b_iq3xxs_grid, x_f16, splitk_buf, wm}, (uint32_t)sk);
+      } else if (ti.type == 21) {
+        if (!b_iq3s_grid) b_iq3s_grid = upload_new_vram(kIq3sGridU32, sizeof(kIq3sGridU32));
+        push_gz(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), "wmma_gemm_iq3_s_16x16_w1"),
+                {wb, b_iq3s_grid, x_f16, splitk_buf, wm}, (uint32_t)sk);
+      } else if (ti.type == 22) {
+        if (!b_iq2s_grid) b_iq2s_grid = upload_new_vram(kIq2sGridU32, sizeof(kIq2sGridU32));
+        push_gz(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), "wmma_gemm_iq2_s_16x16_w1"),
+                {wb, b_iq2s_grid, x_f16, splitk_buf, wm}, (uint32_t)sk);
+      }
+      push(list, get_kernel("prefill_dense_ops.loom", base_pd_cfg_for_m(m_cap, (uint32_t)rows), "pd_splitk_reduce_f32"),
+           {splitk_buf, y_f32, wm});
+      return;
+    }
+    if (is_rp && ti.type == repack::kIq3sTypeId) {
+      uint64_t m_tiles128 = ((uint64_t)m_cap + 127) / 128;
+      uint64_t n_tiles128 = (rows + 127) / 128;
+      const char* rp_suf = (m_cap <= 32) ? "_16x16_opt"
+                         : ((m_cap >= 128 && rows >= 128 && (m_tiles128 * n_tiles128) >= 128) ? "_128x128" : "_64x64");
+      std::ostringstream c;
+      c << "config.def @wd.rows = " << rows << " : index\n"
+        << "config.def @wd.cols = " << cols << " : index\n"
+        << "config.def @wd.bpr32 = " << bpr32 << " : index\n"
+        << "config.def @wd.bpr256 = " << bpr256 << " : index\n"
+        << "config.def @wd.max_m = " << m_cap << " : index\n"
+        << "config.def @wd.wg = 256 : index\n";
+      push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), std::string("wmma_gemm_rp_iq3s") + rp_suf),
+           {wb, x_f16, y_f32, meta_buf});
+      return;
+    }
     uint64_t m_tiles128 = ((uint64_t)m_cap + 127) / 128;
     uint64_t n_tiles128 = (rows + 127) / 128;
     const char* suf16 = (m_cap <= 32) ? resolve_wmma_16xn_suffix(ti.type, cols, rows, m_cap) : nullptr;
@@ -2908,14 +3146,14 @@ struct DenseTransformerEngine {
       if (!prev_fused_prenorm) {
         push(list, k_norm_f16, {s.x, lw.attn_norm, s.x_f16, b_params_norm, s.meta});
       }
-      emit_pf_wmma_gemm_for_m(list, tq, wq, s.x_f16, s.q, s.meta, s.max_m);
+      emit_pf_wmma_gemm_for_m(list, tq, wq, s.x_f16, s.q, s.meta, s.max_m, (wq == lw.wq) && ((lw.rp_mask & (1u << 0)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       if (lw.bq) push(list, get_kernel("prefill_dense_ops.loom", base_pd_cfg_for_m(s.max_m, cfg.q_dim), "pd_add_bias_batch"), {s.q, lw.bq, s.meta});
-      emit_pf_wmma_gemm_for_m(list, tk, wk, s.x_f16, s.k, s.meta, s.max_m);
+      emit_pf_wmma_gemm_for_m(list, tk, wk, s.x_f16, s.k, s.meta, s.max_m, (wk == lw.wk) && ((lw.rp_mask & (1u << 1)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       if (lw.bk) push(list, get_kernel("prefill_dense_ops.loom", base_pd_cfg_for_m(s.max_m, cfg.kv_dim), "pd_add_bias_batch"), {s.k, lw.bk, s.meta});
-      emit_pf_wmma_gemm_for_m(list, tv, wv, s.x_f16, s.v, s.meta, s.max_m);
+      emit_pf_wmma_gemm_for_m(list, tv, wv, s.x_f16, s.v, s.meta, s.max_m, (wv == lw.wv) && ((lw.rp_mask & (1u << 2)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       if (lw.bv) push(list, get_kernel("prefill_dense_ops.loom", base_pd_cfg_for_m(s.max_m, cfg.kv_dim), "pd_add_bias_batch"), {s.v, lw.bv, s.meta});
       if (wgate) {
-        emit_pf_wmma_gemm_for_m(list, tmeta.at(pfx + "attn_gate.weight"), wgate, s.x_f16, s.attn_gate, s.meta, s.max_m);
+        emit_pf_wmma_gemm_for_m(list, tmeta.at(pfx + "attn_gate.weight"), wgate, s.x_f16, s.attn_gate, s.meta, s.max_m, (wgate == lw.wgate) && ((lw.rp_mask & (1u << 4)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       }
       bool has_qk = (lw.q_norm != nullptr && lw.k_norm != nullptr);
       hrx_hal_buffer_t* qn = has_qk ? lw.q_norm : lw.attn_norm;
@@ -2947,17 +3185,17 @@ struct DenseTransformerEngine {
         push(list, get_kernel("prefill_dense_ops.loom", pc, "pd_apply_attn_gate_f16_batch"),
              {s.qdim_f16, s.attn_gate, s.meta});
       }
-      emit_pf_wmma_gemm_for_m(list, to, wo, s.qdim_f16, s.proj_out, s.meta, s.max_m);
+      emit_pf_wmma_gemm_for_m(list, to, wo, s.qdim_f16, s.proj_out, s.meta, s.max_m, (wo == lw.wo) && ((lw.rp_mask & (1u << 3)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       if (lw.post_attn_norm) {
         push(list, k_post_res_pre_f16, {s.x, s.proj_out, lw.post_attn_norm, lw.ffn_norm, s.x_f16, b_params_post_pre_norm, s.meta});
       } else {
         push(list, k_res_add, {s.x, s.proj_out, s.meta});
         push(list, k_norm_f16, {s.x, lw.ffn_norm, s.x_f16, b_params_norm, s.meta});
       }
-      emit_pf_wmma_gemm_for_m(list, tg, wg, s.x_f16, s.ff_gate, s.meta, s.max_m);
-      emit_pf_wmma_gemm_for_m(list, tu, wu, s.x_f16, s.ff_up, s.meta, s.max_m);
+      emit_pf_wmma_gemm_for_m(list, tg, wg, s.x_f16, s.ff_gate, s.meta, s.max_m, (wg == lw.wg) && ((lw.rp_mask & (1u << 5)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+      emit_pf_wmma_gemm_for_m(list, tu, wu, s.x_f16, s.ff_up, s.meta, s.max_m, (wu == lw.wu) && ((lw.rp_mask & (1u << 6)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       push(list, k_act_f16, {s.ff_gate, s.ff_up, s.ff_f16, s.meta});
-      emit_pf_wmma_gemm_for_m(list, td, wd, s.ff_f16, s.proj_out, s.meta, s.max_m);
+      emit_pf_wmma_gemm_for_m(list, td, wd, s.ff_f16, s.proj_out, s.meta, s.max_m, (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       if (next_fuse_prenorm) {
         push(list, k_post_res_pre_f16, {s.x, s.proj_out, lw.post_ffn_norm, layers[l + 1].attn_norm, s.x_f16, b_params_post_pre_norm, s.meta});
       } else if (lw.post_ffn_norm) {
@@ -3096,7 +3334,7 @@ struct DenseTransformerEngine {
                                       const char* label, FILE* log_fp, int m_cap_log = -1) {
     descs.resize(items.size());
     for (size_t i = 0; i < items.size(); ++i) {
-      descs[i] = {items[i].kernel, items[i].bufs.data(), items[i].bufs.size(), 0, 0, 0, 0};
+      descs[i] = {items[i].kernel, items[i].bufs.data(), items[i].bufs.size(), 0, 0, items[i].grid_z, 0};
     }
     std::unordered_set<hrx_hal_buffer_t*> mut_bufs;
     auto add_mut = [&](hrx_hal_buffer_t* b) { if (b) mut_bufs.insert(b); };
@@ -3108,7 +3346,7 @@ struct DenseTransformerEngine {
     add_mut(vf_attn_out); add_mut(vf_x_f16); add_mut(vf_q); add_mut(vf_k); add_mut(vf_v);
     add_mut(vf_attn_gate); add_mut(vf_qdim_f16); add_mut(vf_proj_out);
     add_mut(vf_ff_gate); add_mut(vf_ff_up); add_mut(vf_ff_f16);
-    add_mut(vf_logits); add_mut(vf_out_ids);
+    add_mut(vf_logits); add_mut(vf_out_ids); add_mut(vf_splitk_buf);
     add_mut(b_x);
     for (const auto& lw : layers) { add_mut(lw.kcache); add_mut(lw.vcache); }
     auto is_mut = [&](hrx_hal_buffer_t* b) { return mut_bufs.find(b) != mut_bufs.end(); };
@@ -3117,6 +3355,7 @@ struct DenseTransformerEngine {
       if (sym == "pd_rmsnorm_f16_batch") return {it.bufs[2]};
       if (sym == "pd_rmsnorm_q8_1_batch") return {it.bufs[2], it.bufs[3]};
       if (sym == "pd_add_bias_batch") return {it.bufs[0]};
+      if (sym == "pd_splitk_reduce_f32") return {it.bufs[1]};
       if (sym == "pd_qknorm_rope_kv_write_batch" || sym == "pd_qknorm_rope_kv_write_batch_f32_ring" ||
           sym == "pd_qknorm_rope_kv_write_batch_f16" || sym == "pd_qknorm_rope_kv_write_batch_q8_0")
         return {it.bufs[0], it.bufs[1], it.bufs[6], it.bufs[7]};
@@ -3255,6 +3494,20 @@ struct DenseTransformerEngine {
     vf_logits = alloc_vram((size_t)M * (size_t)cfg.vocab_size * 4ULL, false);
     vf_out_ids = alloc_vram((size_t)M * 4ULL, false);
     vf_meta = alloc_vram(4 * 4, true);
+    bool vf_w1 = (!vf_use_dp4a && !vf_use_i8 && use_wmma_16x16_w1() && M == 16 && hrx_hal_runtime_is_gfx12(rt) != 0);
+    if (vf_w1) {
+      vf_splitk_buf = alloc_vram(8ULL * (size_t)M * 6656ULL * 4ULL, false);
+    }
+    std::function<hrx_hal_buffer_t*(int, uint64_t)> get_vf_w1_meta = [&](int sk, uint64_t rows) -> hrx_hal_buffer_t* {
+      uint64_t key = ((uint64_t)(uint32_t)sk << 32) | (rows & 0xFFFFFFFFULL);
+      auto it = vf_w1_meta_map.find(key);
+      if (it != vf_w1_meta_map.end()) return it->second;
+      int32_t init_m[4] = {M, sk, (int32_t)rows, M};
+      hrx_hal_buffer_t* b = upload_new_vram(init_m, sizeof(init_m));
+      vf_w1_meta_map[key] = b;
+      vf_w1_meta_list.push_back({sk, (int32_t)rows, b});
+      return b;
+    };
 
     df_ver_feats_f16 = alloc_vram((size_t)M * n_taps * (size_t)cfg.n_embd * 2ULL, false);
     df_pack_meta_ver.resize(n_taps, nullptr);
@@ -3274,6 +3527,9 @@ struct DenseTransformerEngine {
     vs.meta = vf_meta; vs.max_m = M;
     vs.force_dp4a = vf_use_dp4a;
     vs.force_i8 = vf_use_i8;
+    vs.allow_w1 = vf_w1;
+    vs.splitk_buf = vf_splitk_buf;
+    vs.w1_meta_fn = vf_w1 ? &get_vf_w1_meta : nullptr;
     vs.df_feats_f16 = df_ver_feats_f16; vs.df_pack_meta = &df_pack_meta_ver;
 
     auto emit_vf_head = [&](std::vector<DispatchItem>& list) {
@@ -3289,7 +3545,8 @@ struct DenseTransformerEngine {
       } else {
         push(list, get_kernel("prefill_dense_ops.loom", base_pd_cfg_for_m(M), "pd_rmsnorm_f16_batch"),
              {vf_x, b_output_norm, vf_x_f16, b_params_norm, vf_meta});
-        emit_pf_wmma_gemm_for_m(list, lmt, b_lm_head, vf_x_f16, vf_logits, vf_meta, M);
+        emit_pf_wmma_gemm_for_m(list, lmt, b_lm_head, vf_x_f16, vf_logits, vf_meta, M,
+                                false, vf_w1, vf_splitk_buf, vf_w1 ? &get_vf_w1_meta : nullptr);
       }
       // Note: logit_scale (>0) and tanh softcap are strictly monotonic, so argmax is invariant!
       push(list, get_kernel("dflash_ops.loom", base_df_cfg(M), "df_argmax_rows"),
@@ -3361,6 +3618,10 @@ struct DenseTransformerEngine {
       std::fprintf(stderr, "FATAL [DT-VF] upload vf_meta: %s\n", err);
       std::exit(1);
     }
+    for (const auto& we : vf_w1_meta_list) {
+      int32_t wm[4] = {m_actual, we.sk, we.rows, df_block_size};
+      hrx_hal_buffer_upload(rt, we.buf, wm, sizeof(wm), err, sizeof(err));
+    }
     int32_t n_taps = (int32_t)df_target_layers.size();
     for (int32_t i = 0; i < n_taps; ++i) {
       int32_t pm[4] = {m_actual, i, n_taps, 0};
@@ -3411,15 +3672,25 @@ struct DenseTransformerEngine {
     }
     if (out_gpu_us) *out_gpu_us = gpu_us;
 
+    out_preds.resize((size_t)df_block_size);
+    if (hrx_hal_buffer_download(rt, vf_out_ids, out_preds.data(), (size_t)df_block_size * 4ULL, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT-VF] download vf_out_ids: %s\n", err);
+      std::exit(1);
+    }
+    out_preds.resize((size_t)m_actual);
+
     if (!vf_ops_profiled && vf_cmd && !vf_descs.empty()) {
       const char* ev = std::getenv("STRATA_HRX_PROFILE_VF");
       if (ev && std::string(ev) == "1") {
         vf_ops_profiled = true;
         std::unordered_map<std::string, std::vector<hrx_hal_dispatch_desc_t>> groups;
         for (const auto& d : vf_descs) {
+          std::string sym = kernel_sym[d.kernel];
+          // Skip KV-writing kernels to avoid corrupting live KV cache with stale vf_x activations.
+          if (sym.find("kv_write") != std::string::npos) continue;
           auto dd = d;
           dd.barrier_after = 0;
-          groups[kernel_sym[d.kernel]].push_back(dd);
+          groups[sym].push_back(dd);
         }
         struct Row { std::string sym; size_t cnt; double p50_ms; double min_ms; };
         std::vector<Row> rows;
@@ -3442,7 +3713,7 @@ struct DenseTransformerEngine {
         std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.p50_ms > b.p50_ms; });
         double sum_ms = 0.0;
         for (const auto& r : rows) sum_ms += r.p50_ms;
-        std::printf("\n=== [PROFILE-VF-OPS] DFLASH VERIFY (M=%d, m_actual=%d, 1w+3r, barrier_mode=1) ===\n", df_block_size, m_actual);
+        std::printf("\n=== [PROFILE-VF-OPS] DFLASH VERIFY (M=%d, m_actual=%d, 1w+3r, barrier_mode=1, kv_write skipped) ===\n", df_block_size, m_actual);
         for (const auto& r : rows) {
           double pct = sum_ms > 0.0 ? (100.0 * r.p50_ms / sum_ms) : 0.0;
           std::printf("  %-38s  cnt=%3zu  p50=%7.3f ms (%5.1f%%)  min=%7.3f ms\n",
@@ -3452,13 +3723,6 @@ struct DenseTransformerEngine {
         std::fflush(stdout);
       }
     }
-
-    out_preds.resize((size_t)df_block_size);
-    if (hrx_hal_buffer_download(rt, vf_out_ids, out_preds.data(), (size_t)df_block_size * 4ULL, err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL [DT-VF] download vf_out_ids: %s\n", err);
-      std::exit(1);
-    }
-    out_preds.resize((size_t)m_actual);
   }
 
   void ensure_prefill_init(FILE* log_fp) {

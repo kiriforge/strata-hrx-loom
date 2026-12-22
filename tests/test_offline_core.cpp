@@ -4,6 +4,8 @@
 #include "../speculative_gate.hpp"
 #include "../dense_transformer.hpp"
 #include "../dflash_drafter.hpp"
+#include "../suffix_drafter.hpp"
+#include "../repack_r4.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -604,6 +606,68 @@ static void test_dflash2_selector_and_accept() {
   std::printf("[PASS] test_dflash2_selector_and_accept\n");
 }
 
+static void test_dflash_suffix_and_repack_r4() {
+  // 1) Dual-Table SuffixDrafter: Table A prompt 4-gram + Table B gen priority + locked cursor + cooldown
+  {
+    strata::dflash::SuffixDrafter sd;
+    std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+    sd.reset(prompt);
+    // Repeat 4-gram [10,20,30,40] -> should predict [50,60,70,...]
+    int32_t c1[] = {10, 20, 30, 40};
+    sd.commit(4, c1, -1);
+    auto p1 = sd.peek(40, 16);
+    assert(p1.has_draft());
+    assert(!p1.from_gen);
+    assert(p1.ids[0] == 40 && p1.ids[1] == 50 && p1.ids[2] == 60 && p1.ids[3] == 70);
+    // Cursor lock continuation: commit verified drafts [50,60,70] + bonus [80]
+    int next_cur = p1.tentative_cursor + 4;
+    int32_t c2[] = {50, 60, 70, 80};
+    sd.commit(4, c2, next_cur);
+    auto p2 = sd.peek(80, 16);
+    assert(p2.has_draft() && p2.from_cursor);
+    assert(p2.ids[0] == 80 && p2.ids[1] == 90 && p2.ids[2] == 100);
+    // Miss cooldown suppresses noisy 3-gram/4-gram, allows tick-down
+    sd.note_suffix_outcome(0);
+    assert(sd.miss_cooldown() == 2);
+    sd.tick_dflash_round();
+    assert(sd.miss_cooldown() == 1);
+    sd.note_suffix_outcome(2);
+    assert(sd.miss_cooldown() == 0);
+  }
+
+  // 2) RP_Q4_IQ3S (136 B / 256w) lossless round-trip bit-exact equality vs decode_quant_row_f32
+  {
+    constexpr size_t nblk = 4;
+    constexpr size_t cols = nblk * 256;
+    std::vector<uint8_t> raw(nblk * strata::repack::kIq3sSrcBlockBytes);
+    uint32_t rng = 0x12345678u + 21u * 1337u;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      raw[i] = (uint8_t)(rng >> 24);
+    }
+    const uint16_t d_f16s[nblk] = {0x3C00u, 0x3800u, 0x3400u, 0x3E00u}; // 1.0, 0.5, 0.25, 1.5
+    for (size_t b = 0; b < nblk; ++b) {
+      std::memcpy(raw.data() + b * strata::repack::kIq3sSrcBlockBytes, &d_f16s[b], 2);
+    }
+    std::vector<uint8_t> rp;
+    assert(strata::repack::repack_iq3s_to_rp136_parallel(raw.data(), nblk, rp, 2));
+    assert(rp.size() == nblk * sizeof(strata::repack::RepackIq3sBlock));
+    std::vector<float> ref(cols, 0.0f), got(cols, 0.0f);
+    assert(strata::dt::decode_quant_row_f32(21u, raw.data(), raw.size(), (uint32_t)cols, ref.data()));
+    assert(strata::repack::dequant_rp_iq3s_row_f32(rp.data(), cols, got.data()));
+    for (size_t i = 0; i < cols; ++i) {
+      assert(ref[i] == got[i]);
+    }
+  }
+  // w1 Split-K auto selection bounds (rows, cols, m_cap)
+  assert(strata::dt::DenseTransformerEngine::select_w1_split_k(19968, 6656, 16) == 1);
+  assert(strata::dt::DenseTransformerEngine::select_w1_split_k(6656, 6656, 16) == 4);
+  assert(strata::dt::DenseTransformerEngine::select_w1_split_k(512, 6656, 16) == 8);
+  assert(strata::dt::DenseTransformerEngine::select_w1_split_k(512, 1024, 16) == 2); // bpr=4 caps sk to 2
+  assert(strata::dt::DenseTransformerEngine::select_w1_split_k(2048, 6656, 512) == 1);
+  std::printf("[PASS] test_dflash_suffix_and_repack_r4\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -616,6 +680,7 @@ int main() {
   test_prefill_chunk_policy();
   test_kv_cache_helpers();
   test_dflash2_selector_and_accept();
+  test_dflash_suffix_and_repack_r4();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

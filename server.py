@@ -26,6 +26,8 @@ Environment variables (used as defaults when corresponding CLI flags are omitted
   - STRATA_HRX_KV_OFFLOAD        Optional KV cache placement: auto|vram|gtt
   - STRATA_HRX_DFLASH            Optional DFlash-2 drafter GGUF path passed via --dflash
   - STRATA_HRX_DFLASH_BLOCK      Optional DFlash-2 draft block size passed via --dflash-block (>= 1)
+  - STRATA_HRX_SUFFIX            Optional SuffixDrafter mode: auto|0|1
+  - STRATA_HRX_IQ_REPACK         Optional lossless RepackR4 mode: auto|0|1
   - STRATA_HRX_CHAT_TEMPLATE     Optional chat template override: auto|qwen|gemma|llama3|muse
   - STRATA_HRX_ALIAS             Optional public model alias (default: derived from GGUF filename)
   - STRATA_HRX_AUTO_UNLOAD       Optional idle seconds before unloading engine (0=disabled)
@@ -80,6 +82,7 @@ DEFAULT_CHAT_CACHE_SIZE = 64
 VALID_OFFLOAD_MODES = ("auto", "gtt", "staging", "none")
 VALID_KV_TYPES = ("f32", "f16", "q8_0")
 VALID_KV_OFFLOAD_MODES = ("auto", "vram", "gtt")
+VALID_AUTO_TOGGLE_MODES = ("auto", "0", "1")
 VALID_CHAT_TEMPLATES = ("auto", "qwen", "gemma", "llama3", "muse")
 VALID_REASONING_EFFORTS = ("off", "none", "minimal", "low", "medium", "high", "xhigh")
 
@@ -1083,6 +1086,8 @@ class EngineWorker:
         dflash_block: int | None = None,
         kv_type: str = "",
         kv_offload: str = "",
+        suffix: str = "",
+        iq_repack: str = "",
         alias: str = "",
         loom_bin_dir: str = "",
         _popen_factory=None,
@@ -1098,6 +1103,12 @@ class EngineWorker:
         kv_offload_norm = kv_offload.strip().lower() if isinstance(kv_offload, str) else ""
         if kv_offload_norm and kv_offload_norm not in VALID_KV_OFFLOAD_MODES:
             raise ValueError(f"Invalid kv_offload={kv_offload!r}: must be one of {', '.join(VALID_KV_OFFLOAD_MODES)}")
+        suffix_norm = suffix.strip().lower() if isinstance(suffix, str) else ""
+        if suffix_norm and suffix_norm not in VALID_AUTO_TOGGLE_MODES:
+            raise ValueError(f"Invalid suffix={suffix!r}: must be one of {', '.join(VALID_AUTO_TOGGLE_MODES)}")
+        iq_repack_norm = iq_repack.strip().lower() if isinstance(iq_repack, str) else ""
+        if iq_repack_norm and iq_repack_norm not in VALID_AUTO_TOGGLE_MODES:
+            raise ValueError(f"Invalid iq_repack={iq_repack!r}: must be one of {', '.join(VALID_AUTO_TOGGLE_MODES)}")
         dflash_clean = dflash.strip() if isinstance(dflash, str) else ""
         if not _skip_path_check:
             _validate_worker_paths(exe, model, ngram, dflash=dflash_clean)
@@ -1116,6 +1127,8 @@ class EngineWorker:
         self.dflash_block = dflash_block
         self.kv_type = kv_type_norm
         self.kv_offload = kv_offload_norm
+        self.suffix = suffix_norm
+        self.iq_repack = iq_repack_norm
         self.alias = alias.strip() if isinstance(alias, str) else ""
         self.loom_bin_dir = loom_bin_dir
         self._popen_factory = _popen_factory or subprocess.Popen
@@ -1173,6 +1186,10 @@ class EngineWorker:
             cmd += ["--kv-type", kv_type_norm]
         if kv_offload_norm:
             cmd += ["--kv-offload", kv_offload_norm]
+        if suffix_norm:
+            cmd += ["--suffix", suffix_norm]
+        if iq_repack_norm:
+            cmd += ["--iq-repack", iq_repack_norm]
         self._cmd = cmd
 
         with self.lock:
@@ -1755,6 +1772,8 @@ def make_handler(
                         "dflash_block": getattr(worker, "dflash_block", None),
                         "kv_type": getattr(worker, "kv_type", "") or None,
                         "kv_offload": getattr(worker, "kv_offload", "") or None,
+                        "suffix": getattr(worker, "suffix", "") or None,
+                        "iq_repack": getattr(worker, "iq_repack", "") or None,
                         "engine": engine_info,
                     })
                 else:
@@ -3073,6 +3092,8 @@ def _run_self_test() -> int:
         dflash_block=16,
         kv_type="q8_0",
         kv_offload="gtt",
+        suffix="auto",
+        iq_repack="1",
         alias="muse-df",
         _popen_factory=mock_ul_popen,
         _skip_path_check=True,
@@ -3081,7 +3102,10 @@ def _run_self_test() -> int:
     assert "--dflash-block" in df_w._cmd and df_w._cmd[df_w._cmd.index("--dflash-block") + 1] == "16"
     assert "--kv-type" in df_w._cmd and df_w._cmd[df_w._cmd.index("--kv-type") + 1] == "q8_0"
     assert "--kv-offload" in df_w._cmd and df_w._cmd[df_w._cmd.index("--kv-offload") + 1] == "gtt"
+    assert "--suffix" in df_w._cmd and df_w._cmd[df_w._cmd.index("--suffix") + 1] == "auto"
+    assert "--iq-repack" in df_w._cmd and df_w._cmd[df_w._cmd.index("--iq-repack") + 1] == "1"
     assert "--dflash" not in uw._cmd and "--dflash-block" not in uw._cmd and "--kv-type" not in uw._cmd and "--kv-offload" not in uw._cmd
+    assert "--suffix" not in uw._cmd and "--iq-repack" not in uw._cmd
 
     for bad_kw in (
         {"dflash_block": 0},
@@ -3089,6 +3113,8 @@ def _run_self_test() -> int:
         {"dflash_block": True},
         {"kv_type": "int4"},
         {"kv_offload": "cpu"},
+        {"suffix": "yes"},
+        {"iq_repack": "2"},
     ):
         try:
             EngineWorker(
@@ -3127,6 +3153,7 @@ def _run_self_test() -> int:
         dh = json.loads(txt)
         assert code == 200 and dh["dflash_enabled"] is True and dh["dflash_block"] == 16
         assert dh["kv_type"] == "q8_0" and dh["kv_offload"] == "gtt"
+        assert dh["suffix"] == "auto" and dh["iq_repack"] == "1"
     finally:
         df_httpd.shutdown()
         df_httpd.server_close()
@@ -3135,7 +3162,7 @@ def _run_self_test() -> int:
         f"SELF-TEST PASS (v{SERVER_VERSION}): {len(splitter_cases)} splitter cases, {len(muse_cases)} muse cases, ngram auto, "
         "multi-turn LRU cache, crash/respawn/drain, auth/models/400/401/404/413/503 HTTP E2E, "
         "v1.1 arch templates (qwen/gemma/llama3) & offload flags, v1.2 prefill-chunk, v1.3 muse-glimmer, "
-        "v0.1.0 alias/auto-unload/api-unload/tools/reasoning_effort/timings/Anthropic, dflash/kv"
+        "v0.1.0 alias/auto-unload/api-unload/tools/reasoning_effort/timings/Anthropic, dflash/kv/suffix/iq-repack"
     )
     return 0
 
@@ -3156,6 +3183,8 @@ def main():
     env_kv_type = os.environ.get("STRATA_HRX_KV_TYPE", "").strip().lower()
     env_kv_offload = os.environ.get("STRATA_HRX_KV_OFFLOAD", "").strip().lower()
     env_dflash = os.environ.get("STRATA_HRX_DFLASH", "").strip()
+    env_suffix = os.environ.get("STRATA_HRX_SUFFIX", "").strip().lower()
+    env_iq_repack = os.environ.get("STRATA_HRX_IQ_REPACK", "").strip().lower()
     env_chat_template = os.environ.get("STRATA_HRX_CHAT_TEMPLATE", "auto").strip().lower() or "auto"
 
     ap = argparse.ArgumentParser(description="OpenAI-compatible server for standalone HRX-Loom engine")
@@ -3173,6 +3202,8 @@ def main():
     ap.add_argument("--kv-offload", choices=VALID_KV_OFFLOAD_MODES, default=env_kv_offload or None, help="KV cache placement: auto|vram|gtt (or STRATA_HRX_KV_OFFLOAD)")
     ap.add_argument("--dflash", default=env_dflash, help="Optional DFlash-2 drafter GGUF path (or STRATA_HRX_DFLASH)")
     ap.add_argument("--dflash-block", type=int, default=env_dflash_block, help="Optional DFlash-2 block size (>= 1, or STRATA_HRX_DFLASH_BLOCK)")
+    ap.add_argument("--suffix", choices=VALID_AUTO_TOGGLE_MODES, default=env_suffix or None, help="SuffixDrafter mode: auto|0|1 (or STRATA_HRX_SUFFIX)")
+    ap.add_argument("--iq-repack", choices=VALID_AUTO_TOGGLE_MODES, default=env_iq_repack or None, help="Lossless RepackR4 mode: auto|0|1 (or STRATA_HRX_IQ_REPACK)")
     ap.add_argument("--chat-template", choices=VALID_CHAT_TEMPLATES, default=env_chat_template if env_chat_template in VALID_CHAT_TEMPLATES else "auto", help="Chat template override: auto|qwen|gemma|llama3|muse (or STRATA_HRX_CHAT_TEMPLATE)")
     ap.add_argument("--auto-unload", type=float, default=env_auto_unload, help="Idle seconds before unloading engine (0=disabled, or STRATA_HRX_AUTO_UNLOAD)")
     ap.add_argument("--mtp", type=int, default=3)
@@ -3200,6 +3231,12 @@ def main():
         sys.exit(1)
     if env_kv_offload and env_kv_offload not in VALID_KV_OFFLOAD_MODES and args.kv_offload == env_kv_offload:
         print(f"[SERVER] Error: Invalid STRATA_HRX_KV_OFFLOAD={env_kv_offload!r}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if env_suffix and env_suffix not in VALID_AUTO_TOGGLE_MODES and args.suffix == env_suffix:
+        print(f"[SERVER] Error: Invalid STRATA_HRX_SUFFIX={env_suffix!r}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if env_iq_repack and env_iq_repack not in VALID_AUTO_TOGGLE_MODES and args.iq_repack == env_iq_repack:
+        print(f"[SERVER] Error: Invalid STRATA_HRX_IQ_REPACK={env_iq_repack!r}", file=sys.stderr, flush=True)
         sys.exit(1)
     if args.dflash_block is not None and args.dflash_block < 1:
         print(f"[SERVER] Error: --dflash-block must be an integer >= 1, got {args.dflash_block}", file=sys.stderr, flush=True)
@@ -3237,6 +3274,8 @@ def main():
             dflash_block=args.dflash_block,
             kv_type=args.kv_type or "",
             kv_offload=args.kv_offload or "",
+            suffix=args.suffix or "",
+            iq_repack=args.iq_repack or "",
             alias=args.alias,
             loom_bin_dir=loom_bin_dir,
         )
@@ -3281,6 +3320,7 @@ def main():
         f"vram_budget_mb={args.vram_budget_mb}, offload={args.offload or 'default'}, "
         f"kv_type={args.kv_type or 'default'}, kv_offload={args.kv_offload or 'default'}, "
         f"dflash={args.dflash or 'off'}, dflash_block={args.dflash_block}, "
+        f"suffix={args.suffix or 'default'}, iq_repack={args.iq_repack or 'default'}, "
         f"auto_unload={args.auto_unload}, "
         f"raw_think={args.raw_think}, chat_prefix_cache={not args.no_chat_prefix_cache}, "
         f"auth={'on' if args.api_key else 'off'})",

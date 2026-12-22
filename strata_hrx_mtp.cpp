@@ -7,6 +7,8 @@
 #include "speculative_gate.hpp"
 #include "dense_transformer.hpp"
 #include "dflash_drafter.hpp"
+#include "suffix_drafter.hpp"
+#include "repack_r4.hpp"
 #include "ggml_quant_tables_all.h"
 
 #include <algorithm>
@@ -4423,7 +4425,9 @@ static int run_dense_transformer(GgufFile& model,
                                  const std::string& kv_type_str,
                                  const std::string& kv_offload_str,
                                  const std::string& dflash_path,
-                                 int dflash_block) {
+                                 int dflash_block,
+                                 const std::string& suffix_mode,
+                                 const std::string& iq_repack_mode) {
   hrx_hal_runtime_t* rt = nullptr;
   char err[512] = {};
   if (hrx_hal_runtime_create(device_uri.c_str(), &rt, err, sizeof(err)) != 0) {
@@ -4582,6 +4586,9 @@ static int run_dense_transformer(GgufFile& model,
         dflash_active = true;
       }
     }
+    // Repack IQ3_S tensors in-place into RP_Q4_IQ3S (136 B) using post-DFlash spare VRAM,
+    // strictly before build_graphs() so decode/verify/prefill all see the repacked buffers.
+    eng.repack_iq_to_r4(iq_repack_mode, model.fp, model.data_offset, log_fp);
     eng.build_graphs(log_fp);
 
     auto decode_piece = [&](int32_t tok) -> std::string {
@@ -4807,10 +4814,15 @@ static int run_dense_transformer(GgufFile& model,
         std::string accum;
         bool hit_stop = false, hit_custom_stop = false;
         int emitted = 0;
-        int df_rounds = 0, df_total_acc = 0, df_total_drafted = 0;
+        int df_rounds = 0, df_total_acc = 0, df_total_drafted = 0, df_suffix_hits = 0;
         double td0 = now_ms();
         int32_t ct = next_tok;
         int32_t cp = (int32_t)pids.size();
+        const bool use_df_suffix = (suffix_mode == "1") || (suffix_mode == "auto" && use_df_req);
+        strata::dflash::SuffixDrafter df_suffix;
+        if (use_df_suffix) {
+          df_suffix.reset(cache_tokens, next_tok);
+        }
         auto emit_one = [&](int32_t tok) -> bool {
           if (model.is_stop_token(tok)) { hit_stop = true; return false; }
           std::string piece = decode_piece(tok);
@@ -4843,7 +4855,19 @@ static int run_dense_transformer(GgufFile& model,
               cache_tokens.push_back(fed);
               break;
             }
-            drafter->draft_block(ct, cp, eng, draft_toks, nullptr);
+            strata::dflash::SuffixProposal sprop;
+            bool used_suffix = false;
+            if (use_df_suffix) {
+              sprop = df_suffix.peek(ct, max_v);
+              if (sprop.has_draft()) {
+                draft_toks.assign(sprop.ids.begin() + 1, sprop.ids.end());
+                used_suffix = true;
+                df_suffix_hits++;
+              }
+            }
+            if (!used_suffix) {
+              drafter->draft_block(ct, cp, eng, draft_toks, nullptr);
+            }
             int n_draft = std::min<int>((int)draft_toks.size(), max_v - 1);
             verify_toks.clear();
             verify_toks.reserve((size_t)(1 + n_draft));
@@ -4855,6 +4879,16 @@ static int run_dense_transformer(GgufFile& model,
             df_rounds++;
             df_total_acc += n_acc;
             df_total_drafted += n_draft;
+            if (use_df_suffix) {
+              int next_cur = (used_suffix && n_acc >= 4) ? (sprop.tentative_cursor + n_acc + 1) : -1;
+              std::vector<int32_t> committed;
+              committed.reserve((size_t)(n_acc + 1));
+              for (int i = 0; i < n_acc; ++i) committed.push_back(draft_toks[(size_t)i]);
+              committed.push_back(bonus_tok);
+              df_suffix.commit((int)committed.size(), committed.data(), next_cur);
+              if (used_suffix) df_suffix.note_suffix_outcome(n_acc);
+              else df_suffix.tick_dflash_round();
+            }
             cache_tokens.push_back(ct);
             int emitted_drafts = 0;
             bool stopped_mid = false;
@@ -4904,8 +4938,8 @@ static int run_dense_transformer(GgufFile& model,
         double acc_rate = df_total_drafted > 0 ? (100.0 * df_total_acc / df_total_drafted) : 0.0;
         const char* stop_reason = hit_custom_stop ? "stop" : (hit_stop ? "eos" : "length");
         std::fprintf(json_fp,
-                     "{\"event\":\"done\",\"prompt_tokens\":%zu,\"generated_tokens\":%d,\"prefix_cached\":%zu,\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"tps\":%.2f,\"accept_rate\":%.2f,\"dflash_rounds\":%d,\"finish_reason\":\"%s\",\"stop_reason\":\"%s\"}\n",
-                     pids.size(), emitted, prefix_cached, ttft_ms, decode_ms, tps, acc_rate, df_rounds,
+                     "{\"event\":\"done\",\"prompt_tokens\":%zu,\"generated_tokens\":%d,\"prefix_cached\":%zu,\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"tps\":%.2f,\"accept_rate\":%.2f,\"dflash_rounds\":%d,\"suffix_hits\":%d,\"finish_reason\":\"%s\",\"stop_reason\":\"%s\"}\n",
+                     pids.size(), emitted, prefix_cached, ttft_ms, decode_ms, tps, acc_rate, df_rounds, df_suffix_hits,
                      hit_stop ? "stop" : "length", stop_reason);
         std::fflush(json_fp);
       }
@@ -5054,8 +5088,14 @@ static int run_dense_transformer(GgufFile& model,
         int df_rounds = 0;
         int df_total_acc = 0;
         int df_total_drafted = 0;
+        int df_suffix_hits = 0;
         double df_draft_ms = 0.0, df_verify_ms = 0.0, df_inject_ms = 0.0;
         double df_draft_gpu_ms = 0.0, df_verify_gpu_ms = 0.0, df_inject_gpu_ms = 0.0;
+        const bool use_df_suffix = (suffix_mode == "1") || (suffix_mode == "auto" && dflash_active);
+        strata::dflash::SuffixDrafter df_suffix;
+        if (use_df_suffix) {
+          df_suffix.reset(pids, next_tok);
+        }
         double tg0 = now_ms();
         int32_t ct = next_tok;
         int32_t cp = (int32_t)pids.size();
@@ -5080,11 +5120,23 @@ static int run_dense_transformer(GgufFile& model,
               gpu_steps++;
               continue;
             }
+            strata::dflash::SuffixProposal sprop;
+            bool used_suffix = false;
             double td_s = now_ms();
             double d_us = 0.0;
-            drafter->draft_block(ct, cp, eng, draft_toks, &d_us);
-            df_draft_ms += (now_ms() - td_s);
-            df_draft_gpu_ms += d_us / 1000.0;
+            if (use_df_suffix) {
+              sprop = df_suffix.peek(ct, max_v);
+              if (sprop.has_draft()) {
+                draft_toks.assign(sprop.ids.begin() + 1, sprop.ids.end());
+                used_suffix = true;
+                df_suffix_hits++;
+              }
+            }
+            if (!used_suffix) {
+              drafter->draft_block(ct, cp, eng, draft_toks, &d_us);
+              df_draft_ms += (now_ms() - td_s);
+              df_draft_gpu_ms += d_us / 1000.0;
+            }
 
             int n_draft = std::min<int>((int)draft_toks.size(), max_v - 1);
             verify_toks.clear();
@@ -5113,6 +5165,16 @@ static int run_dense_transformer(GgufFile& model,
             df_rounds++;
             df_total_acc += n_acc;
             df_total_drafted += n_draft;
+            if (use_df_suffix) {
+              int next_cur = (used_suffix && n_acc >= 4) ? (sprop.tentative_cursor + n_acc + 1) : -1;
+              std::vector<int32_t> committed;
+              committed.reserve((size_t)(n_acc + 1));
+              for (int i = 0; i < n_acc; ++i) committed.push_back(draft_toks[(size_t)i]);
+              committed.push_back(bonus_tok);
+              df_suffix.commit((int)committed.size(), committed.data(), next_cur);
+              if (used_suffix) df_suffix.note_suffix_outcome(n_acc);
+              else df_suffix.tick_dflash_round();
+            }
 
             bool stop_hit = false;
             for (int i = 0; i < n_acc; ++i) {
@@ -5150,9 +5212,9 @@ static int run_dense_transformer(GgufFile& model,
         double df_mean_acc = df_rounds > 0 ? ((double)(df_total_acc + df_rounds) / (double)df_rounds) : 0.0;
         double df_acc_rate = df_total_drafted > 0 ? (100.0 * df_total_acc / df_total_drafted) : 0.0;
         if (df_rounds > 0) {
-          std::printf("\n[DFLASH2] rounds=%d total_gen=%zu mean_accept=%.2f accept_rate=%.2f%% "
+          std::printf("\n[DFLASH2] rounds=%d total_gen=%zu mean_accept=%.2f accept_rate=%.2f%% suffix_hits=%d/%d "
                       "draft_ms=%.2f(gpu=%.2f) verify_ms=%.2f(gpu=%.2f) inject_ms=%.2f(gpu=%.2f) e2e_tps=%.2f\n",
-                      df_rounds, gen_ids.size(), df_mean_acc, df_acc_rate,
+                      df_rounds, gen_ids.size(), df_mean_acc, df_acc_rate, df_suffix_hits, df_rounds,
                       df_draft_ms, df_draft_gpu_ms, df_verify_ms, df_verify_gpu_ms,
                       df_inject_ms, df_inject_gpu_ms, e2e_tps);
         }
@@ -5252,6 +5314,8 @@ int main(int argc, char** argv) {
   std::string kv_offload_str = "auto";
   std::string dflash_path;
   int dflash_block = 0;
+  std::string suffix_mode = "auto";
+  std::string iq_repack_mode = "auto";
   float temperature = 0.0f;
   float top_p = 1.0f;
   int top_k = 0;
@@ -5298,6 +5362,12 @@ int main(int argc, char** argv) {
   }
   if (const char* env_dfb = std::getenv("STRATA_HRX_DFLASH_BLOCK")) {
     if (env_dfb[0] != '\0') dflash_block = std::atoi(env_dfb);
+  }
+  if (const char* env_suf = std::getenv("STRATA_HRX_SUFFIX")) {
+    if (env_suf[0] != '\0') suffix_mode = env_suf;
+  }
+  if (const char* env_rp = std::getenv("STRATA_HRX_IQ_REPACK")) {
+    if (env_rp[0] != '\0') iq_repack_mode = env_rp;
   }
   if (const char* env_pc = std::getenv("STRATA_HRX_PREFILL_CHUNK")) {
     if (env_pc[0] != '\0') prefill_chunk = std::atoi(env_pc);
@@ -5406,8 +5476,21 @@ int main(int argc, char** argv) {
     else if (a == "--mtp" && i + 1 < args.size()) mtp_k = std::atoi(args[++i].c_str());
     else if (a == "--draft-vocab" && i + 1 < args.size()) draft_vocab = std::atoi(args[++i].c_str());
     else if (a == "--mtp-hnorm" && i + 1 < args.size()) { std::string hm = args[++i]; mtp_hnorm_pooled = (hm == "pooled"); }
-    else if (a == "--suffix") use_suffix = true;
-    else if (a == "--no-suffix") use_suffix = false;
+    else if (a == "--suffix") {
+      if (i + 1 < args.size()) {
+        const std::string& nx = args[i + 1];
+        if (nx == "auto" || nx == "0" || nx == "1" || nx == "on" || nx == "off") {
+          ++i;
+          suffix_mode = (nx == "on") ? "1" : ((nx == "off") ? "0" : nx);
+          use_suffix = (suffix_mode != "0");
+          continue;
+        }
+      }
+      use_suffix = true;
+      suffix_mode = "1";
+    }
+    else if (a == "--no-suffix") { use_suffix = false; suffix_mode = "0"; }
+    else if (a == "--iq-repack" && i + 1 < args.size()) iq_repack_mode = args[++i];
     else if (a == "--exact-kv") mtp_exact_kv = true;
     else if (a == "--bench-synth") bench_synth = true;
     else if (a == "--no-oracle") check_oracle = false;
@@ -5498,7 +5581,8 @@ int main(int argc, char** argv) {
                                    serve_stdio, json_fp, log_fp,
                                    prompt_text, prompt_ids, has_prompt_ids, max_tokens,
                                    temperature, top_p, top_k, seed, json_out,
-                                   kv_type_str, kv_offload_str, dflash_path, dflash_block);
+                                   kv_type_str, kv_offload_str, dflash_path, dflash_block,
+                                   suffix_mode, iq_repack_mode);
     if (serve_stdio && json_fp && json_fp != stdout) std::fclose(json_fp);
     return rc;
   }
