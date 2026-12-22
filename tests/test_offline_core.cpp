@@ -567,6 +567,27 @@ static void test_dflash2_selector_and_accept() {
   // Explicit 32 / 64 overrides
   assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(32, 12, 6656, 256, 16)) == "_16x32");
   assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(64, 12, 6656, 256, 16)) == "_16x64");
+  // Register-direct 16x16_opt dispatch (upper 6 types: 12, 13, 18, 21, 22, 30)
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 21, 6656, 19968, 16, true)) == "_16x16_opt");
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 12, 6656, 202048, 16, true)) == "_16x16_opt");
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 30, 6656, 1664, 16, true)) == "_16x16_opt");
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 1, 6656, 1664, 16, true)) == "_16x16");
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 21, 6656, 19968, 16, false)) == "_16x16");
+  // INT8 WMMA 128x64 prefill type guard (all 7 quantized types, requires M>=64)
+  assert(DenseTransformerEngine::is_wmma_i8_128x64_type(8, 6656, 19968, 512));
+  assert(DenseTransformerEngine::is_wmma_i8_128x64_type(12, 6656, 19968, 512));
+  assert(DenseTransformerEngine::is_wmma_i8_128x64_type(14, 2560, 10240, 2048));
+  assert(DenseTransformerEngine::is_wmma_i8_128x64_type(21, 6656, 19968, 512));
+  assert(!DenseTransformerEngine::is_wmma_i8_128x64_type(12, 6656, 19968, 16));
+  assert(!DenseTransformerEngine::is_wmma_i8_128x64_type(30, 6656, 1664, 512));
+  // INT8 WMMA 128x128 / 128x64 suffix dispatch (all 7 quantized types, fallback guards)
+  for (uint32_t t : {8u, 12u, 13u, 14u, 18u, 21u, 22u}) {
+    assert(std::string(DenseTransformerEngine::select_pf_wmma_i8_suffix(t, 2048, 10240, 512, true)) == "_128x128");
+    assert(std::string(DenseTransformerEngine::select_pf_wmma_i8_suffix(t, 2048, 10240, 512, false)) == "_128x64");
+    assert(std::string(DenseTransformerEngine::select_pf_wmma_i8_suffix(t, 2048, 10240, 64, true)) == "_128x64");
+    assert(std::string(DenseTransformerEngine::select_pf_wmma_i8_suffix(t, 2048, 10240, 16, true)) == "_16x16");
+  }
+  assert(std::string(DenseTransformerEngine::select_pf_wmma_i8_suffix(8, 2016, 10240, 512, true)) == "_128x64"); // odd bpr32=63
   std::printf("[PASS] test_dflash2_selector_and_accept\n");
 }
 

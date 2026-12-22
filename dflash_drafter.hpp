@@ -435,6 +435,13 @@ struct DFlashDrafter {
   // CPU-resident BF16 selector tables (~206 MiB saved from VRAM)
   std::vector<uint16_t> sel_prev_bf16;
   std::vector<uint16_t> sel_next_bf16;
+  // Reusable host staging buffers (avoids 15x redundant mask_token_id fread + heap allocs per round)
+  std::vector<float> cached_mask_emb;
+  std::vector<float> h_dr_emb_buf;
+  std::vector<float> h_dr_anchor_buf;
+  std::vector<int32_t> h_dr_cands_buf;
+  std::vector<float> h_dr_unary_buf;
+  std::vector<float> h_dr_gates_buf;
 
   // GPU weights (VRAM, spilling to GTT if VRAM budget exceeded)
   std::vector<hrx_hal_buffer_t*> owned_bufs;
@@ -633,6 +640,7 @@ struct DFlashDrafter {
 
   // Runtime GPU graph & scratch buffers (built lazily via build_graphs)
   bool graphs_ready = false;
+  bool df_ops_profiled = false;
   int max_seq_cap = 4096;
   int inj_pf_max_m = 0;
   std::unordered_map<std::string, hrx_hal_kernel_t*> kernels;
@@ -868,7 +876,7 @@ struct DFlashDrafter {
       if (sym == "df_qknorm_rope_blk") return {it.bufs[0], it.bufs[1]};
       if (sym.rfind("df_noncausal_gqa_f16_", 0) == 0 || sym.rfind("df_noncausal_gqa_q8_1_", 0) == 0) return {it.bufs[5]};
       if (sym == "df_topk16_rows") return {it.bufs[1], it.bufs[2]};
-      if ((sym.rfind("wmma_gemm_", 0) == 0 || sym.rfind("pf_gemm16_", 0) == 0 || sym.rfind("pf_gemm_", 0) == 0) && it.bufs.size() >= 2) return {it.bufs[it.bufs.size() - 2]};
+      if ((sym.rfind("wmma_gemm_", 0) == 0 || sym.rfind("wmma_i8_gemm_", 0) == 0 || sym.rfind("pf_gemm16_", 0) == 0 || sym.rfind("pf_gemm_", 0) == 0) && it.bufs.size() >= 2) return {it.bufs[it.bufs.size() - 2]};
       std::vector<hrx_hal_buffer_t*> fb;
       for (auto* b : it.bufs) if (is_m(b)) fb.push_back(b);
       return fb;
@@ -1041,10 +1049,20 @@ struct DFlashDrafter {
     if (const char* edd = std::getenv("STRATA_HRX_DRAFT_DP4A")) {
       if (std::string(edd) == "1") draft_use_dp4a = (B <= 16);
     }
-    const char* gqa_sym = (kv_type == dt::KV_F16) ? (draft_use_dp4a ? "df_noncausal_gqa_q8_1_f16kv" : "df_noncausal_gqa_f16_f16kv")
-                        : (kv_type == dt::KV_Q8_0) ? (draft_use_dp4a ? "df_noncausal_gqa_q8_1_q8kv" : "df_noncausal_gqa_f16_q8kv")
-                        : (draft_use_dp4a ? "df_noncausal_gqa_q8_1_f32kv" : "df_noncausal_gqa_f16_f32kv");
+    bool draft_use_i8 = (!draft_use_dp4a && dt::DenseTransformerEngine::use_wmma_i8() && B <= 16 && (B % 16) == 0);
+    bool draft_use_q8_pipe = (draft_use_dp4a || draft_use_i8);
+    const char* gqa_sym = (kv_type == dt::KV_F16) ? (draft_use_q8_pipe ? "df_noncausal_gqa_q8_1_f16kv" : "df_noncausal_gqa_f16_f16kv")
+                        : (kv_type == dt::KV_Q8_0) ? (draft_use_q8_pipe ? "df_noncausal_gqa_q8_1_q8kv" : "df_noncausal_gqa_f16_q8kv")
+                        : (draft_use_q8_pipe ? "df_noncausal_gqa_q8_1_f32kv" : "df_noncausal_gqa_f16_f32kv");
     auto* k_gqa_nc = get_kernel("dflash_ops.loom", dbc, gqa_sym);
+
+    auto emit_df_q8_gemm = [&](const dt::DenseTensorDesc& ti, hrx_hal_buffer_t* wb, hrx_hal_buffer_t* xq8, hrx_hal_buffer_t* y, hrx_hal_buffer_t* xf32) {
+      if (draft_use_i8 && dt::DenseTransformerEngine::is_wmma_i8_16x16_type(ti.type, ti.dims[0], ti.dims[1], B)) {
+        target_eng.emit_pf_wmma_i8_gemm(draft_items, ti, wb, xq8, y, dr_meta, B);
+      } else {
+        target_eng.emit_pf_gemm_ex(draft_items, ti, wb, xq8, y, xf32, dr_meta, B, true);
+      }
+    };
 
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
       std::string pfx = "blk." + std::to_string(l) + ".";
@@ -1053,14 +1071,14 @@ struct DFlashDrafter {
       push_item(draft_items, k_norm_q8, {dr_x, lw.attn_norm, dr_xn, dr_q8_embd, b_params_norm, dr_meta});
       push_item(draft_items, k_norm_f16, {dr_x, lw.attn_norm, dr_x_f16, b_params_norm, dr_meta});
       emit_wmma(draft_items, gguf.tensors.at(pfx + "attn_conv_proj.weight"), lw.attn_conv_proj, dr_x_f16, dr_dyn, dr_meta, B, target_eng);
-      if (draft_use_dp4a) {
+      if (draft_use_q8_pipe) {
         push_item(draft_items, k_conv_q8, {dr_xn, dr_dyn, lw.attn_conv_base, dr_q8_embd, dr_conv_meta_s0});
-        target_eng.emit_pf_gemm_ex(draft_items, gguf.tensors.at(pfx + "attn_q.weight"), lw.wq, dr_q8_embd, dr_q, dr_conv_f32, dr_meta, B, true);
-        target_eng.emit_pf_gemm_ex(draft_items, gguf.tensors.at(pfx + "attn_k.weight"), lw.wk, dr_q8_embd, dr_k, dr_conv_f32, dr_meta, B, true);
-        target_eng.emit_pf_gemm_ex(draft_items, gguf.tensors.at(pfx + "attn_v.weight"), lw.wv, dr_q8_embd, dr_v, dr_conv_f32, dr_meta, B, true);
+        emit_df_q8_gemm(gguf.tensors.at(pfx + "attn_q.weight"), lw.wq, dr_q8_embd, dr_q, dr_conv_f32);
+        emit_df_q8_gemm(gguf.tensors.at(pfx + "attn_k.weight"), lw.wk, dr_q8_embd, dr_k, dr_conv_f32);
+        emit_df_q8_gemm(gguf.tensors.at(pfx + "attn_v.weight"), lw.wv, dr_q8_embd, dr_v, dr_conv_f32);
         push_item(draft_items, k_qknorm_blk, {dr_q, dr_k, lw.q_norm, lw.k_norm, b_cos_sin, b_blk_flags4, dr_meta});
         push_item(draft_items, k_gqa_nc, {dr_q, lw.kcache, lw.vcache, dr_k, dr_v, dr_q8_qdim, b_attn_params4[l], dr_meta});
-        target_eng.emit_pf_gemm_ex(draft_items, gguf.tensors.at(pfx + "attn_output.weight"), lw.wo, dr_q8_qdim, dr_proj_out, dr_conv_f32, dr_meta, B, true);
+        emit_df_q8_gemm(gguf.tensors.at(pfx + "attn_output.weight"), lw.wo, dr_q8_qdim, dr_proj_out, dr_conv_f32);
       } else {
         push_item(draft_items, k_conv_f16, {dr_xn, dr_dyn, lw.attn_conv_base, dr_conv_f16, dr_conv_meta_s0});
         emit_wmma(draft_items, gguf.tensors.at(pfx + "attn_q.weight"), lw.wq, dr_conv_f16, dr_q, dr_meta, B, target_eng);
@@ -1077,12 +1095,12 @@ struct DFlashDrafter {
       push_item(draft_items, k_norm_q8, {dr_x, lw.ffn_norm, dr_xn, dr_q8_embd, b_params_norm, dr_meta});
       push_item(draft_items, k_norm_f16, {dr_x, lw.ffn_norm, dr_x_f16, b_params_norm, dr_meta});
       emit_wmma(draft_items, gguf.tensors.at(pfx + "ffn_conv_proj.weight"), lw.ffn_conv_proj, dr_x_f16, dr_dyn, dr_meta, B, target_eng);
-      if (draft_use_dp4a) {
+      if (draft_use_q8_pipe) {
         push_item(draft_items, k_conv_q8, {dr_xn, dr_dyn, lw.ffn_conv_base, dr_q8_embd, dr_conv_meta_s0});
-        target_eng.emit_pf_gemm_ex(draft_items, gguf.tensors.at(pfx + "ffn_gate.weight"), lw.wg, dr_q8_embd, dr_ff_gate, dr_conv_f32, dr_meta, B, true);
-        target_eng.emit_pf_gemm_ex(draft_items, gguf.tensors.at(pfx + "ffn_up.weight"), lw.wu, dr_q8_embd, dr_ff_up, dr_conv_f32, dr_meta, B, true);
+        emit_df_q8_gemm(gguf.tensors.at(pfx + "ffn_gate.weight"), lw.wg, dr_q8_embd, dr_ff_gate, dr_conv_f32);
+        emit_df_q8_gemm(gguf.tensors.at(pfx + "ffn_up.weight"), lw.wu, dr_q8_embd, dr_ff_up, dr_conv_f32);
         push_item(draft_items, k_swiglu_q8, {dr_ff_gate, dr_ff_up, dr_q8_ff, dr_meta});
-        target_eng.emit_pf_gemm_ex(draft_items, gguf.tensors.at(pfx + "ffn_down.weight"), lw.wd, dr_q8_ff, dr_proj_out, dr_ff_gate, dr_meta, B, true);
+        emit_df_q8_gemm(gguf.tensors.at(pfx + "ffn_down.weight"), lw.wd, dr_q8_ff, dr_proj_out, dr_ff_gate);
       } else {
         push_item(draft_items, k_conv_f16, {dr_xn, dr_dyn, lw.ffn_conv_base, dr_conv_f16, dr_conv_meta_s0});
         emit_wmma(draft_items, gguf.tensors.at(pfx + "ffn_gate.weight"), lw.wg, dr_conv_f16, dr_ff_gate, dr_meta, B, target_eng);
@@ -1094,18 +1112,21 @@ struct DFlashDrafter {
       push_item(draft_items, k_res_add, {dr_x, dr_conv_f32, dr_meta});
     }
 
-    // Final norm + shared LM head (BM=16 DP4A when quantized) + selector_hidden gate + deterministic Top-16
+    // Final norm + shared LM head + selector_hidden gate + deterministic Top-16
     const auto& lm_ti = target_eng.tmeta.at(target_eng.lm_head_name);
-    if (draft_use_dp4a && dt::DenseTransformerEngine::is_dp4a_gemm16_type(lm_ti.type)) {
+    if ((draft_use_dp4a && dt::DenseTransformerEngine::is_dp4a_gemm16_type(lm_ti.type)) ||
+        (draft_use_i8 && dt::DenseTransformerEngine::is_wmma_i8_16x16_type(lm_ti.type, lm_ti.dims[0], lm_ti.dims[1], B))) {
       push_item(draft_items, k_norm_q8_f16, {dr_x, b_output_norm, dr_q8_embd, dr_x_f16, b_params_norm, dr_meta});
-      target_eng.emit_pf_gemm_ex(draft_items, lm_ti, target_eng.b_lm_head, dr_q8_embd, dr_logits, dr_xn, dr_meta, B, true);
+      emit_df_q8_gemm(lm_ti, target_eng.b_lm_head, dr_q8_embd, dr_logits, dr_xn);
     } else {
       push_item(draft_items, k_norm_f16, {dr_x, b_output_norm, dr_x_f16, b_params_norm, dr_meta});
       emit_wmma(draft_items, lm_ti, target_eng.b_lm_head, dr_x_f16, dr_logits, dr_meta, B, target_eng);
     }
     emit_wmma(draft_items, gguf.tensors.at("selector_hidden.weight"), b_selector_hidden, dr_x_f16, dr_gate, dr_meta, B, target_eng);
     push_item(draft_items, get_kernel("dflash_ops.loom", dbc, "df_topk16_rows"), {dr_logits, dr_cand_ids, dr_unary_vals, dr_meta});
-    draft_cmd = compile_minbar(draft_items, draft_descs, draft_use_dp4a ? "DF-DRAFT-B16-DP4A" : "DF-DRAFT-B16", nullptr, log_fp, &target_eng);
+    draft_cmd = compile_minbar(draft_items, draft_descs,
+                               draft_use_i8 ? "DF-DRAFT-B16-WMMA-I8" : (draft_use_dp4a ? "DF-DRAFT-B16-DP4A" : "DF-DRAFT-B16"),
+                               nullptr, log_fp, &target_eng);
     graphs_ready = true;
   }
 
@@ -1140,13 +1161,27 @@ struct DFlashDrafter {
                    double* out_gpu_us = nullptr) {
     char err[512] = {};
     int B = (int)cfg.block_size;
-    std::vector<int32_t> blk_toks((size_t)B, cfg.mask_token_id);
-    blk_toks[0] = anchor_id;
+    uint32_t D = target_eng.cfg.n_embd;
 
     // IMPORTANT: DFlash2 uses RAW token_embd without unit RMSNorm! (llama_dflash.cpp:519)
-    std::vector<float> h_emb;
-    target_eng.prepare_chunk_embeds_raw(blk_toks.data(), (size_t)B, h_emb);
-    if (hrx_hal_buffer_upload(rt, dr_x, h_emb.data(), h_emb.size() * sizeof(float), err, sizeof(err)) != 0) {
+    // Cache mask_token_id embedding once so each round reads only 1 anchor row instead of 16!
+    if (cached_mask_emb.size() != (size_t)D && cfg.mask_token_id >= 0) {
+      target_eng.read_embed_row_raw(cfg.mask_token_id, cached_mask_emb, false);
+    }
+    h_dr_emb_buf.resize((size_t)B * (size_t)D);
+    target_eng.read_embed_row_raw(anchor_id, h_dr_anchor_buf, false);
+    std::memcpy(h_dr_emb_buf.data(), h_dr_anchor_buf.data(), (size_t)D * sizeof(float));
+    if (cached_mask_emb.size() == (size_t)D) {
+      for (int t = 1; t < B; ++t) {
+        std::memcpy(h_dr_emb_buf.data() + (size_t)t * (size_t)D, cached_mask_emb.data(), (size_t)D * sizeof(float));
+      }
+    } else {
+      for (int t = 1; t < B; ++t) {
+        target_eng.read_embed_row_raw(cfg.mask_token_id, h_dr_anchor_buf, false);
+        std::memcpy(h_dr_emb_buf.data() + (size_t)t * (size_t)D, h_dr_anchor_buf.data(), (size_t)D * sizeof(float));
+      }
+    }
+    if (hrx_hal_buffer_upload(rt, dr_x, h_dr_emb_buf.data(), h_dr_emb_buf.size() * sizeof(float), err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DFLASH] upload dr_x: %s\n", err);
       std::exit(1);
     }
@@ -1160,14 +1195,80 @@ struct DFlashDrafter {
     }
     if (out_gpu_us) *out_gpu_us = gu;
 
+    if (!df_ops_profiled && draft_cmd && !draft_descs.empty()) {
+      const char* ed = std::getenv("STRATA_HRX_PROFILE_DF");
+      if (ed && std::string(ed) == "1") {
+        df_ops_profiled = true;
+        std::unordered_map<std::string, std::vector<hrx_hal_dispatch_desc_t>> groups;
+        for (size_t i = 0; i < draft_descs.size(); ++i) {
+          auto dd = draft_descs[i];
+          dd.barrier_after = 0;
+          std::string sym = "unknown";
+          auto sit = kernel_sym.find(dd.kernel);
+          if (sit != kernel_sym.end()) {
+            sym = sit->second;
+          } else {
+            auto tsit = target_eng.kernel_sym.find(dd.kernel);
+            if (tsit != target_eng.kernel_sym.end()) sym = tsit->second;
+          }
+          if (i < draft_items.size()) {
+            for (auto* b : draft_items[i].bufs) {
+              if (b == dr_logits && sym.find("gemm") != std::string::npos) {
+                sym += "(lm_head)";
+                break;
+              }
+              if (b == dr_gate && sym.find("gemm") != std::string::npos) {
+                sym += "(sel_gate)";
+                break;
+              }
+              if (b == dr_dyn && sym.find("gemm") != std::string::npos) {
+                sym += "(conv_proj)";
+                break;
+              }
+            }
+          }
+          groups[sym].push_back(dd);
+        }
+        struct Row { std::string sym; size_t cnt; double p50_ms; double min_ms; };
+        std::vector<Row> rows;
+        for (auto& kv : groups) {
+          hrx_hal_cmdbuf_t* cb = nullptr;
+          double rec = 0.0;
+          if (hrx_hal_cmdbuf_create(rt, kv.second.data(), kv.second.size(), 1, &cb, &rec, err, sizeof(err)) != 0) continue;
+          double eu = 0.0; hrx_hal_cmdbuf_execute(rt, cb, &eu, err, sizeof(err));
+          std::vector<double> ts;
+          for (int r = 0; r < 3; ++r) {
+            eu = 0.0;
+            if (hrx_hal_cmdbuf_execute(rt, cb, &eu, err, sizeof(err)) == 0) ts.push_back(eu / 1000.0);
+          }
+          hrx_hal_cmdbuf_destroy(cb);
+          if (!ts.empty()) {
+            std::sort(ts.begin(), ts.end());
+            rows.push_back({kv.first, kv.second.size(), ts[ts.size() / 2], ts[0]});
+          }
+        }
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.p50_ms > b.p50_ms; });
+        double sum_ms = 0.0;
+        for (const auto& r : rows) sum_ms += r.p50_ms;
+        std::printf("\n=== [PROFILE-DF-OPS] DFLASH DRAFT (B=%d, 1w+3r, barrier_mode=1) ===\n", B);
+        for (const auto& r : rows) {
+          double pct = sum_ms > 0.0 ? (100.0 * r.p50_ms / sum_ms) : 0.0;
+          std::printf("  %-44s  cnt=%3zu  p50=%7.3f ms (%5.1f%%)  min=%7.3f ms\n",
+                      r.sym.c_str(), r.cnt, r.p50_ms, pct, r.min_ms);
+        }
+        std::printf("  %-44s  SUM=%7.3f ms\n", "TOTAL(isolated sums)", sum_ms);
+        std::fflush(stdout);
+      }
+    }
+
     uint32_t K = cfg.selector_top_k;
     uint32_t R = cfg.selector_rank;
-    std::vector<int32_t> h_cands((size_t)B * K);
-    std::vector<float> h_unary((size_t)B * K);
-    std::vector<float> h_gates((size_t)B * R);
-    if (hrx_hal_buffer_download(rt, dr_cand_ids, h_cands.data(), h_cands.size() * 4ULL, err, sizeof(err)) != 0 ||
-        hrx_hal_buffer_download(rt, dr_unary_vals, h_unary.data(), h_unary.size() * 4ULL, err, sizeof(err)) != 0 ||
-        hrx_hal_buffer_download(rt, dr_gate, h_gates.data(), h_gates.size() * 4ULL, err, sizeof(err)) != 0) {
+    h_dr_cands_buf.resize((size_t)B * K);
+    h_dr_unary_buf.resize((size_t)B * K);
+    h_dr_gates_buf.resize((size_t)B * R);
+    if (hrx_hal_buffer_download(rt, dr_cand_ids, h_dr_cands_buf.data(), h_dr_cands_buf.size() * 4ULL, err, sizeof(err)) != 0 ||
+        hrx_hal_buffer_download(rt, dr_unary_vals, h_dr_unary_buf.data(), h_dr_unary_buf.size() * 4ULL, err, sizeof(err)) != 0 ||
+        hrx_hal_buffer_download(rt, dr_gate, h_dr_gates_buf.data(), h_dr_gates_buf.size() * 4ULL, err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DFLASH] download selector inputs: %s\n", err);
       std::exit(1);
     }
@@ -1176,14 +1277,14 @@ struct DFlashDrafter {
     // Valid because logit_scale > 0 and tanh are strictly monotonic, so Top-K identity is exact.
     float ls = cfg.logit_scale;
     float cap = cfg.final_softcap;
-    for (float& u : h_unary) {
+    for (float& u : h_dr_unary_buf) {
       if (ls != 1.0f && ls != 0.0f) u *= ls;
       if (cap > 0.0f && !cfg.softcap_post) {
         u = cap * std::tanh(u / cap);
       }
     }
 
-    run_selector_cpu(anchor_id, h_cands.data(), h_unary.data(), h_gates.data(), draft_out);
+    run_selector_cpu(anchor_id, h_dr_cands_buf.data(), h_dr_unary_buf.data(), h_dr_gates_buf.data(), draft_out);
   }
 
   void run_selector_cpu(int32_t anchor_id,

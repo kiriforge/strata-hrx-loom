@@ -4754,24 +4754,26 @@ static int run_dense_transformer(GgufFile& model,
             eng.verify_block_dflash(verify_toks.data(), 1 + n_draft, cp, verify_preds, nullptr, log_fp);
             int32_t bonus_tok = 0;
             int n_acc = strata::dflash::compute_dflash_accept(draft_toks.data(), n_draft, verify_preds.data(), bonus_tok);
-            int n_commit = n_acc + 1;
-            drafter->inject_context_ver(n_commit, cp, nullptr);
             df_rounds++;
             df_total_acc += n_acc;
             df_total_drafted += n_draft;
             cache_tokens.push_back(ct);
+            int emitted_drafts = 0;
             bool stopped_mid = false;
             for (int i = 0; i < n_acc; ++i) {
               int32_t dt = draft_toks[(size_t)i];
               if (!emit_one(dt)) { stopped_mid = true; break; }
               cache_tokens.push_back(dt);
+              emitted_drafts++;
               if (emitted >= avail_max) { stopped_mid = true; break; }
             }
+            int n_commit = 1 + emitted_drafts;
+            drafter->inject_context_ver(n_commit, cp, nullptr);
             cp += n_commit;
             ct = bonus_tok;
-            if (stopped_mid) { cache_valid = false; break; }
+            if (stopped_mid) break;
           }
-          if (hit_custom_stop || hit_stop) cache_valid = false;
+          if (hit_custom_stop) cache_valid = false;
         } else {
           for (int s = 0; s < avail_max; ++s) {
             if (model.is_stop_token(ct)) { hit_stop = true; break; }

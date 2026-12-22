@@ -2568,3 +2568,124 @@ kernel.def @pd_gqa_prefill_causal_f32_f32kv_ring() {
   }
   kernel.return
 }
+
+// 10C. Direct F16 Attention Output -> Q8_1 Bridge (for WMMA FA2 -> INT8 WMMA wo!)
+//      x_f16:  view<[@pd.m] x [@pd.n_head * @pd.head_dim] xf16>
+//      out_q8: [max_m, (n_head * head_dim) / 32] block_q8_1 (36 B / 32 elems)
+//      meta:   view<4xi32> = [m_actual, ...]
+kernel.def @pd_f16_to_q8_1_batch() {
+  %u = index.constant 1 : index
+  %nh = config.get @pd.n_head : index
+  %hd = config.get @pd.head_dim : index
+  %m = config.get @pd.m : index
+  %wg = config.get @pd.wg : index
+  %adim = index.mul %nh, %hd : index
+  %wgm1 = index.sub %wg, %u : index
+  %ap = index.add %adim, %wgm1 : index
+  %gx = index.div %ap, %wg : index
+  kernel.launch.config workgroups(%gx, %m, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%x_f16: buffer, %out_q8: buffer, %meta: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c32 = index.constant 32 : index
+  %zero = scalar.constant 0.0 : f32
+  %nh = config.get @pd.n_head : index
+  %hd = config.get @pd.head_dim : index
+  %m = config.get @pd.m : index
+  %wg = config.get @pd.wg : index
+  %adim = index.mul %nh, %hd : index
+  %nb = index.div %adim, %c32 : index
+  %bx = kernel.workgroup.id<x> : index
+  %bi = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %i0 = index.mul %bx, %wg : index
+  %i = index.add %i0, %tid : index
+  %x_na, %q_na, %mt_na = buffer.assume.noalias %x_f16, %out_q8, %meta : buffer, buffer, buffer
+  %mtv = buffer.view %mt_na[%base] : buffer -> view<4xi32>
+  %ma_i = view.load %mtv[%c0] : view<4xi32> -> i32
+  %ma = index.cast %ma_i : i32 to index
+  %ok_t = index.cmp ult, %bi, %ma : index
+  scf.if %ok_t {
+    %xv = buffer.view %x_na[%base] : buffer -> view<[%m]x[%adim]xf16>
+    %valid = index.cmp ult, %i, %adim : index
+    %val = scf.if %valid -> (f32) {
+      %xh = view.load %xv[%bi, %i] : view<[%m]x[%adim]xf16> -> f16
+      %xf = scalar.extf %xh : f16 to f32
+      scf.yield %xf : f32
+    } else {
+      scf.yield %zero : f32
+    }
+    %qb_loc = index.div %i, %c32 : index
+    %qb_ok = index.cmp ult, %qb_loc, %nb : index
+    %qb_t0 = index.mul %bi, %nb : index
+    %qb_g = index.add %qb_t0, %qb_loc : index
+    %b_end = index.add %i0, %wg : index
+    %full_wg = index.cmp ule, %b_end, %adim : index
+    func.call @pd_store_q8_1_tail_safe(%q_na, %qb_g, %qb_ok, %full_wg, %lane, %val) : (buffer, index, i1, i1, index, f32) -> ()
+  }
+  kernel.return
+}
+
+// 10D. Fused F16 Attention Output * sigmoid(gate_f32) -> Q8_1 Bridge (WMMA FA2 + wgate -> INT8 WMMA wo!)
+//      x_f16:    view<[@pd.m] x [@pd.n_head * @pd.head_dim] xf16>
+//      gate_f32: view<[@pd.m] x [@pd.n_head * @pd.head_dim] xf32>
+//      out_q8:   [max_m, (n_head * head_dim) / 32] block_q8_1 (36 B / 32 elems)
+//      meta:     view<4xi32> = [m_actual, ...]
+kernel.def @pd_apply_attn_gate_f16_to_q8_1_batch() {
+  %u = index.constant 1 : index
+  %nh = config.get @pd.n_head : index
+  %hd = config.get @pd.head_dim : index
+  %m = config.get @pd.m : index
+  %wg = config.get @pd.wg : index
+  %adim = index.mul %nh, %hd : index
+  %wgm1 = index.sub %wg, %u : index
+  %ap = index.add %adim, %wgm1 : index
+  %gx = index.div %ap, %wg : index
+  kernel.launch.config workgroups(%gx, %m, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%x_f16: buffer, %gate_f32: buffer, %out_q8: buffer, %meta: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c32 = index.constant 32 : index
+  %zero = scalar.constant 0.0 : f32
+  %nh = config.get @pd.n_head : index
+  %hd = config.get @pd.head_dim : index
+  %m = config.get @pd.m : index
+  %wg = config.get @pd.wg : index
+  %adim = index.mul %nh, %hd : index
+  %nb = index.div %adim, %c32 : index
+  %bx = kernel.workgroup.id<x> : index
+  %bi = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %i0 = index.mul %bx, %wg : index
+  %i = index.add %i0, %tid : index
+  %x_na, %g_na, %q_na, %mt_na = buffer.assume.noalias %x_f16, %gate_f32, %out_q8, %meta : buffer, buffer, buffer, buffer
+  %mtv = buffer.view %mt_na[%base] : buffer -> view<4xi32>
+  %ma_i = view.load %mtv[%c0] : view<4xi32> -> i32
+  %ma = index.cast %ma_i : i32 to index
+  %ok_t = index.cmp ult, %bi, %ma : index
+  scf.if %ok_t {
+    %xv = buffer.view %x_na[%base] : buffer -> view<[%m]x[%adim]xf16>
+    %gv = buffer.view %g_na[%base] : buffer -> view<[%m]x[%adim]xf32>
+    %valid = index.cmp ult, %i, %adim : index
+    %res = scf.if %valid -> (f32) {
+      %xh = view.load %xv[%bi, %i] : view<[%m]x[%adim]xf16> -> f16
+      %xf = scalar.extf %xh : f16 to f32
+      %g = view.load %gv[%bi, %i] : view<[%m]x[%adim]xf32> -> f32
+      %sg = func.call @pd_sigmoid(%g) : (f32) -> (f32)
+      %p = scalar.mulf %xf, %sg : f32
+      scf.yield %p : f32
+    } else {
+      scf.yield %zero : f32
+    }
+    %qb_loc = index.div %i, %c32 : index
+    %qb_ok = index.cmp ult, %qb_loc, %nb : index
+    %qb_t0 = index.mul %bi, %nb : index
+    %qb_g = index.add %qb_t0, %qb_loc : index
+    %b_end = index.add %i0, %wg : index
+    %full_wg = index.cmp ule, %b_end, %adim : index
+    func.call @pd_store_q8_1_tail_safe(%q_na, %qb_g, %qb_ok, %full_wg, %lane, %res) : (buffer, index, i1, i1, index, f32) -> ()
+  }
+  kernel.return
+}
