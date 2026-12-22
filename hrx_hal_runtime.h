@@ -1,0 +1,113 @@
+#ifndef STRATA_HRX_HAL_RUNTIME_H_
+#define STRATA_HRX_HAL_RUNTIME_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct hrx_hal_runtime_t hrx_hal_runtime_t;
+typedef struct hrx_hal_kernel_t hrx_hal_kernel_t;
+typedef struct hrx_hal_buffer_t hrx_hal_buffer_t;
+typedef struct hrx_hal_cmdbuf_t hrx_hal_cmdbuf_t;
+
+typedef struct hrx_hal_dispatch_desc_t {
+  hrx_hal_kernel_t* kernel;
+  hrx_hal_buffer_t* const* buffers;
+  size_t buffer_count;
+  uint32_t grid_x;
+  uint32_t grid_y;
+  uint32_t grid_z;
+  int barrier_after;
+} hrx_hal_dispatch_desc_t;
+
+int hrx_hal_runtime_create(const char* device_uri,
+                           hrx_hal_runtime_t** out_rt,
+                           char* err_buf, size_t err_cap);
+void hrx_hal_runtime_destroy(hrx_hal_runtime_t* rt);
+
+int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt,
+                       const char* loom_path,
+                       const char* config_text,
+                       const char* kernel_symbol,
+                       hrx_hal_kernel_t** out_kernel,
+                       double* out_parse_ms,
+                       double* out_compile_ms,
+                       double* out_load_ms,
+                       size_t* out_hsaco_bytes,
+                       char* err_buf, size_t err_cap);
+void hrx_hal_kernel_destroy(hrx_hal_kernel_t* kernel);
+
+int hrx_hal_buffer_create(hrx_hal_runtime_t* rt, size_t byte_size,
+                          hrx_hal_buffer_t** out_buf,
+                          char* err_buf, size_t err_cap);
+// Allocate a host-visible, device-accessible spill buffer (GTT / system RAM).
+// Returns non-zero if unsupported or allocation fails so callers can fall back to DMA staging.
+int hrx_hal_buffer_create_spill(hrx_hal_runtime_t* rt, size_t byte_size,
+                                hrx_hal_buffer_t** out_buf,
+                                char* err_buf, size_t err_cap);
+// Query device VRAM total/available bytes (0 if unavailable). Returns 0 on call success.
+int hrx_hal_query_vram_info(hrx_hal_runtime_t* rt,
+                            uint64_t* out_total, uint64_t* out_avail,
+                            char* err_buf, size_t err_cap);
+// Return non-zero if the selected HAL executable target key belongs to the gfx12 (RDNA4) family.
+int hrx_hal_runtime_is_gfx12(const hrx_hal_runtime_t* rt);
+// Copy the selected HAL executable target key into out_buf (empty string if unavailable).
+void hrx_hal_runtime_target_key(const hrx_hal_runtime_t* rt, char* out_buf, size_t out_cap);
+int hrx_hal_buffer_upload(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
+                          const void* src, size_t byte_size,
+                          char* err_buf, size_t err_cap);
+int hrx_hal_buffer_upload_slice(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
+                                size_t dst_offset, const void* src,
+                                size_t byte_size,
+                                char* err_buf, size_t err_cap);
+int hrx_hal_buffer_download(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
+                            void* dst, size_t byte_size,
+                            char* err_buf, size_t err_cap);
+void hrx_hal_buffer_destroy(hrx_hal_buffer_t* buf);
+
+int hrx_hal_run_sync_sequence(hrx_hal_runtime_t* rt,
+                              const hrx_hal_dispatch_desc_t* dispatches,
+                              size_t count,
+                              double* out_elapsed_us,
+                              char* err_buf, size_t err_cap);
+
+int hrx_hal_run_command_buffer(hrx_hal_runtime_t* rt,
+                               const hrx_hal_dispatch_desc_t* dispatches,
+                               size_t count,
+                               int insert_barriers,
+                               double* out_record_us,
+                               double* out_exec_us,
+                               char* err_buf, size_t err_cap);
+int hrx_hal_run_command_buffer_iter(hrx_hal_runtime_t* rt,
+                                    const hrx_hal_dispatch_desc_t* dispatches,
+                                    size_t count,
+                                    int insert_barriers,
+                                    int warmup_iters,
+                                    int bench_iters,
+                                    double* out_p50_exec_us,
+                                    double* out_min_exec_us,
+                                    double* out_record_us,
+                                    char* err_buf, size_t err_cap);
+
+// Reusable pre-recorded command buffer for zero-record-overhead decode loop
+int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
+                          const hrx_hal_dispatch_desc_t* dispatches,
+                          size_t count,
+                          int insert_barriers,
+                          hrx_hal_cmdbuf_t** out_cmd,
+                          double* out_record_us,
+                          char* err_buf, size_t err_cap);
+int hrx_hal_cmdbuf_execute(hrx_hal_runtime_t* rt,
+                           hrx_hal_cmdbuf_t* cmd,
+                           double* out_exec_us,
+                           char* err_buf, size_t err_cap);
+void hrx_hal_cmdbuf_destroy(hrx_hal_cmdbuf_t* cmd);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
+
+#endif  // STRATA_HRX_HAL_RUNTIME_H_

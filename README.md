@@ -1,0 +1,241 @@
+# Strata HRX-Loom
+
+**English** | [日本語 (README.ja.md)](README.ja.md)
+
+[![Version](https://img.shields.io/badge/version-v0.1.0-blue.svg)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![CI](https://img.shields.io/badge/CI-offline%20%2B%20hygiene-informational.svg)](.github/workflows/ci.yml)
+
+A standalone, high-performance **direct-GGUF inference engine for AMD GPUs** built on [ROCm/hrx-system](THIRD_PARTY_NOTICES.md) (HRX-Loom).
+It executes **Qwen4-35B-A3B** (MoE + PLE + MTP), **Meta Muse Glimmer 1.5 30B** (`muse-glimmer`), and **generic Dense Transformers** (`gemma3`, `gemma2`, `gemma`, `llama`, `qwen2`, `qwen3`, `mistral`) **directly from GGUF without conversion**.
+
+- **RDNA4 (`gfx1201`) Wave32 WMMA prefill + FlashAttention-2 + 16-WG GPU MoE grouping**
+- **Reusable `SpeculativeGate` + `blk.40` MTP `T=4` zero-snapshot verification + zero-VRAM `SuffixDrafter`**
+- **Automatic VRAM overflow offloading** (VRAM → GTT host-shared memory → reusable DMA staging) & **single-file embedded PLE detection**
+- **Zero-dependency OpenAI-compatible API server** (`server.py`, Python stdlib only) with `tools`/`tool_calls`, `reasoning_content` separation, Prefix Cache, `--auto-unload`, `POST /api/unload`, and a lightweight Anthropic `POST /v1/messages` adapter
+- **Multi-target portability gate** (`verify_gate.py`): 20 `.loom` modules validated across `amdgpu:gfx1201` (Wave32), `amdgpu:gfx11-generic` (Wave32), and `amdgpu:gfx942` (Wave64)
+
+---
+
+## Verified Benchmark Highlights (AMD Radeon RX 9070 XT, 16 GB VRAM)
+
+All numbers below were measured on Windows with AMD Radeon RX 9070 XT (`gfx1201`, 64 CU, 16 GB VRAM) against same-GPU reference engines.
+
+### 1. Batched Prefill (RDNA4 Wave32 WMMA + FlashAttention-2, 2w+5r warm median)
+
+| Model / Workload | **Strata HRX-Loom E2E** | **Strata HRX-Loom GPU-only** | Reference (same GPU) | Speedup |
+| :--- | ---: | ---: | ---: | :--- |
+| `Qwen4 Q2_K_XL` `pp512` (`chunk=512, mtp=3`) | **`3,347.53 tok/s`** | **`3,890.24 tok/s`** | `RustingStrata v1.8.8`: `2,382.3` | **E2E +40.5% / GPU 1.63×** |
+| `Qwen4 Q2_K_XL` `pp512` (`chunk=512, mtp=0`) | **`3,402.56 tok/s`** | **`3,860.97 tok/s`** | `RustingStrata v1.8.8`: `2,361.4` | **E2E +44.1% / GPU 1.64×** |
+| `Qwen4 Q2_K_XL` `pp2048` (`chunk=1024, mtp=3`) | **`3,633.10 tok/s`** | **`4,133.79 tok/s`** | `RustingStrata v1.8.8`: `2,871.6` | **E2E +26.5% / GPU 1.44×** |
+| `Qwen4 Q2_K_XL` `pp2048` (`chunk=1024, mtp=0`) | **`3,692.08 tok/s`** | **`4,204.57 tok/s`** | `RustingStrata v1.8.8`: `2,990.0` | **E2E +23.5% / GPU 1.41×** |
+| `Gemma 3 4B Q4_K_M` `pp512` (`chunk=512`) | **`7,315.73 tok/s`** | **`7,675.27 tok/s`** | `llama.cpp Vulkan`: `7,432.67` | **GPU-only +242.6 tok/s** |
+| `Gemma 3 4B Q4_K_M` `pp2048` (`chunk=1024`) | **`8,618.27 tok/s`** | **`9,073.97 tok/s`** | `llama.cpp Vulkan`: `7,892.03` | **E2E +9.2% / GPU 1.15×** |
+| `Gemma 3 4B Q4_K_M` `pp2048` (`chunk=2048`) | **`8,822.33 tok/s`** | **`9,325.02 tok/s`** | `llama.cpp Vulkan`: `7,892.03` | **E2E +11.8% / GPU 1.18×** |
+| `Gemma 3 27B Q4_K_M` `pp256` (`GTT 25L, c=64`) | **`202.51 tok/s`** | **`202.98 tok/s`** | — | **6.7× vs initial DP4A** |
+
+### 2. Decode & Speculative Decoding (`Qwen4-35B-A3B`)
+
+| Mode / Engine | Synthetic (`synth`) | Natural (`natural`) | Notes |
+| :--- | ---: | ---: | :--- |
+| **Strata HRX-Loom (`T=1`)** | — | **`146–153 tok/s`** | Non-speculative baseline across 4 quantizations |
+| **Strata HRX-Loom (`MTP=3 + Suffix`)** | **`393.85 tok/s`** | **`197.04 tok/s`** | `draft_vocab=65536`, `SuffixDrafter` full hit on synth |
+| **Strata HRX-Loom (`MTP=3`, `--max-seq 4096`)** | **`362.45–363.80 tok/s`** | **`225.45–227.43 tok/s`** | Optimized `moe_experts_t4.loom`, 100% greedy parity |
+| `Strata v0.2.37` (reference) | `211.71 tok/s` | `146.82 tok/s` | External baseline |
+| `RustingStrata v1.8.8` (reference) | `282.5 tok/s` | — | External baseline |
+
+### 3. Meta Muse Glimmer 1.5 30B (`muse-glimmer`) vs `llama.cpp Vulkan`
+
+| Model | Metric | **Strata HRX-Loom E2E / GPU-only** | `llama.cpp Vulkan` | Result |
+| :--- | :--- | ---: | ---: | :--- |
+| `UD-IQ3_XXS` (`12.21 GiB`, 52/52 VRAM) | `pp512` (`chunk=512`) | **`1,314.41 / 1,335.54 tok/s`** | `1,245.69 ± 29.85` | **+5.5% / +7.2%** |
+| `UD-IQ3_XXS` (`12.21 GiB`, 52/52 VRAM) | `pp2048` (`chunk=1024`) | **`1,316.15 / 1,333.18 tok/s`** | `1,261.42 ± 0.62` | **+4.3% / +5.7%** |
+| `UD-IQ3_XXS` (`12.21 GiB`, 52/52 VRAM) | `tg64` | **`36.58 / 36.31 tok/s`** *(`wmma=off`: `36.81 / 36.57`)* | `38.09 ± 1.70` | 96.0–96.6%, exact EN/JA parity |
+| `UD-Q4_K_XL` (`14.60 GiB`, GTT 3L) | `pp512` (`chunk=256`) | **`732.95 / 739.03 tok/s`** | `614.92 ± 0.93` | **+19.2% / +20.2%** |
+| `UD-Q4_K_XL` (`14.60 GiB`, GTT 3L) | `tg64` | **`17.42 / 17.23 tok/s`** | `8.88 ± 0.07` | **1.96× faster** |
+
+### 4. Large VRAM-Overflow Models (`> 15 GiB` on 16 GB VRAM)
+
+| Model | Size / Type | Placement | Measured Throughput | Notes |
+| :--- | :--- | :--- | ---: | :--- |
+| `Qwen4 Uncensored-ja-IQ3_XXS` | `24.07 GiB` (1-file PLE) | `12.87 GiB` VRAM (`40/40`) | **JA `96.34` / EN `97.83 tok/s`** | Auto embedded-PLE bypass, zero OOM |
+| `Qwen4 GSQ-RCO-IQ3_S` | `15.47 GiB` (boundary MoE) | GTT 4L + `MTP=3` | **`110.82 tok/s`** | `accept=64.6%` |
+| `Qwen4 UD-IQ4_XS` | `19.11 GiB` (K-quant MoE) | GTT 13L / `staging` 14L | **GTT `67.37` / `staging` `25.77 tok/s`** | Safe `T=1` fallback for `blk.40 Q5_K` |
+| `Gemma 3 4B Q4_K_M` | `2.32 GiB` (Dense) | VRAM (`34/34`) | **JA `142.12` / EN `124.96 tok/s`** | 96.3% of `llama.cpp` JA, exact text match |
+| `Gemma 3 27B Q4_K_M` | `15.41 GiB` (Dense) | GTT 25L / `staging` 26L | **GTT `4.26–4.85` / `staging` `3.22 tok/s`** | Zero OOM, EN/JA verified |
+
+> **Note**: Actual throughput depends on quantization mix, prompt length, draft acceptance rate, and `--max-seq`.
+
+---
+
+## Supported Architectures & Quantizations
+
+### Architectures
+- **`qwen4exp`**: Qwen4-35B-A3B family (40 layers, or 41 with `blk.40` MTP, `n_embd=2048`), PLE/Engram tables, HyperConnections, GDN + QSA hybrid attention.
+- **`muse-glimmer`**: Meta Muse Glimmer 1.5 30B (Gated-GQA, SWA×3+NoPE period with Normal RoPE, `post_norm_eps=1e-8`, unweighted Embedding RMSNorm `1e-5`, `logit_scale` + `softcap=20`, `inkling2` GPT-4o-style pre-tokenizer, `eot`/`eos` stop).
+- **Generic Dense Transformers** ([`dense_transformer.hpp`](dense_transformer.hpp)): `gemma3`, `gemma2`, `gemma`, `llama`, `qwen2`, `qwen3`, `mistral` (SentencePiece/BPE auto-switch, Tied Embedding, SWA+Global 5:1 with Linear RoPE scaling, QK-Norm, Post-Attn/FFN Norm, GeGLU/SwiGLU, QKV Bias, Logit Softcap).
+
+### GGUF Quantization Matrix
+| Category | Supported Types |
+| :--- | :--- |
+| Dense / shared weights | `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_XXS`, `IQ3_S`, `IQ2_S`, `F16`, `BF16`, `F32` |
+| Routed MoE experts | `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `IQ1_M`, `IQ4_XS`, `Q4_K`, `Q5_K` |
+| PLE / Engram tables | `Q8_0` (`136 B/row`), `IQ4_NL` (`72 B/row`), auto-detected externally or embedded inside a single GGUF |
+| Token embeddings (`token_embd`) | All 12 types above (overflow-safe generic CPU row decoder; Tied Embedding supported) |
+
+---
+
+## Portability Principles
+
+1. **No hardcoded target constants or machine paths**: Shapes, tiles, and workgroup sizes live in `.loom` `config.def` blocks, and wave width uses `target.subgroup.size`. All build/runtime paths are resolved via environment variables or relative to the executable/script.
+2. **Strict separation of generic and architecture-specific layers**: Runtime code ([`speculative_gate.hpp`](speculative_gate.hpp), [`hrx_hal_runtime.c`](hrx_hal_runtime.c), [`dense_transformer.hpp`](dense_transformer.hpp)) and 17 generic `.loom` modules target Wave32 (`gfx1201`, `gfx11-generic`) and Wave64 (`gfx942`). RDNA4 Wave32 WMMA kernels are isolated in 3 `*_gfx12.loom` files (`prefill_wmma_dense_gfx12.loom`, `prefill_wmma_moe_gfx12.loom`, `prefill_wmma_attn_gfx12.loom`) with automatic fallback to generic DP4A on non-`gfx12` targets (`54/54 PASS, skipped 6 arch-specific`).
+3. **Non-destructive coexistence**: Every optimization and decode/prefill/offload mode is toggled via CLI flags or `STRATA_HRX_*` environment variables.
+
+---
+
+## Build Instructions
+
+### Prerequisites
+- Clang / LLVM-MinGW (Windows) or Clang / GCC (Linux), C17 / C++20
+- CMake 3.20+ and Ninja
+- External HRX-Loom runtime & compiler (`ROCm/hrx-system` headers, `loomc.dll` / `libloomc.so`, `iree.dll` / `libiree.so`, `loom-compile`)
+
+### Windows (PowerShell)
+
+```powershell
+$env:HRX_SYSTEM_DIR   = "<path-to>/hrx-system"
+$env:HRX_LOOM_BIN_DIR = "<path-to>/hrx-loom-bin"
+
+cmake -S . -B build -G Ninja
+cmake --build build -j 8
+cmake --install build --prefix <install-dir>
+```
+
+You can also pass `-DHRX_LOOMC_INCLUDE_DIR`, `-DHRX_IREE_INCLUDE_DIR`, `-DHRX_LOOMC_DLL`, and `-DHRX_IREE_DLL` explicitly. The legacy `T=1`-only `strata_hrx_e2e` target is `OFF` by default (`-DSTRATA_HRX_BUILD_LEGACY_E2E=ON` to enable).
+
+### Linux
+
+```bash
+export HRX_SYSTEM_DIR=/path/to/hrx-system
+export HRX_LOOM_BIN_DIR=/path/to/hrx-loom-bin
+
+cmake -S . -B build -G Ninja
+cmake --build build -j "$(nproc)"
+
+export LD_LIBRARY_PATH="$HRX_LOOM_BIN_DIR:$LD_LIBRARY_PATH"
+export PATH="$HRX_LOOM_BIN_DIR:$PATH"
+```
+
+---
+
+## CLI Usage
+
+```powershell
+$env:PATH = "<path-to>/hrx-loom-bin;$env:PATH"
+$env:STRATA_HRX_BARRIER_SCOPE = "1"
+
+./build/strata_hrx_mtp.exe `
+  --model "<path-to>/model-00001-of-00002.gguf" `
+  --ngram auto `
+  --dp4a-ultra `
+  --max-seq 4096 `
+  --mtp 3 `
+  --draft-vocab 65536 `
+  --prefill-wmma auto `
+  --offload auto `
+  --prompt "Explain speculative decoding in one sentence." `
+  --max-tokens 128
+```
+
+### Key CLI Flags & Environment Variables
+
+| Flag | Environment Variable | Description |
+| :--- | :--- | :--- |
+| `--model <path.gguf>` | `STRATA_HRX_MODEL` | Main GGUF file (shard 1) |
+| `--ngram <path\|auto>` | `STRATA_HRX_NGRAM` | PLE/Engram GGUF (`auto` searches near model or uses embedded PLE) |
+| `--device <uri>` | `STRATA_HRX_DEVICE` | HAL device URI (auto-detected via `amdf-info` if omitted) |
+| `--prompt <text>` / `--prompt-file <path>` | — | UTF-8 text prompt (Windows `GetCommandLineW` supported) or file |
+| `--max-seq <N>` | `STRATA_HRX_MAX_SEQ` | Context limit (`256..32768`, default `4096`) |
+| `--mtp <0\|3>` | — | `0` = `T=1`, `3` = `SpeculativeGate` + `blk.40` MTP speculative decode |
+| `--draft-vocab <K>` | — | Sparse draft LM head vocab size (`0` = full vocab, e.g. `65536`) |
+| `--mtp-hnorm <stream\|pooled>` | — | MTP hidden RMSNorm mode (default `stream`) |
+| `--suffix` / `--no-suffix` | — | Toggle zero-VRAM `SuffixDrafter` hybrid lookahead (default on) |
+| `--temperature` / `--temp`, `--top-p`, `--top-k`, `--seed` | — | Host nucleus sampling when `temp > 0` (`<= 0` uses fast GPU argmax/MTP) |
+| `--prefill-chunk <N>` | `STRATA_HRX_PREFILL_CHUNK` | Batch prefill chunk (`0` = auto, `1` = sequential `T=1`, `2..2048`) |
+| `--prefill-wmma <auto\|on\|off>` | `STRATA_HRX_PREFILL_WMMA` | RDNA4 WMMA prefill toggle (auto-falls back to DP4A on non-`gfx12`) |
+| `--bench-pp <N>` / `--bench-pp-iters <K>` | `STRATA_HRX_BENCH_PP_ITERS` | Pure prefill benchmark (cold + warm median, default `K=5`) |
+| `--vram-budget-mb <N>` | `STRATA_HRX_VRAM_BUDGET_MB` | VRAM budget in MiB (`0` = auto with safety margin) |
+| `--offload <auto\|gtt\|staging\|none>` | `STRATA_HRX_OFFLOAD` | Overflow offloading policy (default `auto`) |
+| `--serve-stdio` | — | Resident JSON-lines worker mode (`health` / `generate` / `quit`) |
+| `--json-out <file.json>` | — | Output metrics, `generated_ids`, and `oracle_top5` |
+| `--version` / `--help` | — | Print version (`0.1.0`) or help |
+
+Additional tuning/debug env vars: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1`, `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`.
+
+---
+
+## OpenAI-Compatible API Server (`server.py`)
+
+[`server.py`](server.py) uses **Python standard library only** (zero pip dependencies) and manages a resident `strata_hrx_mtp --serve-stdio` worker.
+
+```powershell
+$env:STRATA_HRX_MODEL        = "<path-to>/model-00001-of-00002.gguf"
+$env:STRATA_HRX_NGRAM        = "auto"
+$env:STRATA_HRX_LOOM_BIN_DIR = "<path-to>/hrx-loom-bin"
+
+python server.py --port 8088 --alias my-local-model --mtp 3 --draft-vocab 65536 --auto-unload 600
+```
+
+### Endpoints
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/health` | Health status (`status`, `service`, `model`, `arch`, `unloaded`, `max_context`, `waiting`; returns `200` when unloaded, `503` if crashed) |
+| `POST` | `/api/unload` | Immediately stop worker subprocess and free VRAM/RAM (`{"status":"ok","unloaded":true}`) |
+| `GET` | `/v1/models`, `/v1/models/<id>` | Loaded model metadata (`404` on ID mismatch) |
+| `POST` | `/v1/completions` | Text completion (`stream: true/false`) |
+| `POST` | `/v1/chat/completions` | Chat completion (`stream: true/false`, auto template, `tools`/`tool_calls`, `reasoning_effort`, `reasoning_content`) |
+| `POST` | `/v1/messages` | Lightweight Anthropic Messages API adapter (non-stream & SSE) |
+
+### Server Highlights
+- **Auto chat templates**: Detects `qwen` (`<|im_start|>`), `gemma` (`<start_of_turn>` with `system` merge), `llama3` (`<|start_header_id|>`), and `muse` (`<|begin_of_text|><|start|>role<|message|>...<|eot|>`) from engine `ready.arch` (`--chat-template` override available).
+- **Reasoning separation**: Splits `<think>...</think>` and `muse-glimmer` `to=self` channels into `reasoning_content` for both JSON and SSE responses (`--raw-think` disables separation).
+- **Tool calling & `reasoning_effort`**: Supports OpenAI `tools`/`tool_choice`/`role: "tool"` and extracts `message.tool_calls` (with `finish_reason: "tool_calls"`), plus `reasoning_effort: "off"` fast-answer prefixing on Qwen models.
+- **Prefix Cache**: Commit-synchronized raw-text prefix cache (`done.prefix_cached`) + bounded SHA-256 history LRU (`--no-chat-prefix-cache` to disable). Verified 4-turn consecutive HIT on Qwen4 (`TTFT 4,298 → 226.6 ms`, **19.0×**) and Turn 2 HIT on Muse Glimmer (`TTFT 3,239 → 109.4 ms`, **29.6×**).
+- **Lifecycle & security**: `--alias` (`STRATA_HRX_ALIAS`), `--auto-unload <sec>` (`STRATA_HRX_AUTO_UNLOAD`) with transparent reload on next request, `--api-key` (`STRATA_HRX_API_KEY`) Bearer auth on `/v1/*`, `--max-body-bytes` (`413`), strict input validation (`400`), crash detection + auto-respawn, and `timings` output (`predicted_per_second`, `prompt_per_second`, `prefix_cached`).
+
+---
+
+## Verification Gate & Offline Tests
+
+```bash
+# Offline unit tests (no GPU, models, or loom-compile required)
+python -m py_compile server.py verify_gate.py
+python server.py --self-test
+python verify_gate.py --self-test
+
+# Multi-target Loom compile gate (CPU only, all 20 .loom files)
+export STRATA_HRX_LOOM_BIN_DIR=/path/to/hrx-loom-bin
+python verify_gate.py --compile-only
+
+# Full manifest-driven verification (compile + logits health + T=1 vs MTP parity + perf)
+python verify_gate.py --manifest models.json --max-seq 4096 --mtp 3 --draft-vocab 65536 --out-md results/gate.md
+```
+
+`tests/test_offline_core.cpp` validates `SpeculativeGate` truncation, `SuffixDrafter`, JSON unescaping, `SentencePieceTokenizer`, 12-type row decoding, and prefill chunk policies (run automatically in [CI](.github/workflows/ci.yml)).
+
+---
+
+## Known Limitations
+- **Non-linear RoPE scaling**: `rope.scaling.type == "llama3"` (e.g., Llama 3.1/3.2) is not yet implemented and is safely skipped with a warning (Gemma 3 `linear` scaling is fully supported).
+- **Qwen4 automatic `T=1` fallbacks**: Models where `blk.40.nextn.eh_proj.weight` is not `Q4_K` (e.g., `UD-IQ4_XS` with `Q5_K`) or `blk.0..39.hc_*_down_inject.weight` is not `Q8_0` (e.g., `Uncensored-ja-IQ3_XXS`) automatically fall back to `T=1` decode for safety.
+- **Prefix Cache branching**: Sequential multi-turn chat hits automatically via the history LRU; arbitrary mid-conversation branch rewind (LCP) is a future enhancement.
+- **Platform verification**: CMake supports Linux and Windows, while full GPU benchmarks were executed on Windows + RX 9070 XT (`gfx1201`).
+- **Sampling path**: `temperature > 0` runs host nucleus sampling on the `T=1` path (`temperature <= 0` uses fast GPU argmax / MTP=3).
+
+---
+
+## Contributing, Contact & License
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · [RELEASE_NOTES_v0.1.0.md](RELEASE_NOTES_v0.1.0.md)
+- **Contact / Consulting**: For bug reports, feature requests, custom model porting, or RDNA4/AMD GPU optimization inquiries, please open an issue or discussion at [github.com/kiriforge](https://github.com/kiriforge).
+- Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream credits (`ROCm/hrx-system`, `ggml-org/llama.cpp`, `Niko1221/Strata`, `RustingStudio/RustingStrata`).

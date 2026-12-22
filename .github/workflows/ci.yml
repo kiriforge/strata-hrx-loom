@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    name: Offline Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile and run Python offline self-tests
+        run: |
+          python -m py_compile server.py verify_gate.py
+          python server.py --self-test
+          python verify_gate.py --self-test
+
+      - name: Build and run C++ offline core tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -I. tests/test_offline_core.cpp -o "${RUNNER_TEMP}/test_offline_core"
+          "${RUNNER_TEMP}/test_offline_core"
+
+      - name: Build and run C++ offline core tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Get-Command clang++ -ErrorAction SilentlyContinue) {
+            clang++ -std=c++20 -O2 -Wall -Wextra -I. tests/test_offline_core.cpp -o "$env:RUNNER_TEMP\test_offline_core.exe"
+          } elseif (Get-Command g++ -ErrorAction SilentlyContinue) {
+            g++ -std=c++20 -O2 -Wall -Wextra -I. tests/test_offline_core.cpp -o "$env:RUNNER_TEMP\test_offline_core.exe"
+          } else {
+            cl /std:c++20 /O2 /EHsc /I. tests/test_offline_core.cpp /Fe:"$env:RUNNER_TEMP\test_offline_core.exe"
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\test_offline_core.exe"
+
+  hygiene-guard:
+    name: Portability & Hygiene Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Reject hardcoded machine paths, GPU UUIDs, and stray binaries
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(".")
+          skip_dirs = {".git", "build", "results", "__pycache__", ".pytest_cache"}
+          # Build regexes without self-matching literals inside this workflow
+          path_pat = re.compile(r"(?:[A-Za-z]:[/\\](?:Users|hrx-strata|llm)[/\\]|file:///+[A-Za-z]:)")
+          uuid_pat = re.compile(r"amdgpu://id/[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9]+")
+          secret_pat = re.compile(r"(?:ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{24,}|AKIA[0-9A-Z]{16})")
+          bad_exts = {".exe", ".dll", ".obj", ".o", ".hsaco", ".pdb", ".ilk", ".exp", ".pyc"}
+
+          errors = []
+          for p in sorted(root.rglob("*")):
+              if any(part in skip_dirs for part in p.parts):
+                  continue
+              if not p.is_file():
+                  continue
+              if p.suffix.lower() in bad_exts:
+                  errors.append(f"Stray binary artifact tracked: {p}")
+                  continue
+              if p.parts == (".github", "workflows", "ci.yml"):
+                  continue
+              try:
+                  text = p.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              for idx, line in enumerate(text.splitlines(), 1):
+                  if path_pat.search(line):
+                      errors.append(f"{p}:{idx}: hardcoded machine path")
+                  if uuid_pat.search(line):
+                      errors.append(f"{p}:{idx}: hardcoded GPU UUID")
+                  if secret_pat.search(line):
+                      errors.append(f"{p}:{idx}: potential secret token")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print("Hygiene guard passed (0 hits).")
+          PY

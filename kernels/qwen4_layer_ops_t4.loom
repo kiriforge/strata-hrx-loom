@@ -1,0 +1,2064 @@
+// Phase 10: Batched T=4 Speculative Verification & Commit Layer Ops + blk.40 MTP Helpers
+// Zero-Snapshot Read-Only GDN Verify + Exact n_acc Commit!
+// Portability: All dimensions externalized via config.def.
+
+config.def @qt.n_embd = 2048 : index
+config.def @qt.hc = 4 : index
+config.def @qt.gdn_hk = 16 : index
+config.def @qt.gdn_hv = 32 : index
+config.def @qt.gdn_s = 128 : index
+config.def @qt.qsa_hq = 16 : index
+config.def @qt.qsa_hkv = 2 : index
+config.def @qt.qsa_hd = 256 : index
+config.def @qt.qsa_max_seq = 2048 : index
+config.def @qt.vocab = 248320 : index
+config.def @qt.batch = 4 : index
+
+func.def inline @qt_sigmoid(%x: f32) -> (f32) {
+  %one = scalar.constant 1.0 : f32
+  %nx = scalar.negf %x : f32
+  %ex = scalar.expf<afn> %nx : f32
+  %dn = scalar.addf %one, %ex : f32
+  %res = scalar.divf %one, %dn : f32
+  func.return %res : f32
+}
+
+func.def inline @qt_store_q8_1_warp(%q_na: buffer, %q8_blk: index, %lane: index, %xv: f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %blk_b = index.constant 36 : offset
+  %qs_off = index.constant 4 : offset
+  %zero = scalar.constant 0.0 : f32
+  %c127 = scalar.constant 127.0 : f32
+  %c_neg127 = scalar.constant -127.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %neg_half = scalar.constant -0.5 : f32
+  %sg = target.subgroup.size : index
+  %is_w32 = index.cmp eq, %sg, %c32 : index
+  scf.if %is_w32 {
+    %ax = scalar.absf %xv : f32
+    %amax = kernel.subgroup.reduce<maxnumf> %ax : f32
+    %dq = scalar.divf %amax, %c127 : f32
+    %nz = scalar.cmpf ogt, %dq, %zero : f32
+    %inv_dr = scalar.divf %c127, %amax : f32
+    %inv_d = scf.select %nz, %inv_dr, %zero : f32
+    %scaled = scalar.mulf %xv, %inv_d : f32
+    %cl0 = scalar.maxnumf %scaled, %c_neg127 : f32
+    %cl1 = scalar.minnumf %cl0, %c127 : f32
+    %is_neg = scalar.cmpf olt, %cl1, %zero : f32
+    %bias = scf.select %is_neg, %neg_half, %half : f32
+    %rnd = scalar.addf %cl1, %bias : f32
+    %qi = scalar.fptosi %rnd : f32 to i32
+    %qb = scalar.trunci %qi : i32 to i8
+    %bo = index.scale %q8_blk, %blk_b : index, offset -> offset
+    %qa = index.add %bo, %qs_off : offset
+    %qv = buffer.view %q_na[%qa] : buffer -> view<32xi8>
+    view.store %qb, %qv[%lane] : i8, view<32xi8>
+    %sx = kernel.subgroup.reduce<addf> %xv : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %hv = buffer.view %q_na[%bo] : buffer -> view<2xf16>
+      %df16 = scalar.fptrunc %dq : f32 to f16
+      %sf16 = scalar.fptrunc %sx : f32 to f16
+      view.store %df16, %hv[%c0] : f16, view<2xf16>
+      view.store %sf16, %hv[%c1] : f16, view<2xf16>
+    }
+  } else {
+    // Wave64 safe path: 1 subgroup holds two 32-elem Q8_1 blocks (lanes 0..31 & 32..63).
+    // Two-pass masked subgroup reduce avoids LDS/barriers while keeping exact per-block scales.
+    %is_lo = index.cmp ult, %lane, %c32 : index
+    %lane32 = index.rem %lane, %c32 : index
+    %ax = scalar.absf %xv : f32
+    %ax0 = scf.select %is_lo, %ax, %zero : f32
+    %xv0 = scf.select %is_lo, %xv, %zero : f32
+    %amax0 = kernel.subgroup.reduce<maxnumf> %ax0 : f32
+    %sx0 = kernel.subgroup.reduce<addf> %xv0 : f32
+    %ax1 = scf.select %is_lo, %zero, %ax : f32
+    %xv1 = scf.select %is_lo, %zero, %xv : f32
+    %amax1 = kernel.subgroup.reduce<maxnumf> %ax1 : f32
+    %sx1 = kernel.subgroup.reduce<addf> %xv1 : f32
+    %amax = scf.select %is_lo, %amax0, %amax1 : f32
+    %sx = scf.select %is_lo, %sx0, %sx1 : f32
+    %dq = scalar.divf %amax, %c127 : f32
+    %nz = scalar.cmpf ogt, %dq, %zero : f32
+    %inv_dr = scalar.divf %c127, %amax : f32
+    %inv_d = scf.select %nz, %inv_dr, %zero : f32
+    %scaled = scalar.mulf %xv, %inv_d : f32
+    %cl0 = scalar.maxnumf %scaled, %c_neg127 : f32
+    %cl1 = scalar.minnumf %cl0, %c127 : f32
+    %is_neg = scalar.cmpf olt, %cl1, %zero : f32
+    %bias = scf.select %is_neg, %neg_half, %half : f32
+    %rnd = scalar.addf %cl1, %bias : f32
+    %qi = scalar.fptosi %rnd : f32 to i32
+    %qb = scalar.trunci %qi : i32 to i8
+    %bo = index.scale %q8_blk, %blk_b : index, offset -> offset
+    %qa = index.add %bo, %qs_off : offset
+    %qv = buffer.view %q_na[%qa] : buffer -> view<32xi8>
+    view.store %qb, %qv[%lane32] : i8, view<32xi8>
+    %is0 = index.cmp eq, %lane32, %c0 : index
+    scf.if %is0 {
+      %hv = buffer.view %q_na[%bo] : buffer -> view<2xf16>
+      %df16 = scalar.fptrunc %dq : f32 to f16
+      %sf16 = scalar.fptrunc %sx : f32 to f16
+      view.store %df16, %hv[%c0] : f16, view<2xf16>
+      view.store %sf16, %hv[%c1] : f16, view<2xf16>
+    }
+  }
+  func.return
+}
+
+// ---------------------------------------------------------------------------
+// 1. HC Write + RMSNorm + Q8_1 (T=4) & HC RMSNorm + Q8_1 (T=4) & HC Mix + Q8_1 (T=4)
+// ---------------------------------------------------------------------------
+kernel.def @hc_rmsnorm_q8_1_t4() {
+  %u = index.constant 1 : index
+  %hc = config.get @qt.hc : index
+  %bt = config.get @qt.batch : index
+  %wg = index.constant 1024 : index
+  kernel.launch.config workgroups(%hc, %bt, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%x: buffer, %w: buffer, %y: buffer, %q8_out: buffer) {
+  %base = index.constant 0 : offset
+  %c32 = index.constant 32 : index
+  %c1024 = index.constant 1024 : index
+  %hc = config.get @qt.hc : index
+  %dim = config.get @qt.n_embd : index
+  %c = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %nb_per_c = index.div %dim, %c32 : index
+  %nb_per_t = index.mul %hc, %nb_per_c : index
+  %q8_t = index.mul %t, %nb_per_t : index
+  %q8_c0 = index.mul %c, %nb_per_c : index
+  %q8_c = index.add %q8_t, %q8_c0 : index
+  %d1 = index.add %tid, %c1024 : index
+  %one = scalar.constant 1.0 : f32
+  %eps = scalar.constant 1e-6 : f32
+  %x_na, %w_na, %y_na, %q_na = buffer.assume.noalias %x, %w, %y, %q8_out : buffer, buffer, buffer, buffer
+  %xv = buffer.view %x_na[%base] : buffer -> view<4x[%hc]x[%dim]xf32>
+  %wv = buffer.view %w_na[%base] : buffer -> view<[%hc]x[%dim]xf32>
+  %yv = buffer.view %y_na[%base] : buffer -> view<4x[%hc]x[%dim]xf32>
+  %v0 = view.load %xv[%t, %c, %tid] : view<4x[%hc]x[%dim]xf32> -> f32
+  %v1 = view.load %xv[%t, %c, %d1] : view<4x[%hc]x[%dim]xf32> -> f32
+  %s0 = scalar.mulf<contract> %v0, %v0 : f32
+  %s1 = scalar.mulf<contract> %v1, %v1 : f32
+  %ss = scalar.addf<reassoc|contract> %s0, %s1 : f32
+  %tot = kernel.workgroup.reduce<addf> %ss : f32
+  %dim_i = index.cast %dim : index to i32
+  %dim_f = scalar.sitofp %dim_i : i32 to f32
+  %mean = scalar.divf %tot, %dim_f : f32
+  %ve = scalar.addf %mean, %eps : f32
+  %rms = scalar.sqrtf %ve : f32
+  %inv = scalar.divf %one, %rms : f32
+  %g0 = view.load %wv[%c, %tid] : view<[%hc]x[%dim]xf32> -> f32
+  %g1 = view.load %wv[%c, %d1] : view<[%hc]x[%dim]xf32> -> f32
+  %vn0 = scalar.mulf %v0, %inv : f32
+  %vn1 = scalar.mulf %v1, %inv : f32
+  %o0 = scalar.mulf %vn0, %g0 : f32
+  %o1 = scalar.mulf %vn1, %g1 : f32
+  view.store %o0, %yv[%t, %c, %tid] : f32, view<4x[%hc]x[%dim]xf32>
+  view.store %o1, %yv[%t, %c, %d1] : f32, view<4x[%hc]x[%dim]xf32>
+  %db0 = index.div %tid, %c32 : index
+  %db1 = index.div %d1, %c32 : index
+  %qb0 = index.add %q8_c, %db0 : index
+  %qb1 = index.add %q8_c, %db1 : index
+  func.call @qt_store_q8_1_warp(%q_na, %qb0, %lane, %o0) : (buffer, index, index, f32) -> ()
+  func.call @qt_store_q8_1_warp(%q_na, %qb1, %lane, %o1) : (buffer, index, index, f32) -> ()
+  kernel.return
+}
+
+kernel.def @fused_hc_write_rmsnorm_q8_1_t4() {
+  %u = index.constant 1 : index
+  %hc = config.get @qt.hc : index
+  %bt = config.get @qt.batch : index
+  %wg = index.constant 1024 : index
+  kernel.launch.config workgroups(%hc, %bt, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%R: buffer, %out: buffer, %inj: buffer, %w_norm: buffer, %xn: buffer, %q8_out: buffer) {
+  %base = index.constant 0 : offset
+  %c32 = index.constant 32 : index
+  %c1024 = index.constant 1024 : index
+  %hc = config.get @qt.hc : index
+  %dim = config.get @qt.n_embd : index
+  %c = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %nb_per_c = index.div %dim, %c32 : index
+  %nb_per_t = index.mul %hc, %nb_per_c : index
+  %q8_t = index.mul %t, %nb_per_t : index
+  %q8_c0 = index.mul %c, %nb_per_c : index
+  %q8_c = index.add %q8_t, %q8_c0 : index
+  %d1 = index.add %tid, %c1024 : index
+  %one = scalar.constant 1.0 : f32
+  %two = scalar.constant 2.0 : f32
+  %eps = scalar.constant 1e-6 : f32
+  %hc_i = index.cast %hc : index to i32
+  %hc_f = scalar.sitofp %hc_i : i32 to f32
+  %r_na, %o_na, %ij_na, %w_na, %x_na, %q_na = buffer.assume.noalias %R, %out, %inj, %w_norm, %xn, %q8_out : buffer, buffer, buffer, buffer, buffer, buffer
+  %rv = buffer.view %r_na[%base] : buffer -> view<4x[%hc]x[%dim]xf32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<4x[%dim]xf32>
+  %ijv = buffer.view %ij_na[%base] : buffer -> view<4x[%hc]xf32>
+  %wv = buffer.view %w_na[%base] : buffer -> view<[%hc]x[%dim]xf32>
+  %xv = buffer.view %x_na[%base] : buffer -> view<4x[%hc]x[%dim]xf32>
+  %ij = view.load %ijv[%t, %c] : view<4x[%hc]xf32> -> f32
+  %ijs = scalar.divf %ij, %hc_f : f32
+  %sg = func.call @qt_sigmoid(%ijs) : (f32) -> (f32)
+  %g = scalar.mulf %two, %sg : f32
+  %ro0 = view.load %rv[%t, %c, %tid] : view<4x[%hc]x[%dim]xf32> -> f32
+  %ro1 = view.load %rv[%t, %c, %d1] : view<4x[%hc]x[%dim]xf32> -> f32
+  %ov0 = view.load %ov[%t, %tid] : view<4x[%dim]xf32> -> f32
+  %ov1 = view.load %ov[%t, %d1] : view<4x[%dim]xf32> -> f32
+  %dl0 = scalar.mulf %ov0, %g : f32
+  %dl1 = scalar.mulf %ov1, %g : f32
+  %rn0 = scalar.addf %ro0, %dl0 : f32
+  %rn1 = scalar.addf %ro1, %dl1 : f32
+  view.store %rn0, %rv[%t, %c, %tid] : f32, view<4x[%hc]x[%dim]xf32>
+  view.store %rn1, %rv[%t, %c, %d1] : f32, view<4x[%hc]x[%dim]xf32>
+  %s0 = scalar.mulf<contract> %rn0, %rn0 : f32
+  %s1 = scalar.mulf<contract> %rn1, %rn1 : f32
+  %ss = scalar.addf<reassoc|contract> %s0, %s1 : f32
+  %tot = kernel.workgroup.reduce<addf> %ss : f32
+  %dim_i = index.cast %dim : index to i32
+  %dim_f = scalar.sitofp %dim_i : i32 to f32
+  %mean = scalar.divf %tot, %dim_f : f32
+  %ve = scalar.addf %mean, %eps : f32
+  %rms = scalar.sqrtf %ve : f32
+  %inv = scalar.divf %one, %rms : f32
+  %wm0 = view.load %wv[%c, %tid] : view<[%hc]x[%dim]xf32> -> f32
+  %wm1 = view.load %wv[%c, %d1] : view<[%hc]x[%dim]xf32> -> f32
+  %vn0 = scalar.mulf %rn0, %inv : f32
+  %vn1 = scalar.mulf %rn1, %inv : f32
+  %res0 = scalar.mulf %vn0, %wm0 : f32
+  %res1 = scalar.mulf %vn1, %wm1 : f32
+  view.store %res0, %xv[%t, %c, %tid] : f32, view<4x[%hc]x[%dim]xf32>
+  view.store %res1, %xv[%t, %c, %d1] : f32, view<4x[%hc]x[%dim]xf32>
+  %db0 = index.div %tid, %c32 : index
+  %db1 = index.div %d1, %c32 : index
+  %qb0 = index.add %q8_c, %db0 : index
+  %qb1 = index.add %q8_c, %db1 : index
+  func.call @qt_store_q8_1_warp(%q_na, %qb0, %lane, %res0) : (buffer, index, index, f32) -> ()
+  func.call @qt_store_q8_1_warp(%q_na, %qb1, %lane, %res1) : (buffer, index, index, f32) -> ()
+  kernel.return
+}
+
+kernel.def @fused_hc_mix_q8_1_t4() {
+  %u = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %dim = config.get @qt.n_embd : index
+  %nb = index.div %dim, %c32 : index
+  %bt = config.get @qt.batch : index
+  kernel.launch.config workgroups(%nb, %bt, %u) workgroup_size(%c32, %u, %u) : index
+} launch(%xn: buffer, %up: buffer, %mixed: buffer, %q8_out: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %hc = config.get @qt.hc : index
+  %dim = config.get @qt.n_embd : index
+  %nb = index.div %dim, %c32 : index
+  %bx = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %lane = kernel.workitem.id<x> : index
+  %d0 = index.mul %bx, %c32 : index
+  %d = index.add %d0, %lane : index
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %hc_i = index.cast %hc : index to i32
+  %hc_f = scalar.sitofp %hc_i : i32 to f32
+  %inv_hc = scalar.divf %one, %hc_f : f32
+  %xn_na, %up_na, %m_na, %q_na = buffer.assume.noalias %xn, %up, %mixed, %q8_out : buffer, buffer, buffer, buffer
+  %xnv = buffer.view %xn_na[%base] : buffer -> view<4x[%hc]x[%dim]xf32>
+  %upv = buffer.view %up_na[%base] : buffer -> view<4x[%hc]x[%dim]xf32>
+  %mv = buffer.view %m_na[%base] : buffer -> view<4x[%dim]xf32>
+  %sum = scf.for %c = [%c0 to %hc step %c1](%acc = %zero : f32) -> (f32) unroll {
+    %xv = view.load %xnv[%t, %c, %d] : view<4x[%hc]x[%dim]xf32> -> f32
+    %uv = view.load %upv[%t, %c, %d] : view<4x[%hc]x[%dim]xf32> -> f32
+    %sg = func.call @qt_sigmoid(%uv) : (f32) -> (f32)
+    %p = scalar.mulf<contract> %xv, %sg : f32
+    %na = scalar.addf<reassoc|contract> %acc, %p : f32
+    scf.yield %na : f32
+  }
+  %res = scalar.mulf %sum, %inv_hc : f32
+  view.store %res, %mv[%t, %d] : f32, view<4x[%dim]xf32>
+  %qb = index.madd %t, %nb, %bx : index
+  func.call @qt_store_q8_1_warp(%q_na, %qb, %lane, %res) : (buffer, index, index, f32) -> ()
+  kernel.return
+}
+
+// ---------------------------------------------------------------------------
+// 2. PLE Gate + Read-Only Conv Verify (T=4) + Conv Commit (n_acc)
+// ---------------------------------------------------------------------------
+kernel.def @ple_gate_bcast_t4() {
+  %u = index.constant 1 : index
+  %hc = config.get @qt.hc : index
+  %bt = config.get @qt.batch : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%hc, %bt, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%R: buffer, %key_raw: buffer, %val: buffer, %w_nk: buffer, %w_nq: buffer, %gated: buffer) {
+  %base = index.constant 0 : offset
+  %hc = config.get @qt.hc : index
+  %dim = config.get @qt.n_embd : index
+  %wg = index.constant 256 : index
+  %c = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %neg_one = scalar.constant -1.0 : f32
+  %eps = scalar.constant 1e-6 : f32
+  %r_na, %k_na, %v_na, %wk_na, %wq_na, %g_na = buffer.assume.noalias %R, %key_raw, %val, %w_nk, %w_nq, %gated : buffer, buffer, buffer, buffer, buffer, buffer
+  %rv = buffer.view %r_na[%base] : buffer -> view<4x[%hc]x[%dim]xf32>
+  %kv = buffer.view %k_na[%base] : buffer -> view<4x[%hc]x[%dim]xf32>
+  %vv = buffer.view %v_na[%base] : buffer -> view<4x[%dim]xf32>
+  %wkv = buffer.view %wk_na[%base] : buffer -> view<[%hc]x[%dim]xf32>
+  %wqv = buffer.view %wq_na[%base] : buffer -> view<[%hc]x[%dim]xf32>
+  %gv = buffer.view %g_na[%base] : buffer -> view<4x[%hc]x[%dim]xf32>
+  %dim_i = index.cast %dim : index to i32
+  %dim_f = scalar.sitofp %dim_i : i32 to f32
+  %ss_k, %ss_q = scf.for %d = [%tid to %dim step %wg](%ak = %zero : f32, %aq = %zero : f32) -> (f32, f32) {
+    %xk = view.load %kv[%t, %c, %d] : view<4x[%hc]x[%dim]xf32> -> f32
+    %xq = view.load %rv[%t, %c, %d] : view<4x[%hc]x[%dim]xf32> -> f32
+    %sk = scalar.mulf<contract> %xk, %xk : f32
+    %sq = scalar.mulf<contract> %xq, %xq : f32
+    %nk = scalar.addf<reassoc|contract> %ak, %sk : f32
+    %nq = scalar.addf<reassoc|contract> %aq, %sq : f32
+    scf.yield %nk, %nq : f32, f32
+  }
+  %tk = kernel.workgroup.reduce<addf> %ss_k : f32
+  %tq = kernel.workgroup.reduce<addf> %ss_q : f32
+  %mk = scalar.divf %tk, %dim_f : f32
+  %mq = scalar.divf %tq, %dim_f : f32
+  %vek = scalar.addf %mk, %eps : f32
+  %rk = scalar.sqrtf %vek : f32
+  %inv_k = scalar.divf %one, %rk : f32
+  %veq = scalar.addf %mq, %eps : f32
+  %rq = scalar.sqrtf %veq : f32
+  %inv_q = scalar.divf %one, %rq : f32
+  %s_part = scf.for %d = [%tid to %dim step %wg](%as = %zero : f32) -> (f32) {
+    %xk = view.load %kv[%t, %c, %d] : view<4x[%hc]x[%dim]xf32> -> f32
+    %xq = view.load %rv[%t, %c, %d] : view<4x[%hc]x[%dim]xf32> -> f32
+    %wk = view.load %wkv[%c, %d] : view<[%hc]x[%dim]xf32> -> f32
+    %wq = view.load %wqv[%c, %d] : view<[%hc]x[%dim]xf32> -> f32
+    %k1 = scalar.mulf %xk, %inv_k : f32
+    %kn = scalar.mulf %k1, %wk : f32
+    %q1 = scalar.mulf %xq, %inv_q : f32
+    %qn = scalar.mulf %q1, %wq : f32
+    %pr = scalar.mulf<contract> %kn, %qn : f32
+    %ns = scalar.addf<reassoc|contract> %as, %pr : f32
+    scf.yield %ns : f32
+  }
+  %s_tot = kernel.workgroup.reduce<addf> %s_part : f32
+  %sqrt_dim = scalar.sqrtf %dim_f : f32
+  %s = scalar.divf %s_tot, %sqrt_dim : f32
+  %as = scalar.absf %s : f32
+  %cl = scalar.maxnumf %as, %eps : f32
+  %mag = scalar.sqrtf %cl : f32
+  %is_pos = scalar.cmpf ogt, %s, %zero : f32
+  %is_neg = scalar.cmpf olt, %s, %zero : f32
+  %sgn0 = scf.select %is_neg, %neg_one, %zero : f32
+  %sgn = scf.select %is_pos, %one, %sgn0 : f32
+  %arg = scalar.mulf %sgn, %mag : f32
+  %gate = func.call @qt_sigmoid(%arg) : (f32) -> (f32)
+  scf.for %d = [%tid to %dim step %wg] {
+    %vd = view.load %vv[%t, %d] : view<4x[%dim]xf32> -> f32
+    %gd = scalar.mulf %vd, %gate : f32
+    view.store %gd, %gv[%t, %c, %d] : f32, view<4x[%hc]x[%dim]xf32>
+  }
+  kernel.return
+}
+
+kernel.def @ple_conv_verify_bf16_t4() {
+  %u = index.constant 1 : index
+  %hc_dim = index.constant 8192 : index
+  %wg = index.constant 256 : index
+  %gx = index.div %hc_dim, %wg : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%R: buffer, %gated: buffer, %norm: buffer, %kW: buffer, %hist: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c16_i = scalar.constant 16 : i32
+  %hc_dim = index.constant 8192 : index
+  %wg = index.constant 256 : index
+  %bx = kernel.workgroup.id<x> : index
+  %tx = kernel.workitem.id<x> : index
+  %i0 = index.mul %bx, %wg : index
+  %i = index.add %i0, %tx : index
+  %r_na, %g_na, %n_na, %kw_na, %h_na = buffer.assume.noalias %R, %gated, %norm, %kW, %hist : buffer, buffer, buffer, buffer, buffer
+  %rv = buffer.view %r_na[%base] : buffer -> view<4x[%hc_dim]xf32>
+  %gv = buffer.view %g_na[%base] : buffer -> view<4x[%hc_dim]xf32>
+  %nv = buffer.view %n_na[%base] : buffer -> view<4x[%hc_dim]xf32>
+  %kwv = buffer.view %kw_na[%base] : buffer -> view<[%hc_dim]x4xi16>
+  %hv = buffer.view %h_na[%base] : buffer -> view<[%hc_dim]x9xf32>
+  %w0r = view.load %kwv[%i, %c0] : view<[%hc_dim]x4xi16> -> i16
+  %w1r = view.load %kwv[%i, %c1] : view<[%hc_dim]x4xi16> -> i16
+  %w2r = view.load %kwv[%i, %c2] : view<[%hc_dim]x4xi16> -> i16
+  %w3r = view.load %kwv[%i, %c3] : view<[%hc_dim]x4xi16> -> i16
+  %w0u = scalar.extui %w0r : i16 to i32
+  %w1u = scalar.extui %w1r : i16 to i32
+  %w2u = scalar.extui %w2r : i16 to i32
+  %w3u = scalar.extui %w3r : i16 to i32
+  %w0b = scalar.shli %w0u, %c16_i : i32
+  %w1b = scalar.shli %w1u, %c16_i : i32
+  %w2b = scalar.shli %w2u, %c16_i : i32
+  %w3b = scalar.shli %w3u, %c16_i : i32
+  %w0 = scalar.bitcast %w0b : i32 to f32
+  %w1 = scalar.bitcast %w1b : i32 to f32
+  %w2 = scalar.bitcast %w2b : i32 to f32
+  %w3 = scalar.bitcast %w3b : i32 to f32
+  %h0 = view.load %hv[%i, %c0] : view<[%hc_dim]x9xf32> -> f32
+  %h1 = view.load %hv[%i, %c1] : view<[%hc_dim]x9xf32> -> f32
+  %h2 = view.load %hv[%i, %c2] : view<[%hc_dim]x9xf32> -> f32
+  %h3 = view.load %hv[%i, %c3] : view<[%hc_dim]x9xf32> -> f32
+  %h4 = view.load %hv[%i, %c4] : view<[%hc_dim]x9xf32> -> f32
+  %h5 = view.load %hv[%i, %c5] : view<[%hc_dim]x9xf32> -> f32
+  %h6 = view.load %hv[%i, %c6] : view<[%hc_dim]x9xf32> -> f32
+  %h7 = view.load %hv[%i, %c7] : view<[%hc_dim]x9xf32> -> f32
+  %h8 = view.load %hv[%i, %c8] : view<[%hc_dim]x9xf32> -> f32
+  %n0 = view.load %nv[%c0, %i] : view<4x[%hc_dim]xf32> -> f32
+  %n1 = view.load %nv[%c1, %i] : view<4x[%hc_dim]xf32> -> f32
+  %n2 = view.load %nv[%c2, %i] : view<4x[%hc_dim]xf32> -> f32
+  %n3 = view.load %nv[%c3, %i] : view<4x[%hc_dim]xf32> -> f32
+  %t0a = scalar.mulf %w0, %h0 : f32
+  %t0b = scalar.mulf %w1, %h3 : f32
+  %t0c = scalar.mulf %w2, %h6 : f32
+  %t0d = scalar.mulf %w3, %n0 : f32
+  %t0s0 = scalar.addf %t0a, %t0b : f32
+  %t0s1 = scalar.addf %t0c, %t0d : f32
+  %t0s = scalar.addf %t0s0, %t0s1 : f32
+  %t0v = scalar.siluf %t0s : f32
+  %r0o = view.load %rv[%c0, %i] : view<4x[%hc_dim]xf32> -> f32
+  %g0v = view.load %gv[%c0, %i] : view<4x[%hc_dim]xf32> -> f32
+  %r0g = scalar.addf %r0o, %g0v : f32
+  %r0n = scalar.addf %r0g, %t0v : f32
+  view.store %r0n, %rv[%c0, %i] : f32, view<4x[%hc_dim]xf32>
+  %t1a = scalar.mulf %w0, %h1 : f32
+  %t1b = scalar.mulf %w1, %h4 : f32
+  %t1c = scalar.mulf %w2, %h7 : f32
+  %t1d = scalar.mulf %w3, %n1 : f32
+  %t1s0 = scalar.addf %t1a, %t1b : f32
+  %t1s1 = scalar.addf %t1c, %t1d : f32
+  %t1s = scalar.addf %t1s0, %t1s1 : f32
+  %t1v = scalar.siluf %t1s : f32
+  %r1o = view.load %rv[%c1, %i] : view<4x[%hc_dim]xf32> -> f32
+  %g1v = view.load %gv[%c1, %i] : view<4x[%hc_dim]xf32> -> f32
+  %r1g = scalar.addf %r1o, %g1v : f32
+  %r1n = scalar.addf %r1g, %t1v : f32
+  view.store %r1n, %rv[%c1, %i] : f32, view<4x[%hc_dim]xf32>
+  %t2a = scalar.mulf %w0, %h2 : f32
+  %t2b = scalar.mulf %w1, %h5 : f32
+  %t2c = scalar.mulf %w2, %h8 : f32
+  %t2d = scalar.mulf %w3, %n2 : f32
+  %t2s0 = scalar.addf %t2a, %t2b : f32
+  %t2s1 = scalar.addf %t2c, %t2d : f32
+  %t2s = scalar.addf %t2s0, %t2s1 : f32
+  %t2v = scalar.siluf %t2s : f32
+  %r2o = view.load %rv[%c2, %i] : view<4x[%hc_dim]xf32> -> f32
+  %g2v = view.load %gv[%c2, %i] : view<4x[%hc_dim]xf32> -> f32
+  %r2g = scalar.addf %r2o, %g2v : f32
+  %r2n = scalar.addf %r2g, %t2v : f32
+  view.store %r2n, %rv[%c2, %i] : f32, view<4x[%hc_dim]xf32>
+  %t3a = scalar.mulf %w0, %h3 : f32
+  %t3b = scalar.mulf %w1, %h6 : f32
+  %t3c = scalar.mulf %w2, %n0 : f32
+  %t3d = scalar.mulf %w3, %n3 : f32
+  %t3s0 = scalar.addf %t3a, %t3b : f32
+  %t3s1 = scalar.addf %t3c, %t3d : f32
+  %t3s = scalar.addf %t3s0, %t3s1 : f32
+  %t3v = scalar.siluf %t3s : f32
+  %r3o = view.load %rv[%c3, %i] : view<4x[%hc_dim]xf32> -> f32
+  %g3v = view.load %gv[%c3, %i] : view<4x[%hc_dim]xf32> -> f32
+  %r3g = scalar.addf %r3o, %g3v : f32
+  %r3n = scalar.addf %r3g, %t3v : f32
+  view.store %r3n, %rv[%c3, %i] : f32, view<4x[%hc_dim]xf32>
+  kernel.return
+}
+
+kernel.def @ple_conv_verify_f16_t4() {
+  %u = index.constant 1 : index
+  %hc_dim = index.constant 8192 : index
+  %wg = index.constant 256 : index
+  %gx = index.div %hc_dim, %wg : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%R: buffer, %gated: buffer, %norm: buffer, %kW: buffer, %hist: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c16_i = scalar.constant 16 : i32
+  %hc_dim = index.constant 8192 : index
+  %wg = index.constant 256 : index
+  %bx = kernel.workgroup.id<x> : index
+  %tx = kernel.workitem.id<x> : index
+  %i0 = index.mul %bx, %wg : index
+  %i = index.add %i0, %tx : index
+  %r_na, %g_na, %n_na, %kw_na, %h_na = buffer.assume.noalias %R, %gated, %norm, %kW, %hist : buffer, buffer, buffer, buffer, buffer
+  %rv = buffer.view %r_na[%base] : buffer -> view<4x[%hc_dim]xf32>
+  %gv = buffer.view %g_na[%base] : buffer -> view<4x[%hc_dim]xf32>
+  %nv = buffer.view %n_na[%base] : buffer -> view<4x[%hc_dim]xf32>
+  %kwv = buffer.view %kw_na[%base] : buffer -> view<[%hc_dim]x4xf16>
+  %hv = buffer.view %h_na[%base] : buffer -> view<[%hc_dim]x9xf32>
+  %w0r = view.load %kwv[%i, %c0] : view<[%hc_dim]x4xf16> -> f16
+  %w1r = view.load %kwv[%i, %c1] : view<[%hc_dim]x4xf16> -> f16
+  %w2r = view.load %kwv[%i, %c2] : view<[%hc_dim]x4xf16> -> f16
+  %w3r = view.load %kwv[%i, %c3] : view<[%hc_dim]x4xf16> -> f16
+  %w0 = scalar.extf %w0r : f16 to f32
+  %w1 = scalar.extf %w1r : f16 to f32
+  %w2 = scalar.extf %w2r : f16 to f32
+  %w3 = scalar.extf %w3r : f16 to f32
+  %h0 = view.load %hv[%i, %c0] : view<[%hc_dim]x9xf32> -> f32
+  %h1 = view.load %hv[%i, %c1] : view<[%hc_dim]x9xf32> -> f32
+  %h2 = view.load %hv[%i, %c2] : view<[%hc_dim]x9xf32> -> f32
+  %h3 = view.load %hv[%i, %c3] : view<[%hc_dim]x9xf32> -> f32
+  %h4 = view.load %hv[%i, %c4] : view<[%hc_dim]x9xf32> -> f32
+  %h5 = view.load %hv[%i, %c5] : view<[%hc_dim]x9xf32> -> f32
+  %h6 = view.load %hv[%i, %c6] : view<[%hc_dim]x9xf32> -> f32
+  %h7 = view.load %hv[%i, %c7] : view<[%hc_dim]x9xf32> -> f32
+  %h8 = view.load %hv[%i, %c8] : view<[%hc_dim]x9xf32> -> f32
+  %n0 = view.load %nv[%c0, %i] : view<4x[%hc_dim]xf32> -> f32
+  %n1 = view.load %nv[%c1, %i] : view<4x[%hc_dim]xf32> -> f32
+  %n2 = view.load %nv[%c2, %i] : view<4x[%hc_dim]xf32> -> f32
+  %n3 = view.load %nv[%c3, %i] : view<4x[%hc_dim]xf32> -> f32
+  %t0a = scalar.mulf %w0, %h0 : f32
+  %t0b = scalar.mulf %w1, %h3 : f32
+  %t0c = scalar.mulf %w2, %h6 : f32
+  %t0d = scalar.mulf %w3, %n0 : f32
+  %t0s0 = scalar.addf %t0a, %t0b : f32
+  %t0s1 = scalar.addf %t0c, %t0d : f32
+  %t0s = scalar.addf %t0s0, %t0s1 : f32
+  %t0v = scalar.siluf %t0s : f32
+  %r0o = view.load %rv[%c0, %i] : view<4x[%hc_dim]xf32> -> f32
+  %g0v = view.load %gv[%c0, %i] : view<4x[%hc_dim]xf32> -> f32
+  %r0g = scalar.addf %r0o, %g0v : f32
+  %r0n = scalar.addf %r0g, %t0v : f32
+  view.store %r0n, %rv[%c0, %i] : f32, view<4x[%hc_dim]xf32>
+  %t1a = scalar.mulf %w0, %h1 : f32
+  %t1b = scalar.mulf %w1, %h4 : f32
+  %t1c = scalar.mulf %w2, %h7 : f32
+  %t1d = scalar.mulf %w3, %n1 : f32
+  %t1s0 = scalar.addf %t1a, %t1b : f32
+  %t1s1 = scalar.addf %t1c, %t1d : f32
+  %t1s = scalar.addf %t1s0, %t1s1 : f32
+  %t1v = scalar.siluf %t1s : f32
+  %r1o = view.load %rv[%c1, %i] : view<4x[%hc_dim]xf32> -> f32
+  %g1v = view.load %gv[%c1, %i] : view<4x[%hc_dim]xf32> -> f32
+  %r1g = scalar.addf %r1o, %g1v : f32
+  %r1n = scalar.addf %r1g, %t1v : f32
+  view.store %r1n, %rv[%c1, %i] : f32, view<4x[%hc_dim]xf32>
+  %t2a = scalar.mulf %w0, %h2 : f32
+  %t2b = scalar.mulf %w1, %h5 : f32
+  %t2c = scalar.mulf %w2, %h8 : f32
+  %t2d = scalar.mulf %w3, %n2 : f32
+  %t2s0 = scalar.addf %t2a, %t2b : f32
+  %t2s1 = scalar.addf %t2c, %t2d : f32
+  %t2s = scalar.addf %t2s0, %t2s1 : f32
+  %t2v = scalar.siluf %t2s : f32
+  %r2o = view.load %rv[%c2, %i] : view<4x[%hc_dim]xf32> -> f32
+  %g2v = view.load %gv[%c2, %i] : view<4x[%hc_dim]xf32> -> f32
+  %r2g = scalar.addf %r2o, %g2v : f32
+  %r2n = scalar.addf %r2g, %t2v : f32
+  view.store %r2n, %rv[%c2, %i] : f32, view<4x[%hc_dim]xf32>
+  %t3a = scalar.mulf %w0, %h3 : f32
+  %t3b = scalar.mulf %w1, %h6 : f32
+  %t3c = scalar.mulf %w2, %n0 : f32
+  %t3d = scalar.mulf %w3, %n3 : f32
+  %t3s0 = scalar.addf %t3a, %t3b : f32
+  %t3s1 = scalar.addf %t3c, %t3d : f32
+  %t3s = scalar.addf %t3s0, %t3s1 : f32
+  %t3v = scalar.siluf %t3s : f32
+  %r3o = view.load %rv[%c3, %i] : view<4x[%hc_dim]xf32> -> f32
+  %g3v = view.load %gv[%c3, %i] : view<4x[%hc_dim]xf32> -> f32
+  %r3g = scalar.addf %r3o, %g3v : f32
+  %r3n = scalar.addf %r3g, %t3v : f32
+  view.store %r3n, %rv[%c3, %i] : f32, view<4x[%hc_dim]xf32>
+  kernel.return
+}
+
+
+kernel.def @ple_conv_commit_t4() {
+  %u = index.constant 1 : index
+  %hc_dim = index.constant 8192 : index
+  %wg = index.constant 256 : index
+  %gx = index.div %hc_dim, %wg : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%norm: buffer, %n_acc_buf: buffer, %hist: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c9 = index.constant 9 : index
+  %hc_dim = index.constant 8192 : index
+  %wg = index.constant 256 : index
+  %bx = kernel.workgroup.id<x> : index
+  %tx = kernel.workitem.id<x> : index
+  %i0 = index.mul %bx, %wg : index
+  %i = index.add %i0, %tx : index
+  %n_na, %na_na, %h_na = buffer.assume.noalias %norm, %n_acc_buf, %hist : buffer, buffer, buffer
+  %nv = buffer.view %n_na[%base] : buffer -> view<4x[%hc_dim]xf32>
+  %nav = buffer.view %na_na[%base] : buffer -> view<1xi32>
+  %hv = buffer.view %h_na[%base] : buffer -> view<[%hc_dim]x9xf32>
+  %na_i = view.load %nav[%c0] : view<1xi32> -> i32
+  %na_raw = index.cast %na_i : i32 to index
+  %na = index.assume %na_raw [ge(%na_raw, 1), le(%na_raw, 4)] : index
+  scf.for %s = [%c0 to %c9 step %c1] {
+    %src = index.add %s, %na : index
+    %from_h = index.cmp ult, %src, %c9 : index
+    %val = scf.if %from_h -> (f32) {
+      %vh = view.load %hv[%i, %src] : view<[%hc_dim]x9xf32> -> f32
+      scf.yield %vh : f32
+    } else {
+      %nt = index.sub %src, %c9 : index
+      %vn = view.load %nv[%nt, %i] : view<4x[%hc_dim]xf32> -> f32
+      scf.yield %vn : f32
+    }
+    view.store %val, %hv[%i, %s] : f32, view<[%hc_dim]x9xf32>
+  }
+  kernel.return
+}
+
+kernel.def @fused_gdn_conv_l2norm_verify_t4() {
+  %u = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %bt = config.get @qt.batch : index
+  kernel.launch.config workgroups(%c64, %bt, %u) workgroup_size(%c128, %u, %u) : index
+} launch(%qkv_gate: buffer, %conv_w: buffer, %conv_state: buffer, %qkv_conv: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %hk = config.get @qt.gdn_hk : index
+  %hv = config.get @qt.gdn_hv : index
+  %s = config.get @qt.gdn_s : index
+  %hk2 = index.mul %c2, %hk : index
+  %htot = index.add %hk2, %hv : index
+  %ch = index.mul %htot, %s : index
+  %qg_stride = index.constant 12288 : index
+  %h = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %j = kernel.workitem.id<x> : index
+  %c = index.madd %h, %s, %j : index
+  %one = scalar.constant 1.0 : f32
+  %eps = scalar.constant 1e-6 : f32
+  %s_i = index.cast %s : index to i32
+  %s_f = scalar.sitofp %s_i : i32 to f32
+  %sqrt_s = scalar.sqrtf %s_f : f32
+  %inv_sqrt_s = scalar.divf %one, %sqrt_s : f32
+  %qg_na, %cw_na, %cs_na, %o_na = buffer.assume.noalias %qkv_gate, %conv_w, %conv_state, %qkv_conv : buffer, buffer, buffer, buffer
+  %qgv = buffer.view %qg_na[%base] : buffer -> view<4x[%qg_stride]xf32>
+  %cwv = buffer.view %cw_na[%base] : buffer -> view<[%ch]x4xf32>
+  %csv = buffer.view %cs_na[%base] : buffer -> view<[%ch]x3xf32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<4x[%ch]xf32>
+  %h0 = view.load %csv[%c, %c0] : view<[%ch]x3xf32> -> f32
+  %h1 = view.load %csv[%c, %c1] : view<[%ch]x3xf32> -> f32
+  %h2 = view.load %csv[%c, %c2] : view<[%ch]x3xf32> -> f32
+  %x0 = view.load %qgv[%c0, %c] : view<4x[%qg_stride]xf32> -> f32
+  %x1 = view.load %qgv[%c1, %c] : view<4x[%qg_stride]xf32> -> f32
+  %x2 = view.load %qgv[%c2, %c] : view<4x[%qg_stride]xf32> -> f32
+  %x3 = view.load %qgv[%c3, %c] : view<4x[%qg_stride]xf32> -> f32
+  %is1 = index.cmp eq, %t, %c1 : index
+  %is2 = index.cmp eq, %t, %c2 : index
+  %is3 = index.cmp eq, %t, %c3 : index
+  %u0a = scf.select %is1, %h1, %h0 : f32
+  %u0b = scf.select %is2, %h2, %u0a : f32
+  %u0 = scf.select %is3, %x0, %u0b : f32
+  %u1a = scf.select %is1, %h2, %h1 : f32
+  %u1b = scf.select %is2, %x0, %u1a : f32
+  %u1 = scf.select %is3, %x1, %u1b : f32
+  %u2a = scf.select %is1, %x0, %h2 : f32
+  %u2b = scf.select %is2, %x1, %u2a : f32
+  %u2 = scf.select %is3, %x2, %u2b : f32
+  %u3a = scf.select %is1, %x1, %x0 : f32
+  %u3b = scf.select %is2, %x2, %u3a : f32
+  %u3 = scf.select %is3, %x3, %u3b : f32
+  %w0 = view.load %cwv[%c, %c0] : view<[%ch]x4xf32> -> f32
+  %w1 = view.load %cwv[%c, %c1] : view<[%ch]x4xf32> -> f32
+  %w2 = view.load %cwv[%c, %c2] : view<[%ch]x4xf32> -> f32
+  %w3 = view.load %cwv[%c, %c3] : view<[%ch]x4xf32> -> f32
+  %p0 = scalar.mulf %u0, %w0 : f32
+  %p1 = scalar.mulf %u1, %w1 : f32
+  %p2 = scalar.mulf %u2, %w2 : f32
+  %p3 = scalar.mulf %u3, %w3 : f32
+  %s01 = scalar.addf<reassoc|contract> %p0, %p1 : f32
+  %s23 = scalar.addf<reassoc|contract> %p2, %p3 : f32
+  %acc = scalar.addf<reassoc|contract> %s01, %s23 : f32
+  %val = scalar.siluf %acc : f32
+  %is_qk = index.cmp ult, %h, %hk2 : index
+  %final_v = scf.if %is_qk -> (f32) {
+    %sq = scalar.mulf %val, %val : f32
+    %tot = kernel.workgroup.reduce<addf> %sq : f32
+    %ve = scalar.addf %tot, %eps : f32
+    %nrm = scalar.sqrtf %ve : f32
+    %inv_nrm = scalar.divf %one, %nrm : f32
+    %is_q = index.cmp ult, %h, %hk : index
+    %qsc = scf.select %is_q, %inv_sqrt_s, %one : f32
+    %sc = scalar.mulf %inv_nrm, %qsc : f32
+    %nv = scalar.mulf %val, %sc : f32
+    scf.yield %nv : f32
+  } else {
+    scf.yield %val : f32
+  }
+  view.store %final_v, %ov[%t, %c] : f32, view<4x[%ch]xf32>
+  kernel.return
+}
+
+kernel.def @gdn_conv_commit_t4() {
+  %u = index.constant 1 : index
+  %c8192 = index.constant 8192 : index
+  %wg = index.constant 256 : index
+  %gx = index.div %c8192, %wg : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%qkv_gate: buffer, %n_acc_buf: buffer, %conv_state: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %ch = index.constant 8192 : index
+  %qg_stride = index.constant 12288 : index
+  %wg = index.constant 256 : index
+  %bx = kernel.workgroup.id<x> : index
+  %tx = kernel.workitem.id<x> : index
+  %i0 = index.mul %bx, %wg : index
+  %c = index.add %i0, %tx : index
+  %qg_na, %na_na, %cs_na = buffer.assume.noalias %qkv_gate, %n_acc_buf, %conv_state : buffer, buffer, buffer
+  %qgv = buffer.view %qg_na[%base] : buffer -> view<4x[%qg_stride]xf32>
+  %nav = buffer.view %na_na[%base] : buffer -> view<1xi32>
+  %csv = buffer.view %cs_na[%base] : buffer -> view<[%ch]x3xf32>
+  %h0 = view.load %csv[%c, %c0] : view<[%ch]x3xf32> -> f32
+  %h1 = view.load %csv[%c, %c1] : view<[%ch]x3xf32> -> f32
+  %h2 = view.load %csv[%c, %c2] : view<[%ch]x3xf32> -> f32
+  %x0 = view.load %qgv[%c0, %c] : view<4x[%qg_stride]xf32> -> f32
+  %x1 = view.load %qgv[%c1, %c] : view<4x[%qg_stride]xf32> -> f32
+  %x2 = view.load %qgv[%c2, %c] : view<4x[%qg_stride]xf32> -> f32
+  %x3 = view.load %qgv[%c3, %c] : view<4x[%qg_stride]xf32> -> f32
+  %na_i = view.load %nav[%c0] : view<1xi32> -> i32
+  %na_raw = index.cast %na_i : i32 to index
+  %na = index.assume %na_raw [ge(%na_raw, 1), le(%na_raw, 4)] : index
+  %is2 = index.cmp eq, %na, %c2 : index
+  %is3 = index.cmp eq, %na, %c3 : index
+  %is4 = index.cmp eq, %na, %c4 : index
+  %n0a = scf.select %is2, %h2, %h1 : f32
+  %n0b = scf.select %is3, %x0, %n0a : f32
+  %n0 = scf.select %is4, %x1, %n0b : f32
+  %n1a = scf.select %is2, %x0, %h2 : f32
+  %n1b = scf.select %is3, %x1, %n1a : f32
+  %n1 = scf.select %is4, %x2, %n1b : f32
+  %n2a = scf.select %is2, %x1, %x0 : f32
+  %n2b = scf.select %is3, %x2, %n2a : f32
+  %n2 = scf.select %is4, %x3, %n2b : f32
+  view.store %n0, %csv[%c, %c0] : f32, view<[%ch]x3xf32>
+  view.store %n1, %csv[%c, %c1] : f32, view<[%ch]x3xf32>
+  view.store %n2, %csv[%c, %c2] : f32, view<[%ch]x3xf32>
+  kernel.return
+}
+
+kernel.def @gdn_delta_verify_t4_f32() {
+  %u = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %hv = config.get @qt.gdn_hv : index
+  %s = config.get @qt.gdn_s : index
+  kernel.launch.config workgroups(%hv, %c8, %u) workgroup_size(%s, %u, %u) : index
+} launch(%state: buffer, %qkv_conv: buffer, %ba: buffer, %dt: buffer, %ssm_a: buffer, %o_tmp: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c9 = index.constant 9 : index
+  %c10 = index.constant 10 : index
+  %c11 = index.constant 11 : index
+  %c12 = index.constant 12 : index
+  %c13 = index.constant 13 : index
+  %c14 = index.constant 14 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %lds_b = index.constant 512 : offset
+  %hk = config.get @qt.gdn_hk : index
+  %hv = config.get @qt.gdn_hv : index
+  %s = config.get @qt.gdn_s : index
+  %hk2 = index.mul %c2, %hk : index
+  %h_conv = index.add %hk2, %hv : index
+  %ba_len = index.mul %c2, %hv : index
+  %h = kernel.workgroup.id<x> : index
+  %tile = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %wy = index.div %tid, %c16 : index
+  %tx = index.rem %tid, %c16 : index
+  %j = index.madd %tile, %c16, %tx : index
+  %i0 = index.mul %wy, %c16 : index
+  %i1 = index.add %i0, %c1 : index
+  %i2 = index.add %i0, %c2 : index
+  %i3 = index.add %i0, %c3 : index
+  %i4 = index.add %i0, %c4 : index
+  %i5 = index.add %i0, %c5 : index
+  %i6 = index.add %i0, %c6 : index
+  %i7 = index.add %i0, %c7 : index
+  %i8 = index.add %i0, %c8 : index
+  %i9 = index.add %i0, %c9 : index
+  %i10 = index.add %i0, %c10 : index
+  %i11 = index.add %i0, %c11 : index
+  %i12 = index.add %i0, %c12 : index
+  %i13 = index.add %i0, %c13 : index
+  %i14 = index.add %i0, %c14 : index
+  %i15 = index.add %i0, %c15 : index
+  %q_h = index.rem %h, %hk : index
+  %k_h = index.add %hk, %q_h : index
+  %v_h = index.add %hk2, %h : index
+  %alpha_i = index.add %hv, %h : index
+  %one = scalar.constant 1.0 : f32
+  %c20 = scalar.constant 20.0 : f32
+  %st_na, %qc_na, %ba_na, %dt_na, %sa_na, %ot_na = buffer.assume.noalias %state, %qkv_conv, %ba, %dt, %ssm_a, %o_tmp : buffer, buffer, buffer, buffer, buffer, buffer
+  %stv = buffer.view %st_na[%base] : buffer -> view<[%hv]x[%s]x[%s]xf32>
+  %qcv = buffer.view %qc_na[%base] : buffer -> view<4x[%h_conv]x[%s]xf32>
+  %bav = buffer.view %ba_na[%base] : buffer -> view<4x[%ba_len]xf32>
+  %dtv = buffer.view %dt_na[%base] : buffer -> view<[%hv]xf32>
+  %sav = buffer.view %sa_na[%base] : buffer -> view<[%hv]xf32>
+  %otv = buffer.view %ot_na[%base] : buffer -> view<4x[%hv]x[%s]xf32>
+  %k_lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %q_lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %r_lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %klv = buffer.view %k_lds[%base] : buffer -> view<128xf32>
+  %qlv = buffer.view %q_lds[%base] : buffer -> view<128xf32>
+  %rlv = buffer.view %r_lds[%base] : buffer -> view<8x16xf32>
+  %dt_r = view.load %dtv[%h] : view<[%hv]xf32> -> f32
+  %sa_r = view.load %sav[%h] : view<[%hv]xf32> -> f32
+  %sv0 = view.load %stv[%h, %i0, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv1 = view.load %stv[%h, %i1, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv2 = view.load %stv[%h, %i2, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv3 = view.load %stv[%h, %i3, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv4 = view.load %stv[%h, %i4, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv5 = view.load %stv[%h, %i5, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv6 = view.load %stv[%h, %i6, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv7 = view.load %stv[%h, %i7, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv8 = view.load %stv[%h, %i8, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv9 = view.load %stv[%h, %i9, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv10 = view.load %stv[%h, %i10, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv11 = view.load %stv[%h, %i11, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv12 = view.load %stv[%h, %i12, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv13 = view.load %stv[%h, %i13, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv14 = view.load %stv[%h, %i14, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv15 = view.load %stv[%h, %i15, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %fs0, %fs1, %fs2, %fs3, %fs4, %fs5, %fs6, %fs7, %fs8, %fs9, %fs10, %fs11, %fs12, %fs13, %fs14, %fs15 = scf.for %t = [%c0 to %c4 step %c1](%a0 = %sv0 : f32, %a1 = %sv1 : f32, %a2 = %sv2 : f32, %a3 = %sv3 : f32, %a4 = %sv4 : f32, %a5 = %sv5 : f32, %a6 = %sv6 : f32, %a7 = %sv7 : f32, %a8 = %sv8 : f32, %a9 = %sv9 : f32, %a10 = %sv10 : f32, %a11 = %sv11 : f32, %a12 = %sv12 : f32, %a13 = %sv13 : f32, %a14 = %sv14 : f32, %a15 = %sv15 : f32) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+    %kv_t = view.load %qcv[%t, %k_h, %tid] : view<4x[%h_conv]x[%s]xf32> -> f32
+    %qv_t = view.load %qcv[%t, %q_h, %tid] : view<4x[%h_conv]x[%s]xf32> -> f32
+    view.store %kv_t, %klv[%tid] : f32, view<128xf32>
+    view.store %qv_t, %qlv[%tid] : f32, view<128xf32>
+    %beta_r = view.load %bav[%t, %h] : view<4x[%ba_len]xf32> -> f32
+    %beta = func.call @qt_sigmoid(%beta_r) : (f32) -> (f32)
+    %alpha_r = view.load %bav[%t, %alpha_i] : view<4x[%ba_len]xf32> -> f32
+    %ad = scalar.addf %alpha_r, %dt_r : f32
+    %big = scalar.cmpf ogt, %ad, %c20 : f32
+    %ead = scalar.expf<afn> %ad : f32
+    %o_ead = scalar.addf %one, %ead : f32
+    %sp_raw = scalar.logf<afn> %o_ead : f32
+    %sp = scf.select %big, %ad, %sp_raw : f32
+    %g_log = scalar.mulf %sp, %sa_r : f32
+    %dec = scalar.expf<afn> %g_log : f32
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %k0 = view.load %klv[%i0] : view<128xf32> -> f32
+    %k1 = view.load %klv[%i1] : view<128xf32> -> f32
+    %k2 = view.load %klv[%i2] : view<128xf32> -> f32
+    %k3 = view.load %klv[%i3] : view<128xf32> -> f32
+    %k4 = view.load %klv[%i4] : view<128xf32> -> f32
+    %k5 = view.load %klv[%i5] : view<128xf32> -> f32
+    %k6 = view.load %klv[%i6] : view<128xf32> -> f32
+    %k7 = view.load %klv[%i7] : view<128xf32> -> f32
+    %k8 = view.load %klv[%i8] : view<128xf32> -> f32
+    %k9 = view.load %klv[%i9] : view<128xf32> -> f32
+    %k10 = view.load %klv[%i10] : view<128xf32> -> f32
+    %k11 = view.load %klv[%i11] : view<128xf32> -> f32
+    %k12 = view.load %klv[%i12] : view<128xf32> -> f32
+    %k13 = view.load %klv[%i13] : view<128xf32> -> f32
+    %k14 = view.load %klv[%i14] : view<128xf32> -> f32
+    %k15 = view.load %klv[%i15] : view<128xf32> -> f32
+    %p0 = scalar.mulf<contract> %a0, %k0 : f32
+    %p1 = scalar.mulf<contract> %a1, %k1 : f32
+    %p2 = scalar.mulf<contract> %a2, %k2 : f32
+    %p3 = scalar.mulf<contract> %a3, %k3 : f32
+    %p4 = scalar.mulf<contract> %a4, %k4 : f32
+    %p5 = scalar.mulf<contract> %a5, %k5 : f32
+    %p6 = scalar.mulf<contract> %a6, %k6 : f32
+    %p7 = scalar.mulf<contract> %a7, %k7 : f32
+    %p8 = scalar.mulf<contract> %a8, %k8 : f32
+    %p9 = scalar.mulf<contract> %a9, %k9 : f32
+    %p10 = scalar.mulf<contract> %a10, %k10 : f32
+    %p11 = scalar.mulf<contract> %a11, %k11 : f32
+    %p12 = scalar.mulf<contract> %a12, %k12 : f32
+    %p13 = scalar.mulf<contract> %a13, %k13 : f32
+    %p14 = scalar.mulf<contract> %a14, %k14 : f32
+    %p15 = scalar.mulf<contract> %a15, %k15 : f32
+    %a01 = scalar.addf<reassoc|contract> %p0, %p1 : f32
+    %a23 = scalar.addf<reassoc|contract> %p2, %p3 : f32
+    %a45 = scalar.addf<reassoc|contract> %p4, %p5 : f32
+    %a67 = scalar.addf<reassoc|contract> %p6, %p7 : f32
+    %a89 = scalar.addf<reassoc|contract> %p8, %p9 : f32
+    %aab = scalar.addf<reassoc|contract> %p10, %p11 : f32
+    %acd = scalar.addf<reassoc|contract> %p12, %p13 : f32
+    %aef = scalar.addf<reassoc|contract> %p14, %p15 : f32
+    %b0 = scalar.addf<reassoc|contract> %a01, %a23 : f32
+    %b1 = scalar.addf<reassoc|contract> %a45, %a67 : f32
+    %b2 = scalar.addf<reassoc|contract> %a89, %aab : f32
+    %b3 = scalar.addf<reassoc|contract> %acd, %aef : f32
+    %c0s = scalar.addf<reassoc|contract> %b0, %b1 : f32
+    %c1s = scalar.addf<reassoc|contract> %b2, %b3 : f32
+    %sk_part = scalar.addf<reassoc|contract> %c0s, %c1s : f32
+    view.store %sk_part, %rlv[%wy, %tx] : f32, view<8x16xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %r0 = view.load %rlv[%c0, %tx] : view<8x16xf32> -> f32
+    %r1 = view.load %rlv[%c1, %tx] : view<8x16xf32> -> f32
+    %r2 = view.load %rlv[%c2, %tx] : view<8x16xf32> -> f32
+    %r3 = view.load %rlv[%c3, %tx] : view<8x16xf32> -> f32
+    %r4 = view.load %rlv[%c4, %tx] : view<8x16xf32> -> f32
+    %r5 = view.load %rlv[%c5, %tx] : view<8x16xf32> -> f32
+    %r6 = view.load %rlv[%c6, %tx] : view<8x16xf32> -> f32
+    %r7 = view.load %rlv[%c7, %tx] : view<8x16xf32> -> f32
+    %r01 = scalar.addf %r0, %r1 : f32
+    %r23 = scalar.addf %r2, %r3 : f32
+    %r45 = scalar.addf %r4, %r5 : f32
+    %r67 = scalar.addf %r6, %r7 : f32
+    %r03 = scalar.addf %r01, %r23 : f32
+    %r47 = scalar.addf %r45, %r67 : f32
+    %sk_raw = scalar.addf %r03, %r47 : f32
+    %sk = scalar.mulf %dec, %sk_raw : f32
+    %vj = view.load %qcv[%t, %v_h, %j] : view<4x[%h_conv]x[%s]xf32> -> f32
+    %diff = scalar.subf %vj, %sk : f32
+    %delta = scalar.mulf %diff, %beta : f32
+    %na0 = scalar.mulf %a0, %dec : f32
+    %nb0 = scalar.mulf %k0, %delta : f32
+    %n0 = scalar.addf %na0, %nb0 : f32
+    %na1 = scalar.mulf %a1, %dec : f32
+    %nb1 = scalar.mulf %k1, %delta : f32
+    %n1 = scalar.addf %na1, %nb1 : f32
+    %na2 = scalar.mulf %a2, %dec : f32
+    %nb2 = scalar.mulf %k2, %delta : f32
+    %n2 = scalar.addf %na2, %nb2 : f32
+    %na3 = scalar.mulf %a3, %dec : f32
+    %nb3 = scalar.mulf %k3, %delta : f32
+    %n3 = scalar.addf %na3, %nb3 : f32
+    %na4 = scalar.mulf %a4, %dec : f32
+    %nb4 = scalar.mulf %k4, %delta : f32
+    %n4 = scalar.addf %na4, %nb4 : f32
+    %na5 = scalar.mulf %a5, %dec : f32
+    %nb5 = scalar.mulf %k5, %delta : f32
+    %n5 = scalar.addf %na5, %nb5 : f32
+    %na6 = scalar.mulf %a6, %dec : f32
+    %nb6 = scalar.mulf %k6, %delta : f32
+    %n6 = scalar.addf %na6, %nb6 : f32
+    %na7 = scalar.mulf %a7, %dec : f32
+    %nb7 = scalar.mulf %k7, %delta : f32
+    %n7 = scalar.addf %na7, %nb7 : f32
+    %na8 = scalar.mulf %a8, %dec : f32
+    %nb8 = scalar.mulf %k8, %delta : f32
+    %n8 = scalar.addf %na8, %nb8 : f32
+    %na9 = scalar.mulf %a9, %dec : f32
+    %nb9 = scalar.mulf %k9, %delta : f32
+    %n9 = scalar.addf %na9, %nb9 : f32
+    %na10 = scalar.mulf %a10, %dec : f32
+    %nb10 = scalar.mulf %k10, %delta : f32
+    %n10 = scalar.addf %na10, %nb10 : f32
+    %na11 = scalar.mulf %a11, %dec : f32
+    %nb11 = scalar.mulf %k11, %delta : f32
+    %n11 = scalar.addf %na11, %nb11 : f32
+    %na12 = scalar.mulf %a12, %dec : f32
+    %nb12 = scalar.mulf %k12, %delta : f32
+    %n12 = scalar.addf %na12, %nb12 : f32
+    %na13 = scalar.mulf %a13, %dec : f32
+    %nb13 = scalar.mulf %k13, %delta : f32
+    %n13 = scalar.addf %na13, %nb13 : f32
+    %na14 = scalar.mulf %a14, %dec : f32
+    %nb14 = scalar.mulf %k14, %delta : f32
+    %n14 = scalar.addf %na14, %nb14 : f32
+    %na15 = scalar.mulf %a15, %dec : f32
+    %nb15 = scalar.mulf %k15, %delta : f32
+    %n15 = scalar.addf %na15, %nb15 : f32
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %q0 = view.load %qlv[%i0] : view<128xf32> -> f32
+    %q1 = view.load %qlv[%i1] : view<128xf32> -> f32
+    %q2 = view.load %qlv[%i2] : view<128xf32> -> f32
+    %q3 = view.load %qlv[%i3] : view<128xf32> -> f32
+    %q4 = view.load %qlv[%i4] : view<128xf32> -> f32
+    %q5 = view.load %qlv[%i5] : view<128xf32> -> f32
+    %q6 = view.load %qlv[%i6] : view<128xf32> -> f32
+    %q7 = view.load %qlv[%i7] : view<128xf32> -> f32
+    %q8 = view.load %qlv[%i8] : view<128xf32> -> f32
+    %q9 = view.load %qlv[%i9] : view<128xf32> -> f32
+    %q10 = view.load %qlv[%i10] : view<128xf32> -> f32
+    %q11 = view.load %qlv[%i11] : view<128xf32> -> f32
+    %q12 = view.load %qlv[%i12] : view<128xf32> -> f32
+    %q13 = view.load %qlv[%i13] : view<128xf32> -> f32
+    %q14 = view.load %qlv[%i14] : view<128xf32> -> f32
+    %q15 = view.load %qlv[%i15] : view<128xf32> -> f32
+    %op0 = scalar.mulf<contract> %n0, %q0 : f32
+    %op1 = scalar.mulf<contract> %n1, %q1 : f32
+    %op2 = scalar.mulf<contract> %n2, %q2 : f32
+    %op3 = scalar.mulf<contract> %n3, %q3 : f32
+    %op4 = scalar.mulf<contract> %n4, %q4 : f32
+    %op5 = scalar.mulf<contract> %n5, %q5 : f32
+    %op6 = scalar.mulf<contract> %n6, %q6 : f32
+    %op7 = scalar.mulf<contract> %n7, %q7 : f32
+    %op8 = scalar.mulf<contract> %n8, %q8 : f32
+    %op9 = scalar.mulf<contract> %n9, %q9 : f32
+    %op10 = scalar.mulf<contract> %n10, %q10 : f32
+    %op11 = scalar.mulf<contract> %n11, %q11 : f32
+    %op12 = scalar.mulf<contract> %n12, %q12 : f32
+    %op13 = scalar.mulf<contract> %n13, %q13 : f32
+    %op14 = scalar.mulf<contract> %n14, %q14 : f32
+    %op15 = scalar.mulf<contract> %n15, %q15 : f32
+    %oa01 = scalar.addf<reassoc|contract> %op0, %op1 : f32
+    %oa23 = scalar.addf<reassoc|contract> %op2, %op3 : f32
+    %oa45 = scalar.addf<reassoc|contract> %op4, %op5 : f32
+    %oa67 = scalar.addf<reassoc|contract> %op6, %op7 : f32
+    %oa89 = scalar.addf<reassoc|contract> %op8, %op9 : f32
+    %oaab = scalar.addf<reassoc|contract> %op10, %op11 : f32
+    %oacd = scalar.addf<reassoc|contract> %op12, %op13 : f32
+    %oaef = scalar.addf<reassoc|contract> %op14, %op15 : f32
+    %ob0 = scalar.addf<reassoc|contract> %oa01, %oa23 : f32
+    %ob1 = scalar.addf<reassoc|contract> %oa45, %oa67 : f32
+    %ob2 = scalar.addf<reassoc|contract> %oa89, %oaab : f32
+    %ob3 = scalar.addf<reassoc|contract> %oacd, %oaef : f32
+    %oc0s = scalar.addf<reassoc|contract> %ob0, %ob1 : f32
+    %oc1s = scalar.addf<reassoc|contract> %ob2, %ob3 : f32
+    %oj_part = scalar.addf<reassoc|contract> %oc0s, %oc1s : f32
+    view.store %oj_part, %rlv[%wy, %tx] : f32, view<8x16xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %is_w0 = index.cmp eq, %wy, %c0 : index
+    scf.if %is_w0 {
+      %o0 = view.load %rlv[%c0, %tx] : view<8x16xf32> -> f32
+      %o1 = view.load %rlv[%c1, %tx] : view<8x16xf32> -> f32
+      %o2 = view.load %rlv[%c2, %tx] : view<8x16xf32> -> f32
+      %o3 = view.load %rlv[%c3, %tx] : view<8x16xf32> -> f32
+      %o4 = view.load %rlv[%c4, %tx] : view<8x16xf32> -> f32
+      %o5 = view.load %rlv[%c5, %tx] : view<8x16xf32> -> f32
+      %o6 = view.load %rlv[%c6, %tx] : view<8x16xf32> -> f32
+      %o7 = view.load %rlv[%c7, %tx] : view<8x16xf32> -> f32
+      %o01 = scalar.addf %o0, %o1 : f32
+      %o23 = scalar.addf %o2, %o3 : f32
+      %o45 = scalar.addf %o4, %o5 : f32
+      %o67 = scalar.addf %o6, %o7 : f32
+      %o03 = scalar.addf %o01, %o23 : f32
+      %o47 = scalar.addf %o45, %o67 : f32
+      %oj = scalar.addf %o03, %o47 : f32
+      view.store %oj, %otv[%t, %h, %j] : f32, view<4x[%hv]x[%s]xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %n0, %n1, %n2, %n3, %n4, %n5, %n6, %n7, %n8, %n9, %n10, %n11, %n12, %n13, %n14, %n15 : f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32
+  }
+
+  kernel.return
+}
+
+kernel.def @gdn_delta_commit_t4_f32() {
+  %u = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %hv = config.get @qt.gdn_hv : index
+  %s = config.get @qt.gdn_s : index
+  kernel.launch.config workgroups(%hv, %c8, %u) workgroup_size(%s, %u, %u) : index
+} launch(%state: buffer, %qkv_conv: buffer, %ba: buffer, %dt: buffer, %ssm_a: buffer, %n_acc_buf: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c9 = index.constant 9 : index
+  %c10 = index.constant 10 : index
+  %c11 = index.constant 11 : index
+  %c12 = index.constant 12 : index
+  %c13 = index.constant 13 : index
+  %c14 = index.constant 14 : index
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %lds_b = index.constant 512 : offset
+  %hk = config.get @qt.gdn_hk : index
+  %hv = config.get @qt.gdn_hv : index
+  %s = config.get @qt.gdn_s : index
+  %hk2 = index.mul %c2, %hk : index
+  %h_conv = index.add %hk2, %hv : index
+  %ba_len = index.mul %c2, %hv : index
+  %h = kernel.workgroup.id<x> : index
+  %tile = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %wy = index.div %tid, %c16 : index
+  %tx = index.rem %tid, %c16 : index
+  %j = index.madd %tile, %c16, %tx : index
+  %i0 = index.mul %wy, %c16 : index
+  %i1 = index.add %i0, %c1 : index
+  %i2 = index.add %i0, %c2 : index
+  %i3 = index.add %i0, %c3 : index
+  %i4 = index.add %i0, %c4 : index
+  %i5 = index.add %i0, %c5 : index
+  %i6 = index.add %i0, %c6 : index
+  %i7 = index.add %i0, %c7 : index
+  %i8 = index.add %i0, %c8 : index
+  %i9 = index.add %i0, %c9 : index
+  %i10 = index.add %i0, %c10 : index
+  %i11 = index.add %i0, %c11 : index
+  %i12 = index.add %i0, %c12 : index
+  %i13 = index.add %i0, %c13 : index
+  %i14 = index.add %i0, %c14 : index
+  %i15 = index.add %i0, %c15 : index
+  %q_h = index.rem %h, %hk : index
+  %k_h = index.add %hk, %q_h : index
+  %v_h = index.add %hk2, %h : index
+  %alpha_i = index.add %hv, %h : index
+  %one = scalar.constant 1.0 : f32
+  %c20 = scalar.constant 20.0 : f32
+  %st_na, %qc_na, %ba_na, %dt_na, %sa_na, %ot_na = buffer.assume.noalias %state, %qkv_conv, %ba, %dt, %ssm_a, %n_acc_buf : buffer, buffer, buffer, buffer, buffer, buffer
+  %stv = buffer.view %st_na[%base] : buffer -> view<[%hv]x[%s]x[%s]xf32>
+  %qcv = buffer.view %qc_na[%base] : buffer -> view<4x[%h_conv]x[%s]xf32>
+  %bav = buffer.view %ba_na[%base] : buffer -> view<4x[%ba_len]xf32>
+  %dtv = buffer.view %dt_na[%base] : buffer -> view<[%hv]xf32>
+  %sav = buffer.view %sa_na[%base] : buffer -> view<[%hv]xf32>
+  %nav = buffer.view %ot_na[%base] : buffer -> view<1xi32>
+  %na_i = view.load %nav[%c0] : view<1xi32> -> i32
+  %na_r = index.cast %na_i : i32 to index
+  %n_end = index.assume %na_r [ge(%na_r, 1), le(%na_r, 4)] : index
+  %k_lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %q_lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %r_lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %klv = buffer.view %k_lds[%base] : buffer -> view<128xf32>
+  %qlv = buffer.view %q_lds[%base] : buffer -> view<128xf32>
+  %rlv = buffer.view %r_lds[%base] : buffer -> view<8x16xf32>
+  %dt_r = view.load %dtv[%h] : view<[%hv]xf32> -> f32
+  %sa_r = view.load %sav[%h] : view<[%hv]xf32> -> f32
+  %sv0 = view.load %stv[%h, %i0, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv1 = view.load %stv[%h, %i1, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv2 = view.load %stv[%h, %i2, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv3 = view.load %stv[%h, %i3, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv4 = view.load %stv[%h, %i4, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv5 = view.load %stv[%h, %i5, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv6 = view.load %stv[%h, %i6, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv7 = view.load %stv[%h, %i7, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv8 = view.load %stv[%h, %i8, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv9 = view.load %stv[%h, %i9, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv10 = view.load %stv[%h, %i10, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv11 = view.load %stv[%h, %i11, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv12 = view.load %stv[%h, %i12, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv13 = view.load %stv[%h, %i13, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv14 = view.load %stv[%h, %i14, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %sv15 = view.load %stv[%h, %i15, %j] : view<[%hv]x[%s]x[%s]xf32> -> f32
+  %fs0, %fs1, %fs2, %fs3, %fs4, %fs5, %fs6, %fs7, %fs8, %fs9, %fs10, %fs11, %fs12, %fs13, %fs14, %fs15 = scf.for %t = [%c0 to %n_end step %c1](%a0 = %sv0 : f32, %a1 = %sv1 : f32, %a2 = %sv2 : f32, %a3 = %sv3 : f32, %a4 = %sv4 : f32, %a5 = %sv5 : f32, %a6 = %sv6 : f32, %a7 = %sv7 : f32, %a8 = %sv8 : f32, %a9 = %sv9 : f32, %a10 = %sv10 : f32, %a11 = %sv11 : f32, %a12 = %sv12 : f32, %a13 = %sv13 : f32, %a14 = %sv14 : f32, %a15 = %sv15 : f32) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+    %kv_t = view.load %qcv[%t, %k_h, %tid] : view<4x[%h_conv]x[%s]xf32> -> f32
+    %qv_t = view.load %qcv[%t, %q_h, %tid] : view<4x[%h_conv]x[%s]xf32> -> f32
+    view.store %kv_t, %klv[%tid] : f32, view<128xf32>
+    view.store %qv_t, %qlv[%tid] : f32, view<128xf32>
+    %beta_r = view.load %bav[%t, %h] : view<4x[%ba_len]xf32> -> f32
+    %beta = func.call @qt_sigmoid(%beta_r) : (f32) -> (f32)
+    %alpha_r = view.load %bav[%t, %alpha_i] : view<4x[%ba_len]xf32> -> f32
+    %ad = scalar.addf %alpha_r, %dt_r : f32
+    %big = scalar.cmpf ogt, %ad, %c20 : f32
+    %ead = scalar.expf<afn> %ad : f32
+    %o_ead = scalar.addf %one, %ead : f32
+    %sp_raw = scalar.logf<afn> %o_ead : f32
+    %sp = scf.select %big, %ad, %sp_raw : f32
+    %g_log = scalar.mulf %sp, %sa_r : f32
+    %dec = scalar.expf<afn> %g_log : f32
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %k0 = view.load %klv[%i0] : view<128xf32> -> f32
+    %k1 = view.load %klv[%i1] : view<128xf32> -> f32
+    %k2 = view.load %klv[%i2] : view<128xf32> -> f32
+    %k3 = view.load %klv[%i3] : view<128xf32> -> f32
+    %k4 = view.load %klv[%i4] : view<128xf32> -> f32
+    %k5 = view.load %klv[%i5] : view<128xf32> -> f32
+    %k6 = view.load %klv[%i6] : view<128xf32> -> f32
+    %k7 = view.load %klv[%i7] : view<128xf32> -> f32
+    %k8 = view.load %klv[%i8] : view<128xf32> -> f32
+    %k9 = view.load %klv[%i9] : view<128xf32> -> f32
+    %k10 = view.load %klv[%i10] : view<128xf32> -> f32
+    %k11 = view.load %klv[%i11] : view<128xf32> -> f32
+    %k12 = view.load %klv[%i12] : view<128xf32> -> f32
+    %k13 = view.load %klv[%i13] : view<128xf32> -> f32
+    %k14 = view.load %klv[%i14] : view<128xf32> -> f32
+    %k15 = view.load %klv[%i15] : view<128xf32> -> f32
+    %p0 = scalar.mulf<contract> %a0, %k0 : f32
+    %p1 = scalar.mulf<contract> %a1, %k1 : f32
+    %p2 = scalar.mulf<contract> %a2, %k2 : f32
+    %p3 = scalar.mulf<contract> %a3, %k3 : f32
+    %p4 = scalar.mulf<contract> %a4, %k4 : f32
+    %p5 = scalar.mulf<contract> %a5, %k5 : f32
+    %p6 = scalar.mulf<contract> %a6, %k6 : f32
+    %p7 = scalar.mulf<contract> %a7, %k7 : f32
+    %p8 = scalar.mulf<contract> %a8, %k8 : f32
+    %p9 = scalar.mulf<contract> %a9, %k9 : f32
+    %p10 = scalar.mulf<contract> %a10, %k10 : f32
+    %p11 = scalar.mulf<contract> %a11, %k11 : f32
+    %p12 = scalar.mulf<contract> %a12, %k12 : f32
+    %p13 = scalar.mulf<contract> %a13, %k13 : f32
+    %p14 = scalar.mulf<contract> %a14, %k14 : f32
+    %p15 = scalar.mulf<contract> %a15, %k15 : f32
+    %a01 = scalar.addf<reassoc|contract> %p0, %p1 : f32
+    %a23 = scalar.addf<reassoc|contract> %p2, %p3 : f32
+    %a45 = scalar.addf<reassoc|contract> %p4, %p5 : f32
+    %a67 = scalar.addf<reassoc|contract> %p6, %p7 : f32
+    %a89 = scalar.addf<reassoc|contract> %p8, %p9 : f32
+    %aab = scalar.addf<reassoc|contract> %p10, %p11 : f32
+    %acd = scalar.addf<reassoc|contract> %p12, %p13 : f32
+    %aef = scalar.addf<reassoc|contract> %p14, %p15 : f32
+    %b0 = scalar.addf<reassoc|contract> %a01, %a23 : f32
+    %b1 = scalar.addf<reassoc|contract> %a45, %a67 : f32
+    %b2 = scalar.addf<reassoc|contract> %a89, %aab : f32
+    %b3 = scalar.addf<reassoc|contract> %acd, %aef : f32
+    %c0s = scalar.addf<reassoc|contract> %b0, %b1 : f32
+    %c1s = scalar.addf<reassoc|contract> %b2, %b3 : f32
+    %sk_part = scalar.addf<reassoc|contract> %c0s, %c1s : f32
+    view.store %sk_part, %rlv[%wy, %tx] : f32, view<8x16xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %r0 = view.load %rlv[%c0, %tx] : view<8x16xf32> -> f32
+    %r1 = view.load %rlv[%c1, %tx] : view<8x16xf32> -> f32
+    %r2 = view.load %rlv[%c2, %tx] : view<8x16xf32> -> f32
+    %r3 = view.load %rlv[%c3, %tx] : view<8x16xf32> -> f32
+    %r4 = view.load %rlv[%c4, %tx] : view<8x16xf32> -> f32
+    %r5 = view.load %rlv[%c5, %tx] : view<8x16xf32> -> f32
+    %r6 = view.load %rlv[%c6, %tx] : view<8x16xf32> -> f32
+    %r7 = view.load %rlv[%c7, %tx] : view<8x16xf32> -> f32
+    %r01 = scalar.addf %r0, %r1 : f32
+    %r23 = scalar.addf %r2, %r3 : f32
+    %r45 = scalar.addf %r4, %r5 : f32
+    %r67 = scalar.addf %r6, %r7 : f32
+    %r03 = scalar.addf %r01, %r23 : f32
+    %r47 = scalar.addf %r45, %r67 : f32
+    %sk_raw = scalar.addf %r03, %r47 : f32
+    %sk = scalar.mulf %dec, %sk_raw : f32
+    %vj = view.load %qcv[%t, %v_h, %j] : view<4x[%h_conv]x[%s]xf32> -> f32
+    %diff = scalar.subf %vj, %sk : f32
+    %delta = scalar.mulf %diff, %beta : f32
+    %na0 = scalar.mulf %a0, %dec : f32
+    %nb0 = scalar.mulf %k0, %delta : f32
+    %n0 = scalar.addf %na0, %nb0 : f32
+    %na1 = scalar.mulf %a1, %dec : f32
+    %nb1 = scalar.mulf %k1, %delta : f32
+    %n1 = scalar.addf %na1, %nb1 : f32
+    %na2 = scalar.mulf %a2, %dec : f32
+    %nb2 = scalar.mulf %k2, %delta : f32
+    %n2 = scalar.addf %na2, %nb2 : f32
+    %na3 = scalar.mulf %a3, %dec : f32
+    %nb3 = scalar.mulf %k3, %delta : f32
+    %n3 = scalar.addf %na3, %nb3 : f32
+    %na4 = scalar.mulf %a4, %dec : f32
+    %nb4 = scalar.mulf %k4, %delta : f32
+    %n4 = scalar.addf %na4, %nb4 : f32
+    %na5 = scalar.mulf %a5, %dec : f32
+    %nb5 = scalar.mulf %k5, %delta : f32
+    %n5 = scalar.addf %na5, %nb5 : f32
+    %na6 = scalar.mulf %a6, %dec : f32
+    %nb6 = scalar.mulf %k6, %delta : f32
+    %n6 = scalar.addf %na6, %nb6 : f32
+    %na7 = scalar.mulf %a7, %dec : f32
+    %nb7 = scalar.mulf %k7, %delta : f32
+    %n7 = scalar.addf %na7, %nb7 : f32
+    %na8 = scalar.mulf %a8, %dec : f32
+    %nb8 = scalar.mulf %k8, %delta : f32
+    %n8 = scalar.addf %na8, %nb8 : f32
+    %na9 = scalar.mulf %a9, %dec : f32
+    %nb9 = scalar.mulf %k9, %delta : f32
+    %n9 = scalar.addf %na9, %nb9 : f32
+    %na10 = scalar.mulf %a10, %dec : f32
+    %nb10 = scalar.mulf %k10, %delta : f32
+    %n10 = scalar.addf %na10, %nb10 : f32
+    %na11 = scalar.mulf %a11, %dec : f32
+    %nb11 = scalar.mulf %k11, %delta : f32
+    %n11 = scalar.addf %na11, %nb11 : f32
+    %na12 = scalar.mulf %a12, %dec : f32
+    %nb12 = scalar.mulf %k12, %delta : f32
+    %n12 = scalar.addf %na12, %nb12 : f32
+    %na13 = scalar.mulf %a13, %dec : f32
+    %nb13 = scalar.mulf %k13, %delta : f32
+    %n13 = scalar.addf %na13, %nb13 : f32
+    %na14 = scalar.mulf %a14, %dec : f32
+    %nb14 = scalar.mulf %k14, %delta : f32
+    %n14 = scalar.addf %na14, %nb14 : f32
+    %na15 = scalar.mulf %a15, %dec : f32
+    %nb15 = scalar.mulf %k15, %delta : f32
+    %n15 = scalar.addf %na15, %nb15 : f32
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %n0, %n1, %n2, %n3, %n4, %n5, %n6, %n7, %n8, %n9, %n10, %n11, %n12, %n13, %n14, %n15 : f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32
+  }
+  view.store %fs0, %stv[%h, %i0, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs1, %stv[%h, %i1, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs2, %stv[%h, %i2, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs3, %stv[%h, %i3, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs4, %stv[%h, %i4, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs5, %stv[%h, %i5, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs6, %stv[%h, %i6, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs7, %stv[%h, %i7, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs8, %stv[%h, %i8, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs9, %stv[%h, %i9, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs10, %stv[%h, %i10, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs11, %stv[%h, %i11, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs12, %stv[%h, %i12, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs13, %stv[%h, %i13, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs14, %stv[%h, %i14, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  view.store %fs15, %stv[%h, %i15, %j] : f32, view<[%hv]x[%s]x[%s]xf32>
+  kernel.return
+}
+
+kernel.def @gdn_out_norm_gate_q8_1_t4() {
+  %u = index.constant 1 : index
+  %hv = config.get @qt.gdn_hv : index
+  %bt = config.get @qt.batch : index
+  %s = config.get @qt.gdn_s : index
+  kernel.launch.config workgroups(%hv, %bt, %u) workgroup_size(%s, %u, %u) : index
+} launch(%qkv_gate: buffer, %ssm_norm: buffer, %y: buffer, %q8_out: buffer) {
+  %base = index.constant 0 : offset
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %hk = config.get @qt.gdn_hk : index
+  %hv = config.get @qt.gdn_hv : index
+  %s = config.get @qt.gdn_s : index
+  %hk2 = index.mul %c2, %hk : index
+  %h_conv = index.add %hk2, %hv : index
+  %h_qg = index.add %h_conv, %hv : index
+  %h = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %j = kernel.workitem.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %z_h = index.add %h_conv, %h : index
+  %one = scalar.constant 1.0 : f32
+  %eps = scalar.constant 1e-6 : f32
+  %qg_na, %sn_na, %y_na, %q_na = buffer.assume.noalias %qkv_gate, %ssm_norm, %y, %q8_out : buffer, buffer, buffer, buffer
+  %qgv = buffer.view %qg_na[%base] : buffer -> view<4x[%h_qg]x[%s]xf32>
+  %snv = buffer.view %sn_na[%base] : buffer -> view<[%s]xf32>
+  %yv = buffer.view %y_na[%base] : buffer -> view<4x[%hv]x[%s]xf32>
+  %oj = view.load %yv[%t, %h, %j] : view<4x[%hv]x[%s]xf32> -> f32
+  %osq = scalar.mulf %oj, %oj : f32
+  %tot_sq = kernel.workgroup.reduce<addf> %osq : f32
+  %s_i = index.cast %s : index to i32
+  %s_f = scalar.sitofp %s_i : i32 to f32
+  %mean = scalar.divf %tot_sq, %s_f : f32
+  %ve = scalar.addf %mean, %eps : f32
+  %rms = scalar.sqrtf %ve : f32
+  %inv_rms = scalar.divf %one, %rms : f32
+  %on = scalar.mulf %oj, %inv_rms : f32
+  %gam = view.load %snv[%j] : view<[%s]xf32> -> f32
+  %ong = scalar.mulf %on, %gam : f32
+  %zj = view.load %qgv[%t, %z_h, %j] : view<4x[%h_qg]x[%s]xf32> -> f32
+  %sz = func.call @qt_sigmoid(%zj) : (f32) -> (f32)
+  %yj = scalar.mulf %ong, %sz : f32
+  view.store %yj, %yv[%t, %h, %j] : f32, view<4x[%hv]x[%s]xf32>
+  %nb_per_h = index.div %s, %c32 : index
+  %nb_per_t = index.mul %hv, %nb_per_h : index
+  %qt = index.mul %t, %nb_per_t : index
+  %qb0 = index.mul %h, %nb_per_h : index
+  %qb1 = index.add %qt, %qb0 : index
+  %blk_in_h = index.div %j, %c32 : index
+  %qb = index.add %qb1, %blk_in_h : index
+  func.call @qt_store_q8_1_warp(%q_na, %qb, %lane, %yj) : (buffer, index, index, f32) -> ()
+  kernel.return
+}
+
+kernel.def @qsa_prep_rope_kv_t4() {
+  %u = index.constant 1 : index
+  %hq = config.get @qt.qsa_hq : index
+  %hkv = config.get @qt.qsa_hkv : index
+  %hd = config.get @qt.qsa_hd : index
+  %bt = config.get @qt.batch : index
+  %gx = index.add %hq, %hkv : index
+  kernel.launch.config workgroups(%gx, %bt, %u) workgroup_size(%hd, %u, %u) : index
+} launch(%q_full: buffer, %k_raw: buffer, %v_raw: buffer, %qn: buffer, %kn: buffer, %cos_sin: buffer, %pos_buf: buffer, %q_rot: buffer, %k_cache: buffer, %v_cache: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %lds_bytes = index.constant 256 : offset
+  %hq = config.get @qt.qsa_hq : index
+  %hkv = config.get @qt.qsa_hkv : index
+  %hd = config.get @qt.qsa_hd : index
+  %hd2 = index.mul %c2, %hd : index
+  %max_seq = config.get @qt.qsa_max_seq : index
+  %bx = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %one = scalar.constant 1.0 : f32
+  %eps = scalar.constant 1e-6 : f32
+  %hd_i = index.cast %hd : index to i32
+  %hd_f = scalar.sitofp %hd_i : i32 to f32
+  %qf_na, %kr_na, %vr_na, %qn_na, %kn_na, %cs_na, %pb_na, %qr_na, %kc_na, %vc_na = buffer.assume.noalias %q_full, %k_raw, %v_raw, %qn, %kn, %cos_sin, %pos_buf, %q_rot, %k_cache, %v_cache : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %qfv = buffer.view %qf_na[%base] : buffer -> view<4x[%hq]x[%hd2]xf32>
+  %krv = buffer.view %kr_na[%base] : buffer -> view<4x[%hkv]x[%hd]xf32>
+  %vrv = buffer.view %vr_na[%base] : buffer -> view<4x[%hkv]x[%hd]xf32>
+  %qnv = buffer.view %qn_na[%base] : buffer -> view<[%hd]xf32>
+  %knv = buffer.view %kn_na[%base] : buffer -> view<[%hd]xf32>
+  %csv = buffer.view %cs_na[%base] : buffer -> view<[%max_seq]x32x2xf32>
+  %pbv = buffer.view %pb_na[%base] : buffer -> view<1xi32>
+  %qrv = buffer.view %qr_na[%base] : buffer -> view<4x[%hq]x[%hd]xf32>
+  %kcv = buffer.view %kc_na[%base] : buffer -> view<[%max_seq]x[%hkv]x[%hd]xf32>
+  %vcv = buffer.view %vc_na[%base] : buffer -> view<[%max_seq]x[%hkv]x[%hd]xf32>
+  %pos_i = view.load %pbv[%c0] : view<1xi32> -> i32
+  %pos_base = index.cast %pos_i : i32 to index
+  %pos_raw = index.add %pos_base, %t : index
+  %pos = index.assume %pos_raw [ge(%pos_raw, 0), lt(%pos_raw, %max_seq)] : index
+  %is_q = index.cmp ult, %bx, %hq : index
+  %kh_raw = index.sub %bx, %hq : index
+  %kh = scf.select %is_q, %c0, %kh_raw : index
+  %qh = scf.select %is_q, %bx, %c0 : index
+  %vq = view.load %qfv[%t, %qh, %tid] : view<4x[%hq]x[%hd2]xf32> -> f32
+  %vk = view.load %krv[%t, %kh, %tid] : view<4x[%hkv]x[%hd]xf32> -> f32
+  %x = scf.select %is_q, %vq, %vk : f32
+  %wq = view.load %qnv[%tid] : view<[%hd]xf32> -> f32
+  %wk = view.load %knv[%tid] : view<[%hd]xf32> -> f32
+  %w = scf.select %is_q, %wq, %wk : f32
+  %xsq = scalar.mulf %x, %x : f32
+  %tot_sq = kernel.workgroup.reduce<addf> %xsq : f32
+  %mean = scalar.divf %tot_sq, %hd_f : f32
+  %ve = scalar.addf %mean, %eps : f32
+  %rms = scalar.sqrtf %ve : f32
+  %inv = scalar.divf %one, %rms : f32
+  %xn = scalar.mulf %x, %inv : f32
+  %yn = scalar.mulf %xn, %w : f32
+  %lds = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %ldsv = buffer.view %lds[%base] : buffer -> view<64xf32>
+  %in_rot = index.cmp ult, %tid, %c64 : index
+  scf.if %in_rot { view.store %yn, %ldsv[%tid] : f32, view<64xf32> }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %out_val = scf.if %in_rot -> (f32) {
+    %p = index.rem %tid, %c32 : index
+    %p32 = index.add %p, %c32 : index
+    %a = view.load %ldsv[%p] : view<64xf32> -> f32
+    %b = view.load %ldsv[%p32] : view<64xf32> -> f32
+    %cs = view.load %csv[%pos, %p, %c0] : view<[%max_seq]x32x2xf32> -> f32
+    %sn = view.load %csv[%pos, %p, %c1] : view<[%max_seq]x32x2xf32> -> f32
+    %ac = scalar.mulf %a, %cs : f32
+    %bs = scalar.mulf %b, %sn : f32
+    %as = scalar.mulf %a, %sn : f32
+    %bc = scalar.mulf %b, %cs : f32
+    %r_lo = scalar.subf %ac, %bs : f32
+    %r_hi = scalar.addf %as, %bc : f32
+    %is_lo = index.cmp ult, %tid, %c32 : index
+    %rv = scf.select %is_lo, %r_lo, %r_hi : f32
+    scf.yield %rv : f32
+  } else {
+    scf.yield %yn : f32
+  }
+  scf.if %is_q {
+    view.store %out_val, %qrv[%t, %qh, %tid] : f32, view<4x[%hq]x[%hd]xf32>
+  } else {
+    view.store %out_val, %kcv[%pos, %kh, %tid] : f32, view<[%max_seq]x[%hkv]x[%hd]xf32>
+    %vv = view.load %vrv[%t, %kh, %tid] : view<4x[%hkv]x[%hd]xf32> -> f32
+    view.store %vv, %vcv[%pos, %kh, %tid] : f32, view<[%max_seq]x[%hkv]x[%hd]xf32>
+  }
+  kernel.return
+}
+
+kernel.def @qsa_decode_attn_gate_q8_1_t4() {
+  %u = index.constant 1 : index
+  %hq = config.get @qt.qsa_hq : index
+  %bt = config.get @qt.batch : index
+  %hd = config.get @qt.qsa_hd : index
+  kernel.launch.config workgroups(%hq, %bt, %u) workgroup_size(%hd, %u, %u) : index
+} launch(%q_rot: buffer, %q_full: buffer, %k_cache: buffer, %v_cache: buffer, %pos_buf: buffer, %y: buffer, %q8_out: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %hq = config.get @qt.qsa_hq : index
+  %hkv = config.get @qt.qsa_hkv : index
+  %hd = config.get @qt.qsa_hd : index
+  %hd2 = index.mul %c2, %hd : index
+  %gqa = index.div %hq, %hkv : index
+  %max_seq = config.get @qt.qsa_max_seq : index
+  %h = kernel.workgroup.id<x> : index
+  %bt_i = kernel.workgroup.id<y> : index
+  %d = kernel.workitem.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %kh = index.div %h, %gqa : index
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %neg_inf = scalar.constant -1e+30 : f32
+  %hd_i = index.cast %hd : index to i32
+  %hd_f = scalar.sitofp %hd_i : i32 to f32
+  %sqrt_hd = scalar.sqrtf %hd_f : f32
+  %scale = scalar.divf %one, %sqrt_hd : f32
+  %qr_na, %qf_na, %kc_na, %vc_na, %pb_na, %y_na, %q_na = buffer.assume.noalias %q_rot, %q_full, %k_cache, %v_cache, %pos_buf, %y, %q8_out : buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %qrv = buffer.view %qr_na[%base] : buffer -> view<4x[%hq]x[%hd]xf32>
+  %qfv = buffer.view %qf_na[%base] : buffer -> view<4x[%hq]x[%hd2]xf32>
+  %kcv = buffer.view %kc_na[%base] : buffer -> view<[%max_seq]x[%hkv]x[%hd]xf32>
+  %vcv = buffer.view %vc_na[%base] : buffer -> view<[%max_seq]x[%hkv]x[%hd]xf32>
+  %pbv = buffer.view %pb_na[%base] : buffer -> view<1xi32>
+  %yv = buffer.view %y_na[%base] : buffer -> view<4x[%hq]x[%hd]xf32>
+  %pos_i = view.load %pbv[%c0] : view<1xi32> -> i32
+  %pos_base = index.cast %pos_i : i32 to index
+  %pos_raw = index.add %pos_base, %bt_i : index
+  %pos = index.assume %pos_raw [ge(%pos_raw, 0), lt(%pos_raw, %max_seq)] : index
+  %t_end = index.add %pos, %c1 : index
+  %qd = view.load %qrv[%bt_i, %h, %d] : view<4x[%hq]x[%hd]xf32> -> f32
+  %m_fin, %l_fin, %acc_fin = scf.for %t = [%c0 to %t_end step %c1](%m = %neg_inf : f32, %l = %zero : f32, %acc = %zero : f32) -> (f32, f32, f32) {
+    %kd = view.load %kcv[%t, %kh, %d] : view<[%max_seq]x[%hkv]x[%hd]xf32> -> f32
+    %pr = scalar.mulf %qd, %kd : f32
+    %dot = kernel.workgroup.reduce<addf> %pr : f32
+    %sc = scalar.mulf %dot, %scale : f32
+    %m_new = scalar.maxnumf %m, %sc : f32
+    %dm = scalar.subf %m, %m_new : f32
+    %alpha = scalar.expf<afn> %dm : f32
+    %ds = scalar.subf %sc, %m_new : f32
+    %beta = scalar.expf<afn> %ds : f32
+    %l_sc = scalar.mulf %l, %alpha : f32
+    %l_new = scalar.addf %l_sc, %beta : f32
+    %vd = view.load %vcv[%t, %kh, %d] : view<[%max_seq]x[%hkv]x[%hd]xf32> -> f32
+    %a_sc = scalar.mulf %acc, %alpha : f32
+    %bv = scalar.mulf %beta, %vd : f32
+    %a_new = scalar.addf %a_sc, %bv : f32
+    scf.yield %m_new, %l_new, %a_new : f32, f32, f32
+  }
+  %o = scalar.divf %acc_fin, %l_fin : f32
+  %gd_idx = index.add %hd, %d : index
+  %gate = view.load %qfv[%bt_i, %h, %gd_idx] : view<4x[%hq]x[%hd2]xf32> -> f32
+  %sg = func.call @qt_sigmoid(%gate) : (f32) -> (f32)
+  %out = scalar.mulf %o, %sg : f32
+  view.store %out, %yv[%bt_i, %h, %d] : f32, view<4x[%hq]x[%hd]xf32>
+  %nb_per_h = index.div %hd, %c32 : index
+  %nb_per_t = index.mul %hq, %nb_per_h : index
+  %qt = index.mul %bt_i, %nb_per_t : index
+  %qb0 = index.mul %h, %nb_per_h : index
+  %qb1 = index.add %qt, %qb0 : index
+  %blk_in_h = index.div %d, %c32 : index
+  %qb = index.add %qb1, %blk_in_h : index
+  func.call @qt_store_q8_1_warp(%q_na, %qb, %lane, %out) : (buffer, index, index, f32) -> ()
+  kernel.return
+}
+
+kernel.def @router_topk8_shexp_t4() {
+  %u = index.constant 1 : index
+  %ne = index.constant 256 : index
+  %bt = config.get @qt.batch : index
+  kernel.launch.config workgroups(%u, %bt, %u) workgroup_size(%ne, %u, %u) : index
+} launch(%logits: buffer, %shexp_w: buffer, %mixed: buffer, %topk_ids: buffer, %topk_w: buffer, %shexp_gate: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %ne = index.constant 256 : index
+  %topk = index.constant 8 : index
+  %dim = config.get @qt.n_embd : index
+  %t = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %tid_i = index.cast %tid : index to i32
+  %zero = scalar.constant 0.0 : f32
+  %neg_inf = scalar.constant -1e+30 : f32
+  %eps_sum = scalar.constant 6.103515625e-5 : f32
+  %c256_i = scalar.constant 256 : i32
+  %lds_bytes = index.constant 1024 : offset
+  %l_na, %sw_na, %m_na, %id_na, %w_na, %sg_na = buffer.assume.noalias %logits, %shexp_w, %mixed, %topk_ids, %topk_w, %shexp_gate : buffer, buffer, buffer, buffer, buffer, buffer
+  %lv = buffer.view %l_na[%base] : buffer -> view<4x256xf32>
+  %swv = buffer.view %sw_na[%base] : buffer -> view<[%dim]xf32>
+  %mv = buffer.view %m_na[%base] : buffer -> view<4x[%dim]xf32>
+  %idv = buffer.view %id_na[%base] : buffer -> view<4x8xi32>
+  %wv = buffer.view %w_na[%base] : buffer -> view<4x8xf32>
+  %sgv = buffer.view %sg_na[%base] : buffer -> view<4xf32>
+  %sh_part = scf.for %d = [%tid to %dim step %ne](%acc = %zero : f32) -> (f32) {
+    %sw = view.load %swv[%d] : view<[%dim]xf32> -> f32
+    %mx = view.load %mv[%t, %d] : view<4x[%dim]xf32> -> f32
+    %p = scalar.mulf<contract> %sw, %mx : f32
+    %na = scalar.addf<reassoc|contract> %acc, %p : f32
+    scf.yield %na : f32
+  }
+  %sh_dot = kernel.workgroup.reduce<addf> %sh_part : f32
+  %is0 = index.cmp eq, %tid, %c0 : index
+  scf.if %is0 {
+    %sg = func.call @qt_sigmoid(%sh_dot) : (f32) -> (f32)
+    view.store %sg, %sgv[%t] : f32, view<4xf32>
+  }
+  %val = view.load %lv[%t, %tid] : view<4x256xf32> -> f32
+  %max_v = kernel.workgroup.reduce<maxnumf> %val : f32
+  %dv = scalar.subf %val, %max_v : f32
+  %ev = scalar.expf<afn> %dv : f32
+  %sum_e = kernel.workgroup.reduce<addf> %ev : f32
+  %prob = scalar.divf %ev, %sum_e : f32
+  %sel_lds = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %sel_v = buffer.view %sel_lds[%base] : buffer -> view<256xf32>
+  %fin_cur, %fin_sum = scf.for %k = [%c0 to %topk step %c1](%cur = %prob : f32, %ssum = %zero : f32) -> (f32, f32) {
+    %best = kernel.workgroup.reduce<maxnumf> %cur : f32
+    %eq_b = scalar.cmpf oeq, %cur, %best : f32
+    %cand_id = scf.select %eq_b, %tid_i, %c256_i : i32
+    %win_id = kernel.workgroup.reduce<minsi> %cand_id : i32
+    %is_win = scalar.cmpi eq, %tid_i, %win_id : i32
+    scf.if %is_win {
+      view.store %win_id, %idv[%t, %k] : i32, view<4x8xi32>
+      view.store %best, %sel_v[%k] : f32, view<256xf32>
+    }
+    %next_cur = scf.select %is_win, %neg_inf, %cur : f32
+    %next_sum = scalar.addf %ssum, %best : f32
+    scf.yield %next_cur, %next_sum : f32, f32
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %in_topk = index.cmp ult, %tid, %topk : index
+  scf.if %in_topk {
+    %sv = view.load %sel_v[%tid] : view<256xf32> -> f32
+    %denom = scalar.maxnumf %fin_sum, %eps_sum : f32
+    %wn = scalar.divf %sv, %denom : f32
+    view.store %wn, %wv[%t, %tid] : f32, view<4x8xf32>
+  }
+  kernel.return
+}
+
+kernel.def @argmax_stage1_t4() {
+  %u = index.constant 1 : index
+  %wg = index.constant 256 : index
+  %bt = config.get @qt.batch : index
+  kernel.launch.config workgroups(%wg, %bt, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%logits: buffer, %p_val: buffer, %p_idx: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %vocab = config.get @qt.vocab : index
+  %wg = index.constant 256 : index
+  %stride = index.mul %wg, %wg : index
+  %bx = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tx = kernel.workitem.id<x> : index
+  %start0 = index.mul %bx, %wg : index
+  %start = index.add %start0, %tx : index
+  %neg_inf = scalar.constant -1e+30 : f32
+  %big_id = scalar.constant 2147483647 : i32
+  %l_na, %pv_na, %pi_na = buffer.assume.noalias %logits, %p_val, %p_idx : buffer, buffer, buffer
+  %lv = buffer.view %l_na[%base] : buffer -> view<4x[%vocab]xf32>
+  %pvv = buffer.view %pv_na[%base] : buffer -> view<4x256xf32>
+  %piv = buffer.view %pi_na[%base] : buffer -> view<4x256xi32>
+  %bv, %bi = scf.for %i = [%start to %vocab step %stride](%mv = %neg_inf : f32, %mi = %big_id : i32) -> (f32, i32) {
+    %v = view.load %lv[%t, %i] : view<4x[%vocab]xf32> -> f32
+    %gt = scalar.cmpf ogt, %v, %mv : f32
+    %ii = index.cast %i : index to i32
+    %nv = scf.select %gt, %v, %mv : f32
+    %ni = scf.select %gt, %ii, %mi : i32
+    scf.yield %nv, %ni : f32, i32
+  }
+  %wmax = kernel.workgroup.reduce<maxnumf> %bv : f32
+  %eq = scalar.cmpf oeq, %bv, %wmax : f32
+  %cid = scf.select %eq, %bi, %big_id : i32
+  %win = kernel.workgroup.reduce<minsi> %cid : i32
+  %is0 = index.cmp eq, %tx, %c0 : index
+  scf.if %is0 {
+    view.store %wmax, %pvv[%t, %bx] : f32, view<4x256xf32>
+    view.store %win, %piv[%t, %bx] : i32, view<4x256xi32>
+  }
+  kernel.return
+}
+
+kernel.def @argmax_stage2_t4() {
+  %u = index.constant 1 : index
+  %wg = index.constant 256 : index
+  %bt = config.get @qt.batch : index
+  kernel.launch.config workgroups(%u, %bt, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%p_val: buffer, %p_idx: buffer, %out_id: buffer) {
+  %base = index.constant 0 : offset
+  %wg = index.constant 256 : index
+  %t = kernel.workgroup.id<y> : index
+  %tx = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %big_id = scalar.constant 2147483647 : i32
+  %pv_na, %pi_na, %o_na = buffer.assume.noalias %p_val, %p_idx, %out_id : buffer, buffer, buffer
+  %pvv = buffer.view %pv_na[%base] : buffer -> view<4x256xf32>
+  %piv = buffer.view %pi_na[%base] : buffer -> view<4x256xi32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<4xi32>
+  %v = view.load %pvv[%t, %tx] : view<4x256xf32> -> f32
+  %id = view.load %piv[%t, %tx] : view<4x256xi32> -> i32
+  %wmax = kernel.workgroup.reduce<maxnumf> %v : f32
+  %eq = scalar.cmpf oeq, %v, %wmax : f32
+  %cid = scf.select %eq, %id, %big_id : i32
+  %win = kernel.workgroup.reduce<minsi> %cid : i32
+  %is0 = index.cmp eq, %tx, %c0 : index
+  scf.if %is0 { view.store %win, %ov[%t] : i32, view<4xi32> }
+  kernel.return
+}
+
+kernel.def @mtp_eh_concat_f32() {
+  %u = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %wg = index.constant 1024 : index
+  kernel.launch.config workgroups(%c2, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%emb: buffer, %R_last: buffer, %enorm: buffer, %hnorm: buffer, %out_4096: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c1024 = index.constant 1024 : index
+  %dim = index.constant 2048 : index
+  %bx = kernel.workgroup.id<x> : index
+  %tid = kernel.workitem.id<x> : index
+  %d1 = index.add %tid, %c1024 : index
+  %one = scalar.constant 1.0 : f32
+  %qtr = scalar.constant 0.25 : f32
+  %eps = scalar.constant 1e-6 : f32
+  %e_na, %r_na, %en_na, %hn_na, %o_na = buffer.assume.noalias %emb, %R_last, %enorm, %hnorm, %out_4096 : buffer, buffer, buffer, buffer, buffer
+  %ev = buffer.view %e_na[%base] : buffer -> view<2048xf32>
+  %rv = buffer.view %r_na[%base] : buffer -> view<4x2048xf32>
+  %env = buffer.view %en_na[%base] : buffer -> view<2048xf32>
+  %hnv = buffer.view %hn_na[%base] : buffer -> view<4x2048xf32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<4096xf32>
+  %dim_i = index.cast %dim : index to i32
+  %dim_f = scalar.sitofp %dim_i : i32 to f32
+  %is_e = index.cmp eq, %bx, %c0 : index
+  scf.if %is_e {
+    %x0 = view.load %ev[%tid] : view<2048xf32> -> f32
+    %x1 = view.load %ev[%d1] : view<2048xf32> -> f32
+    %sq0 = scalar.mulf %x0, %x0 : f32
+    %sq1 = scalar.mulf %x1, %x1 : f32
+    %sq = scalar.addf %sq0, %sq1 : f32
+    %tot = kernel.workgroup.reduce<addf> %sq : f32
+    %mn = scalar.divf %tot, %dim_f : f32
+    %ve = scalar.addf %mn, %eps : f32
+    %rm = scalar.sqrtf %ve : f32
+    %inv = scalar.divf %one, %rm : f32
+    %w0 = view.load %env[%tid] : view<2048xf32> -> f32
+    %w1 = view.load %env[%d1] : view<2048xf32> -> f32
+    %a0 = scalar.mulf %x0, %inv : f32
+    %a1 = scalar.mulf %x1, %inv : f32
+    %o0 = scalar.mulf %a0, %w0 : f32
+    %o1 = scalar.mulf %a1, %w1 : f32
+    view.store %o0, %ov[%tid] : f32, view<4096xf32>
+    view.store %o1, %ov[%d1] : f32, view<4096xf32>
+  } else {
+    %zero = scalar.constant 0.0 : f32
+    %sum0, %sum1 = scf.for %c = [%c0 to %c4 step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32) -> (f32, f32) {
+      %r0 = view.load %rv[%c, %tid] : view<4x2048xf32> -> f32
+      %r1 = view.load %rv[%c, %d1] : view<4x2048xf32> -> f32
+      %sq0 = scalar.mulf %r0, %r0 : f32
+      %sq1 = scalar.mulf %r1, %r1 : f32
+      %sq = scalar.addf %sq0, %sq1 : f32
+      %tot = kernel.workgroup.reduce<addf> %sq : f32
+      %mn = scalar.divf %tot, %dim_f : f32
+      %ve = scalar.addf %mn, %eps : f32
+      %rm = scalar.sqrtf %ve : f32
+      %inv = scalar.divf %one, %rm : f32
+      %w0 = view.load %hnv[%c, %tid] : view<4x2048xf32> -> f32
+      %w1 = view.load %hnv[%c, %d1] : view<4x2048xf32> -> f32
+      %p0a = scalar.mulf %r0, %inv : f32
+      %p0 = scalar.mulf %p0a, %w0 : f32
+      %p1a = scalar.mulf %r1, %inv : f32
+      %p1 = scalar.mulf %p1a, %w1 : f32
+      %na0 = scalar.addf %acc0, %p0 : f32
+      %na1 = scalar.addf %acc1, %p1 : f32
+      scf.yield %na0, %na1 : f32, f32
+    }
+    %o0 = scalar.mulf %sum0, %qtr : f32
+    %o1 = scalar.mulf %sum1, %qtr : f32
+    %od0 = index.add %dim, %tid : index
+    %od1 = index.add %dim, %d1 : index
+    view.store %o0, %ov[%od0] : f32, view<4096xf32>
+    view.store %o1, %ov[%od1] : f32, view<4096xf32>
+  }
+  kernel.return
+}
+
+kernel.def @broadcast_2048_to_hc4_f32() {
+  %u = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%c8, %c4, %u) workgroup_size(%c256, %u, %u) : index
+} launch(%x: buffer, %R_out: buffer) {
+  %base = index.constant 0 : offset
+  %c256 = index.constant 256 : index
+  %bx = kernel.workgroup.id<x> : index
+  %c = kernel.workgroup.id<y> : index
+  %tx = kernel.workitem.id<x> : index
+  %d0 = index.mul %bx, %c256 : index
+  %d = index.add %d0, %tx : index
+  %x_na, %r_na = buffer.assume.noalias %x, %R_out : buffer, buffer
+  %xv = buffer.view %x_na[%base] : buffer -> view<2048xf32>
+  %rv = buffer.view %r_na[%base] : buffer -> view<4x2048xf32>
+  %v = view.load %xv[%d] : view<2048xf32> -> f32
+  view.store %v, %rv[%c, %d] : f32, view<4x2048xf32>
+  kernel.return
+}
+
+kernel.def @copy_R_slice_f32() {
+  %u = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%c32, %u, %u) workgroup_size(%c256, %u, %u) : index
+} launch(%R_t4: buffer, %n_acc_buf: buffer, %R_out: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %c8192 = index.constant 8192 : index
+  %bx = kernel.workgroup.id<x> : index
+  %tx = kernel.workitem.id<x> : index
+  %d0 = index.mul %bx, %c256 : index
+  %d = index.add %d0, %tx : index
+  %s_na, %i_na, %o_na = buffer.assume.noalias %R_t4, %n_acc_buf, %R_out : buffer, buffer, buffer
+  %sv = buffer.view %s_na[%base] : buffer -> view<4x[%c8192]xf32>
+  %iv = buffer.view %i_na[%base] : buffer -> view<1xi32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%c8192]xf32>
+  %na_i = view.load %iv[%c0] : view<1xi32> -> i32
+  %na_r = index.cast %na_i : i32 to index
+  %na = index.assume %na_r [ge(%na_r, 1), le(%na_r, 4)] : index
+  %t = index.sub %na, %c1 : index
+  %v = view.load %sv[%t, %d] : view<4x[%c8192]xf32> -> f32
+  view.store %v, %ov[%d] : f32, view<[%c8192]xf32>
+  kernel.return
+}
+
+kernel.def @copy_R_f32() {
+  %u = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%c32, %u, %u) workgroup_size(%c256, %u, %u) : index
+} launch(%R_src: buffer, %R_out: buffer) {
+  %base = index.constant 0 : offset
+  %c256 = index.constant 256 : index
+  %c8192 = index.constant 8192 : index
+  %bx = kernel.workgroup.id<x> : index
+  %tx = kernel.workitem.id<x> : index
+  %d0 = index.mul %bx, %c256 : index
+  %d = index.add %d0, %tx : index
+  %s_na, %o_na = buffer.assume.noalias %R_src, %R_out : buffer, buffer
+  %sv = buffer.view %s_na[%base] : buffer -> view<[%c8192]xf32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%c8192]xf32>
+  %v = view.load %sv[%d] : view<[%c8192]xf32> -> f32
+  view.store %v, %ov[%d] : f32, view<[%c8192]xf32>
+  kernel.return
+}
+
+kernel.def @hc_down_silu_only_t4() {
+  %u = index.constant 1 : index
+  %bt = config.get @qt.batch : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%bt, %u, %u) workgroup_size(%c256, %u, %u) : index
+} launch(%v_in: buffer, %lo_out: buffer) {
+  %base = index.constant 0 : offset
+  %c256 = index.constant 256 : index
+  %hc = config.get @qt.hc : index
+  %t = kernel.workgroup.id<x> : index
+  %d = kernel.workitem.id<x> : index
+  %hc_i = index.cast %hc : index to i32
+  %hc_f = scalar.sitofp %hc_i : i32 to f32
+  %v_na, %o_na = buffer.assume.noalias %v_in, %lo_out : buffer, buffer
+  %vv = buffer.view %v_na[%base] : buffer -> view<4x[%c256]xf32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<4x[%c256]xf32>
+  %x = view.load %vv[%t, %d] : view<4x[%c256]xf32> -> f32
+  %xs = scalar.divf %x, %hc_f : f32
+  %sg = func.call @qt_sigmoid(%xs) : (f32) -> (f32)
+  %y = scalar.mulf %xs, %sg : f32
+  view.store %y, %ov[%t, %d] : f32, view<4x[%c256]xf32>
+  kernel.return
+}
+
+kernel.def @swiglu_t4_512() {
+  %u = index.constant 1 : index
+  %bt = config.get @qt.batch : index
+  %c256 = index.constant 256 : index
+  %c2 = index.constant 2 : index
+  kernel.launch.config workgroups(%c2, %bt, %u) workgroup_size(%c256, %u, %u) : index
+} launch(%gate: buffer, %up: buffer, %out: buffer) {
+  %base = index.constant 0 : offset
+  %c256 = index.constant 256 : index
+  %c512 = index.constant 512 : index
+  %bx = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tx = kernel.workitem.id<x> : index
+  %d0 = index.mul %bx, %c256 : index
+  %d = index.add %d0, %tx : index
+  %g_na, %u_na, %o_na = buffer.assume.noalias %gate, %up, %out : buffer, buffer, buffer
+  %gv = buffer.view %g_na[%base] : buffer -> view<4x[%c512]xf32>
+  %uv = buffer.view %u_na[%base] : buffer -> view<4x[%c512]xf32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<4x[%c512]xf32>
+  %g = view.load %gv[%t, %d] : view<4x[%c512]xf32> -> f32
+  %uval = view.load %uv[%t, %d] : view<4x[%c512]xf32> -> f32
+  %sg = func.call @qt_sigmoid(%g) : (f32) -> (f32)
+  %silu = scalar.mulf %g, %sg : f32
+  %y = scalar.mulf %silu, %uval : f32
+  view.store %y, %ov[%t, %d] : f32, view<4x[%c512]xf32>
+  kernel.return
+}
+
+kernel.def @scale_vec2048_t4() {
+  %u = index.constant 1 : index
+  %bt = config.get @qt.batch : index
+  %c8 = index.constant 8 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%c8, %bt, %u) workgroup_size(%c256, %u, %u) : index
+} launch(%x: buffer, %gate: buffer, %out: buffer) {
+  %base = index.constant 0 : offset
+  %c256 = index.constant 256 : index
+  %dim = config.get @qt.n_embd : index
+  %bx = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tx = kernel.workitem.id<x> : index
+  %d0 = index.mul %bx, %c256 : index
+  %d = index.add %d0, %tx : index
+  %x_na, %g_na, %o_na = buffer.assume.noalias %x, %gate, %out : buffer, buffer, buffer
+  %xv = buffer.view %x_na[%base] : buffer -> view<4x[%dim]xf32>
+  %gv = buffer.view %g_na[%base] : buffer -> view<4xf32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<4x[%dim]xf32>
+  %v = view.load %xv[%t, %d] : view<4x[%dim]xf32> -> f32
+  %s = view.load %gv[%t] : view<4xf32> -> f32
+  %y = scalar.mulf %v, %s : f32
+  view.store %y, %ov[%t, %d] : f32, view<4x[%dim]xf32>
+  kernel.return
+}
+
+kernel.def @mtp_eh_norm_per_hc_f32() {
+  %u = index.constant 1 : index
+  %c5 = index.constant 5 : index
+  %wg = index.constant 1024 : index
+  kernel.launch.config workgroups(%c5, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%emb: buffer, %R_last: buffer, %enorm: buffer, %hnorm: buffer, %e_out: buffer, %h_out: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c1024 = index.constant 1024 : index
+  %dim = config.get @qt.n_embd : index
+  %bx = kernel.workgroup.id<x> : index
+  %tid = kernel.workitem.id<x> : index
+  %d1 = index.add %tid, %c1024 : index
+  %one = scalar.constant 1.0 : f32
+  %eps = scalar.constant 1e-6 : f32
+  %dim_i = index.cast %dim : index to i32
+  %dim_f = scalar.sitofp %dim_i : i32 to f32
+  %e_na, %r_na, %en_na, %hn_na, %eo_na, %ho_na = buffer.assume.noalias %emb, %R_last, %enorm, %hnorm, %e_out, %h_out : buffer, buffer, buffer, buffer, buffer, buffer
+  %is_e = index.cmp eq, %bx, %c0 : index
+  scf.if %is_e {
+    %ev = buffer.view %e_na[%base] : buffer -> view<[%dim]xf32>
+    %env = buffer.view %en_na[%base] : buffer -> view<[%dim]xf32>
+    %eov = buffer.view %eo_na[%base] : buffer -> view<[%dim]xf32>
+    %x0 = view.load %ev[%tid] : view<[%dim]xf32> -> f32
+    %x1 = view.load %ev[%d1] : view<[%dim]xf32> -> f32
+    %sq0 = scalar.mulf %x0, %x0 : f32
+    %sq1 = scalar.mulf %x1, %x1 : f32
+    %sq = scalar.addf %sq0, %sq1 : f32
+    %tot = kernel.workgroup.reduce<addf> %sq : f32
+    %mn = scalar.divf %tot, %dim_f : f32
+    %ve = scalar.addf %mn, %eps : f32
+    %rm = scalar.sqrtf %ve : f32
+    %inv = scalar.divf %one, %rm : f32
+    %w0 = view.load %env[%tid] : view<[%dim]xf32> -> f32
+    %w1 = view.load %env[%d1] : view<[%dim]xf32> -> f32
+    %a0 = scalar.mulf %x0, %inv : f32
+    %a1 = scalar.mulf %x1, %inv : f32
+    %o0 = scalar.mulf %a0, %w0 : f32
+    %o1 = scalar.mulf %a1, %w1 : f32
+    view.store %o0, %eov[%tid] : f32, view<[%dim]xf32>
+    view.store %o1, %eov[%d1] : f32, view<[%dim]xf32>
+  } else {
+    %c = index.sub %bx, %c1 : index
+    %rv = buffer.view %r_na[%base] : buffer -> view<4x[%dim]xf32>
+    %hnv = buffer.view %hn_na[%base] : buffer -> view<4x[%dim]xf32>
+    %hov = buffer.view %ho_na[%base] : buffer -> view<4x[%dim]xf32>
+    %r0 = view.load %rv[%c, %tid] : view<4x[%dim]xf32> -> f32
+    %r1 = view.load %rv[%c, %d1] : view<4x[%dim]xf32> -> f32
+    %sq0 = scalar.mulf %r0, %r0 : f32
+    %sq1 = scalar.mulf %r1, %r1 : f32
+    %sq = scalar.addf %sq0, %sq1 : f32
+    %tot = kernel.workgroup.reduce<addf> %sq : f32
+    %mn = scalar.divf %tot, %dim_f : f32
+    %ve = scalar.addf %mn, %eps : f32
+    %rm = scalar.sqrtf %ve : f32
+    %inv = scalar.divf %one, %rm : f32
+    %w0 = view.load %hnv[%c, %tid] : view<4x[%dim]xf32> -> f32
+    %w1 = view.load %hnv[%c, %d1] : view<4x[%dim]xf32> -> f32
+    %a0 = scalar.mulf %r0, %inv : f32
+    %a1 = scalar.mulf %r1, %inv : f32
+    %o0 = scalar.mulf %a0, %w0 : f32
+    %o1 = scalar.mulf %a1, %w1 : f32
+    view.store %o0, %hov[%c, %tid] : f32, view<4x[%dim]xf32>
+    view.store %o1, %hov[%c, %d1] : f32, view<4x[%dim]xf32>
+  }
+  kernel.return
+}
+
+// Pooled RMSNorm over all 4 HC streams (8192 elements), matching Strata v0.2.37 default --mtp-hnorm pooled!
+kernel.def @mtp_eh_norm_pooled_f32() {
+  %u = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %wg = index.constant 1024 : index
+  kernel.launch.config workgroups(%c2, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%emb: buffer, %R_last: buffer, %enorm: buffer, %hnorm: buffer, %e_out: buffer, %h_out: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c1024 = index.constant 1024 : index
+  %dim = config.get @qt.n_embd : index
+  %hc = config.get @qt.hc : index
+  %hdim = index.mul %hc, %dim : index
+  %bx = kernel.workgroup.id<x> : index
+  %tid = kernel.workitem.id<x> : index
+  %one = scalar.constant 1.0 : f32
+  %zero = scalar.constant 0.0 : f32
+  %eps = scalar.constant 1e-6 : f32
+  %e_na, %r_na, %en_na, %hn_na, %eo_na, %ho_na = buffer.assume.noalias %emb, %R_last, %enorm, %hnorm, %e_out, %h_out : buffer, buffer, buffer, buffer, buffer, buffer
+  %is_e = index.cmp eq, %bx, %c0 : index
+  scf.if %is_e {
+    %dim_i = index.cast %dim : index to i32
+    %dim_f = scalar.sitofp %dim_i : i32 to f32
+    %d1 = index.add %tid, %c1024 : index
+    %ev = buffer.view %e_na[%base] : buffer -> view<[%dim]xf32>
+    %env = buffer.view %en_na[%base] : buffer -> view<[%dim]xf32>
+    %eov = buffer.view %eo_na[%base] : buffer -> view<[%dim]xf32>
+    %x0 = view.load %ev[%tid] : view<[%dim]xf32> -> f32
+    %x1 = view.load %ev[%d1] : view<[%dim]xf32> -> f32
+    %sq0 = scalar.mulf %x0, %x0 : f32
+    %sq1 = scalar.mulf %x1, %x1 : f32
+    %sq = scalar.addf %sq0, %sq1 : f32
+    %tot = kernel.workgroup.reduce<addf> %sq : f32
+    %mn = scalar.divf %tot, %dim_f : f32
+    %ve = scalar.addf %mn, %eps : f32
+    %rm = scalar.sqrtf %ve : f32
+    %inv = scalar.divf %one, %rm : f32
+    %w0 = view.load %env[%tid] : view<[%dim]xf32> -> f32
+    %w1 = view.load %env[%d1] : view<[%dim]xf32> -> f32
+    %a0 = scalar.mulf %x0, %inv : f32
+    %a1 = scalar.mulf %x1, %inv : f32
+    %o0 = scalar.mulf %a0, %w0 : f32
+    %o1 = scalar.mulf %a1, %w1 : f32
+    view.store %o0, %eov[%tid] : f32, view<[%dim]xf32>
+    view.store %o1, %eov[%d1] : f32, view<[%dim]xf32>
+  } else {
+    %hdim_i = index.cast %hdim : index to i32
+    %hdim_f = scalar.sitofp %hdim_i : i32 to f32
+    %rv = buffer.view %r_na[%base] : buffer -> view<[%hdim]xf32>
+    %hnv = buffer.view %hn_na[%base] : buffer -> view<[%hdim]xf32>
+    %hov = buffer.view %ho_na[%base] : buffer -> view<[%hdim]xf32>
+    %part = scf.for %k = [%c0 to %c8 step %c1](%acc = %zero : f32) -> (f32) unroll {
+      %idx = index.madd %k, %c1024, %tid : index
+      %v = view.load %rv[%idx] : view<[%hdim]xf32> -> f32
+      %s = scalar.mulf<contract> %v, %v : f32
+      %na = scalar.addf<reassoc|contract> %acc, %s : f32
+      scf.yield %na : f32
+    }
+    %tot = kernel.workgroup.reduce<addf> %part : f32
+    %mn = scalar.divf %tot, %hdim_f : f32
+    %ve = scalar.addf %mn, %eps : f32
+    %rm = scalar.sqrtf %ve : f32
+    %inv = scalar.divf %one, %rm : f32
+    scf.for %k = [%c0 to %c8 step %c1] {
+      %idx = index.madd %k, %c1024, %tid : index
+      %v = view.load %rv[%idx] : view<[%hdim]xf32> -> f32
+      %w = view.load %hnv[%idx] : view<[%hdim]xf32> -> f32
+      %a = scalar.mulf %v, %inv : f32
+      %o = scalar.mulf %a, %w : f32
+      view.store %o, %hov[%idx] : f32, view<[%hdim]xf32>
+    }
+  }
+  kernel.return
+}

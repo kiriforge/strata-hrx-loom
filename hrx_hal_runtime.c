@@ -1,0 +1,1252 @@
+#include "hrx_hal_runtime.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "iree/async/frontier_tracker.h"
+#include "iree/async/util/proactor_pool.h"
+#include "iree/base/threading/numa.h"
+#include "iree/hal/api.h"
+#include "iree/hal/driver/init.h"
+#include "loomc/compile.h"
+#include "loomc/iree.h"
+#include "loomc/launch_config.h"
+#include "loomc/loomc.h"
+#include "loomc/target/amdgpu.h"
+#include "loomc/target/amdgpu/iree_hal.h"
+
+static double now_us(void) {
+  struct timespec ts;
+  timespec_get(&ts, TIME_UTC);
+  return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+static void write_err(char* err_buf, size_t err_cap, const char* msg) {
+  if (!err_buf || err_cap == 0) return;
+  snprintf(err_buf, err_cap, "%s", msg ? msg : "unknown error");
+}
+
+static int fail_status(iree_status_t st, const char* stage, char* err_buf,
+                       size_t err_cap) {
+  char buf[512];
+  iree_host_size_t len = 0;
+  iree_status_format(st, sizeof(buf), buf, &len);
+  iree_status_ignore(st);
+  if (err_buf && err_cap > 0) {
+    snprintf(err_buf, err_cap, "%s: %.*s", stage, (int)len, buf);
+  }
+  return -1;
+}
+
+static int fail_loomc_result(const loomc_result_t* res, const char* stage,
+                             char* err_buf, size_t err_cap) {
+  if (res && loomc_result_diagnostic_count(res) > 0) {
+    const loomc_diagnostic_t* d = loomc_result_diagnostic_at(res, 0);
+    if (d && err_buf && err_cap > 0) {
+      snprintf(err_buf, err_cap, "%s: %.*s: %.*s", stage, (int)d->code.size,
+               d->code.data, (int)d->message.size, d->message.data);
+      return -1;
+    }
+  }
+  if (err_buf && err_cap > 0) {
+    snprintf(err_buf, err_cap, "%s: loomc result failed", stage);
+  }
+  return -1;
+}
+
+struct hrx_hal_runtime_t {
+  iree_async_proactor_pool_t* proactor_pool;
+  iree_async_frontier_tracker_t* frontier_tracker;
+  iree_hal_device_group_t* device_group;
+  iree_hal_pool_t* pool;
+  iree_hal_pool_t* spill_pool;
+  int spill_pool_failed;
+  iree_hal_device_t* device;
+  iree_hal_queue_t* dispatch_queue;
+  iree_hal_queue_t* transfer_queue;
+  iree_hal_physical_device_affinity_t physical_affinity;
+  loomc_target_environment_t* target_env;
+  loomc_context_t* context;
+  loomc_workspace_t* workspace;
+  loomc_target_profile_t* profile;
+  const iree_hal_executable_target_t* executable_target;
+  loomc_compiler_t* compiler;
+  loomc_pass_program_t* pipeline;
+};
+
+struct hrx_hal_kernel_t {
+  iree_hal_executable_t* executable;
+  iree_hal_executable_function_t function;
+  uint32_t default_gx;
+  uint32_t default_gy;
+  uint32_t default_gz;
+};
+
+struct hrx_hal_buffer_t {
+  iree_hal_buffer_t* handle;
+  size_t byte_size;
+};
+
+static const loomc_artifact_t* find_artifact_kind(const loomc_result_t* res,
+                                                  loomc_artifact_kind_t kind) {
+  for (size_t i = 0; i < loomc_result_artifact_count(res); ++i) {
+    const loomc_artifact_t* a = loomc_result_artifact_at(res, i);
+    if (a && a->kind == kind) return a;
+  }
+  return NULL;
+}
+
+static uint8_t* read_entire_file(const char* path, size_t* out_size) {
+  *out_size = 0;
+  FILE* f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END);
+  long sz = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (sz <= 0) {
+    fclose(f);
+    return NULL;
+  }
+  uint8_t* buf = (uint8_t*)malloc((size_t)sz);
+  if (!buf) {
+    fclose(f);
+    return NULL;
+  }
+  size_t n = fread(buf, 1, (size_t)sz, f);
+  fclose(f);
+  if (n != (size_t)sz) {
+    free(buf);
+    return NULL;
+  }
+  *out_size = (size_t)sz;
+  return buf;
+}
+
+int hrx_hal_runtime_create(const char* device_uri,
+                           hrx_hal_runtime_t** out_rt,
+                           char* err_buf, size_t err_cap) {
+  *out_rt = NULL;
+  hrx_hal_runtime_t* rt =
+      (hrx_hal_runtime_t*)calloc(1, sizeof(hrx_hal_runtime_t));
+  if (!rt) {
+    write_err(err_buf, err_cap, "OOM allocating runtime");
+    return -1;
+  }
+
+  iree_allocator_t alloc = iree_allocator_system();
+  iree_status_t st =
+      iree_hal_register_all_available_drivers(iree_hal_driver_registry_default());
+  if (!iree_status_is_ok(st)) {
+    hrx_hal_runtime_destroy(rt);
+    return fail_status(st, "register_drivers", err_buf, err_cap);
+  }
+
+  st = iree_async_proactor_pool_create(
+      iree_numa_node_count(), NULL, iree_async_proactor_pool_options_default(),
+      alloc, &rt->proactor_pool);
+  if (!iree_status_is_ok(st)) {
+    hrx_hal_runtime_destroy(rt);
+    return fail_status(st, "proactor_pool_create", err_buf, err_cap);
+  }
+
+  iree_hal_device_create_params_t params =
+      iree_hal_device_create_params_default();
+  params.proactor_pool = rt->proactor_pool;
+  st = iree_hal_create_device(iree_hal_driver_registry_default(),
+                              iree_make_cstring_view(device_uri), &params,
+                              alloc, &rt->device);
+  if (!iree_status_is_ok(st)) {
+    hrx_hal_runtime_destroy(rt);
+    return fail_status(st, "create_device", err_buf, err_cap);
+  }
+
+  st = iree_async_frontier_tracker_create(
+      iree_async_frontier_tracker_options_default(), alloc,
+      &rt->frontier_tracker);
+  if (!iree_status_is_ok(st)) {
+    hrx_hal_runtime_destroy(rt);
+    return fail_status(st, "frontier_tracker_create", err_buf, err_cap);
+  }
+
+  st = iree_hal_device_group_create_from_device(
+      rt->device, rt->frontier_tracker, alloc, &rt->device_group);
+  if (!iree_status_is_ok(st)) {
+    hrx_hal_runtime_destroy(rt);
+    return fail_status(st, "device_group_create", err_buf, err_cap);
+  }
+
+  const iree_hal_device_queue_spec_t* queues =
+      iree_hal_device_spec_queues(iree_hal_device_spec(rt->device));
+  for (size_t i = 0; i < queues->family_count; ++i) {
+    const iree_hal_queue_family_spec_t* fam = &queues->families[i];
+    if (!fam->provisioned_queue_count) continue;
+    if (!rt->dispatch_queue &&
+        iree_all_bits_set(fam->role_flags,
+                          IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_DISPATCH)) {
+      rt->dispatch_queue = iree_hal_device_queue(rt->device, i, 0);
+      rt->physical_affinity = fam->physical_device_affinity;
+    }
+    if (!rt->transfer_queue &&
+        iree_all_bits_set(fam->role_flags,
+                          IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_TRANSFER)) {
+      rt->transfer_queue = iree_hal_device_queue(rt->device, i, 0);
+    }
+  }
+  if (!rt->dispatch_queue || !rt->transfer_queue) {
+    hrx_hal_runtime_destroy(rt);
+    write_err(err_buf, err_cap, "device missing dispatch or transfer queue");
+    return -1;
+  }
+
+  iree_hal_pool_family_access_t accesses[2];
+  memset(accesses, 0, sizeof(accesses));
+  accesses[0].family = iree_hal_queue_family(rt->dispatch_queue);
+  accesses[0].usage = IREE_HAL_BUFFER_USAGE_STORAGE;
+  iree_host_size_t access_count = 1;
+  if (iree_hal_queue_family(rt->transfer_queue) == accesses[0].family) {
+    accesses[0].usage |= IREE_HAL_BUFFER_USAGE_TRANSFER;
+  } else {
+    accesses[1].family = iree_hal_queue_family(rt->transfer_queue);
+    accesses[1].usage = IREE_HAL_BUFFER_USAGE_TRANSFER;
+    access_count = 2;
+  }
+  iree_hal_pool_scope_t scope;
+  memset(&scope, 0, sizeof(scope));
+  scope.family_count = access_count;
+  scope.families = accesses;
+  iree_hal_slab_pool_options_t pool_opts;
+  iree_hal_slab_pool_options_initialize(&pool_opts);
+  pool_opts.trace_name = iree_make_cstring_view("strata.hrx_layer");
+  st = iree_hal_slab_pool_create(rt->device_group, scope, &pool_opts, alloc,
+                                 &rt->pool);
+  if (!iree_status_is_ok(st)) {
+    hrx_hal_runtime_destroy(rt);
+    return fail_status(st, "slab_pool_create", err_buf, err_cap);
+  }
+
+  loomc_allocator_t lalloc = loomc_allocator_system();
+  st = iree_status_from_loomc(
+      loomc_target_environment_create_amdgpu(lalloc, &rt->target_env));
+  if (!iree_status_is_ok(st)) {
+    hrx_hal_runtime_destroy(rt);
+    return fail_status(st, "target_env_create", err_buf, err_cap);
+  }
+
+  loomc_context_target_options_t ctx_tgt;
+  memset(&ctx_tgt, 0, sizeof(ctx_tgt));
+  ctx_tgt.type = LOOMC_STRUCTURE_TYPE_CONTEXT_TARGET_OPTIONS;
+  ctx_tgt.structure_size = sizeof(ctx_tgt);
+  ctx_tgt.target_environment = rt->target_env;
+
+  loomc_context_options_t ctx_opts;
+  memset(&ctx_opts, 0, sizeof(ctx_opts));
+  ctx_opts.type = LOOMC_STRUCTURE_TYPE_CONTEXT_OPTIONS;
+  ctx_opts.structure_size = sizeof(ctx_opts);
+  ctx_opts.next = &ctx_tgt;
+
+  st = iree_status_from_loomc(loomc_context_create(&ctx_opts, lalloc, &rt->context));
+  if (!iree_status_is_ok(st)) {
+    hrx_hal_runtime_destroy(rt);
+    return fail_status(st, "loomc_context_create", err_buf, err_cap);
+  }
+
+  st = iree_status_from_loomc(
+      loomc_workspace_create(NULL, lalloc, &rt->workspace));
+  if (!iree_status_is_ok(st)) {
+    hrx_hal_runtime_destroy(rt);
+    return fail_status(st, "loomc_workspace_create", err_buf, err_cap);
+  }
+
+  loomc_amdgpu_iree_hal_target_options_t hal_tgt;
+  memset(&hal_tgt, 0, sizeof(hal_tgt));
+  hal_tgt.type = LOOMC_STRUCTURE_TYPE_AMDGPU_IREE_HAL_TARGET_OPTIONS;
+  hal_tgt.structure_size = sizeof(hal_tgt);
+  hal_tgt.device = rt->device;
+  hal_tgt.physical_device_affinity = rt->physical_affinity;
+
+  loomc_iree_hal_target_selection_t sel;
+  memset(&sel, 0, sizeof(sel));
+  loomc_result_t* res = NULL;
+  st = iree_status_from_loomc(loomc_target_select_amdgpu_iree_hal(
+      rt->target_env, &hal_tgt, lalloc, &sel, &res));
+  if (!iree_status_is_ok(st)) {
+    loomc_result_release(res);
+    hrx_hal_runtime_destroy(rt);
+    return fail_status(st, "select_amdgpu_iree_hal", err_buf, err_cap);
+  }
+  if (!res || !loomc_result_succeeded(res)) {
+    int rc = fail_loomc_result(res, "select_amdgpu_iree_hal", err_buf, err_cap);
+    loomc_result_release(res);
+    hrx_hal_runtime_destroy(rt);
+    return rc;
+  }
+  rt->profile = sel.target_profile;
+  rt->executable_target = sel.executable_target;
+  loomc_result_release(res);
+
+  st = iree_status_from_loomc(
+      loomc_compiler_create(rt->context, NULL, lalloc, &rt->compiler));
+  if (!iree_status_is_ok(st)) {
+    hrx_hal_runtime_destroy(rt);
+    return fail_status(st, "compiler_create", err_buf, err_cap);
+  }
+
+  loomc_target_pipeline_options_t pipe_opts;
+  memset(&pipe_opts, 0, sizeof(pipe_opts));
+  pipe_opts.type = LOOMC_STRUCTURE_TYPE_TARGET_PIPELINE_OPTIONS;
+  pipe_opts.structure_size = sizeof(pipe_opts);
+  pipe_opts.identifier = loomc_make_cstring_view("strata-hrx-prepared-low");
+  pipe_opts.kind = LOOMC_TARGET_PIPELINE_KIND_PREPARED_LOW;
+  pipe_opts.control_flow_lowering = LOOMC_TARGET_CONTROL_FLOW_LOWERING_CFG;
+  pipe_opts.source_to_low_max_errors = 20;
+
+  res = NULL;
+  st = iree_status_from_loomc(loomc_pass_program_create_from_target_pipeline(
+      rt->context, &pipe_opts, lalloc, &rt->pipeline, &res));
+  if (!iree_status_is_ok(st) || !res || !loomc_result_succeeded(res)) {
+    int rc = !iree_status_is_ok(st)
+                 ? fail_status(st, "pipeline_create", err_buf, err_cap)
+                 : fail_loomc_result(res, "pipeline_create", err_buf, err_cap);
+    loomc_result_release(res);
+    hrx_hal_runtime_destroy(rt);
+    return rc;
+  }
+  loomc_result_release(res);
+
+  *out_rt = rt;
+  return 0;
+}
+
+void hrx_hal_runtime_destroy(hrx_hal_runtime_t* rt) {
+  if (!rt) return;
+  loomc_pass_program_release(rt->pipeline);
+  loomc_compiler_release(rt->compiler);
+  loomc_target_profile_release(rt->profile);
+  loomc_workspace_release(rt->workspace);
+  loomc_context_release(rt->context);
+  loomc_target_environment_release(rt->target_env);
+  iree_hal_pool_release(rt->spill_pool);
+  iree_hal_pool_release(rt->pool);
+  iree_hal_device_group_release(rt->device_group);
+  iree_hal_device_release(rt->device);
+  iree_async_frontier_tracker_release(rt->frontier_tracker);
+  iree_async_proactor_pool_release(rt->proactor_pool);
+  free(rt);
+}
+
+void hrx_hal_runtime_target_key(const hrx_hal_runtime_t* rt, char* out_buf, size_t out_cap) {
+  if (!out_buf || out_cap == 0) return;
+  out_buf[0] = '\0';
+  if (!rt || !rt->executable_target) return;
+  iree_string_view_t tk = rt->executable_target->target_key;
+  if (!tk.data || tk.size == 0) return;
+  size_t n = tk.size < (out_cap - 1) ? tk.size : (out_cap - 1);
+  memcpy(out_buf, tk.data, n);
+  out_buf[n] = '\0';
+}
+
+int hrx_hal_runtime_is_gfx12(const hrx_hal_runtime_t* rt) {
+  char key[256];
+  hrx_hal_runtime_target_key(rt, key, sizeof(key));
+  return (strstr(key, "gfx12") != NULL) ? 1 : 0;
+}
+
+int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
+                       const char* config_text, const char* kernel_symbol,
+                       hrx_hal_kernel_t** out_kernel, double* out_parse_ms,
+                       double* out_compile_ms, double* out_load_ms,
+                       size_t* out_hsaco_bytes, char* err_buf, size_t err_cap) {
+  if (!out_kernel) {
+    write_err(err_buf, err_cap, "hrx_hal_kernel_jit: out_kernel is NULL");
+    return -1;
+  }
+  *out_kernel = NULL;
+  if (!rt || !loom_path || !kernel_symbol) {
+    write_err(err_buf, err_cap, "hrx_hal_kernel_jit: NULL argument");
+    return -1;
+  }
+  size_t src_len = 0;
+  uint8_t* src_bytes = read_entire_file(loom_path, &src_len);
+  if (!src_bytes) {
+    if (err_buf && err_cap > 0) {
+      snprintf(err_buf, err_cap, "failed to read loom source: %s", loom_path);
+    }
+    return -1;
+  }
+
+  loomc_allocator_t lalloc = loomc_allocator_system();
+  loomc_source_t* src = NULL;
+  loomc_module_t* mod = NULL;
+  loomc_source_t* cfg_src = NULL;
+  loomc_module_t* cfg_mod = NULL;
+  loomc_result_t* res = NULL;
+  loomc_launch_config_program_t* launch_prog = NULL;
+  iree_hal_executable_t* exec = NULL;
+  loomc_target_specialization_t* specs = NULL;
+  int rc = -1;
+
+  loomc_source_options_t src_opts;
+  memset(&src_opts, 0, sizeof(src_opts));
+  src_opts.type = LOOMC_STRUCTURE_TYPE_SOURCE_OPTIONS;
+  src_opts.structure_size = sizeof(src_opts);
+  src_opts.format = LOOMC_SOURCE_FORMAT_TEXT;
+  src_opts.identifier = loomc_make_cstring_view(loom_path);
+  src_opts.contents = loomc_make_byte_span(src_bytes, src_len);
+  src_opts.storage = LOOMC_SOURCE_STORAGE_BORROWED;
+
+  iree_status_t st =
+      iree_status_from_loomc(loomc_source_create(&src_opts, lalloc, &src));
+  if (!iree_status_is_ok(st)) {
+    rc = fail_status(st, "source_create", err_buf, err_cap);
+    goto done;
+  }
+
+  double t0 = now_us();
+  st = iree_status_from_loomc(loomc_module_deserialize_from_source(
+      rt->context, rt->workspace, src, NULL, lalloc, &mod, &res));
+  double t1 = now_us();
+  if (out_parse_ms) *out_parse_ms = (t1 - t0) / 1000.0;
+  if (!iree_status_is_ok(st) || !res || !loomc_result_succeeded(res)) {
+    rc = !iree_status_is_ok(st)
+             ? fail_status(st, "parse", err_buf, err_cap)
+             : fail_loomc_result(res, "parse", err_buf, err_cap);
+    goto done;
+  }
+  loomc_result_release(res);
+  res = NULL;
+
+  if (config_text && config_text[0]) {
+    loomc_source_options_t cfg_opts;
+    memset(&cfg_opts, 0, sizeof(cfg_opts));
+    cfg_opts.type = LOOMC_STRUCTURE_TYPE_SOURCE_OPTIONS;
+    cfg_opts.structure_size = sizeof(cfg_opts);
+    cfg_opts.format = LOOMC_SOURCE_FORMAT_TEXT;
+    cfg_opts.identifier = loomc_make_cstring_view("config.loom");
+    cfg_opts.contents = loomc_make_byte_span(config_text, strlen(config_text));
+    cfg_opts.storage = LOOMC_SOURCE_STORAGE_BORROWED;
+    st = iree_status_from_loomc(loomc_source_create(&cfg_opts, lalloc, &cfg_src));
+    if (!iree_status_is_ok(st)) {
+      rc = fail_status(st, "cfg_source_create", err_buf, err_cap);
+      goto done;
+    }
+    st = iree_status_from_loomc(loomc_module_deserialize_text_from_source(
+        rt->context, rt->workspace, cfg_src, NULL, lalloc, &cfg_mod, &res));
+    if (!iree_status_is_ok(st) || !res || !loomc_result_succeeded(res)) {
+      rc = !iree_status_is_ok(st)
+               ? fail_status(st, "cfg_parse", err_buf, err_cap)
+               : fail_loomc_result(res, "cfg_parse", err_buf, err_cap);
+      goto done;
+    }
+    loomc_result_release(res);
+    res = NULL;
+  }
+
+  // Specialize ALL kernel.def symbols in the module to rt->profile so multi-kernel modules
+  // with module-local targets (e.g. amdgpu.target<gfx12-generic>) never mix targets (AMDGPU/051).
+  size_t spec_cap = 32;
+  size_t spec_cnt = 0;
+  specs = (loomc_target_specialization_t*)malloc(spec_cap * sizeof(loomc_target_specialization_t));
+  if (!specs) {
+    write_err(err_buf, err_cap, "OOM allocating target specializations");
+    goto done;
+  }
+  const char* main_sym = (kernel_symbol && kernel_symbol[0] == '@') ? (kernel_symbol + 1) : kernel_symbol;
+  specs[spec_cnt].function_symbol = loomc_make_cstring_view(main_sym);
+  specs[spec_cnt].target_profile = rt->profile;
+  spec_cnt++;
+  {
+    const char* p = (const char*)src_bytes;
+    const char* end = p + src_len;
+    const size_t kw_len = 10; // strlen("kernel.def")
+    int line_start = 1;
+    while (p < end) {
+      if (line_start) {
+        const char* ws = p;
+        while (ws < end && (*ws == ' ' || *ws == '\t')) ws++;
+        if (ws + 1 < end && ws[0] == '/' && ws[1] == '/') {
+          while (p < end && *p != '\n') p++;
+          if (p < end) p++;
+          line_start = 1;
+          continue;
+        }
+        line_start = 0;
+      }
+      if (*p == '\n') {
+        p++;
+        line_start = 1;
+        continue;
+      }
+      if ((size_t)(end - p) > kw_len && memcmp(p, "kernel.def", kw_len) == 0 &&
+          (p == (const char*)src_bytes || !(isalnum((unsigned char)p[-1]) || p[-1] == '_' || p[-1] == '.')) &&
+          (p[kw_len] == ' ' || p[kw_len] == '\t')) {
+        const char* q = p + kw_len;
+        while (q < end && (*q == ' ' || *q == '\t')) q++;
+        // Skip optional attribute clauses like target(@rdna4_w64) before the kernel @symbol.
+        while (q < end && *q != '@' && *q != '\n') {
+          if (*q == '(') {
+            int depth = 1;
+            q++;
+            while (q < end && depth > 0) {
+              if (*q == '(') depth++;
+              else if (*q == ')') depth--;
+              q++;
+            }
+          } else {
+            q++;
+          }
+        }
+        if (q < end && *q == '@') {
+          const char* s0 = q + 1;
+          const char* s1 = s0;
+          while (s1 < end && (isalnum((unsigned char)*s1) || *s1 == '_' || *s1 == '.')) s1++;
+          size_t slen = (size_t)(s1 - s0);
+          if (slen > 0) {
+            int dup = 0;
+            for (size_t i = 0; i < spec_cnt; ++i) {
+              if (specs[i].function_symbol.size == slen &&
+                  memcmp(specs[i].function_symbol.data, s0, slen) == 0) {
+                dup = 1;
+                break;
+              }
+            }
+            if (!dup) {
+              if (spec_cnt == spec_cap) {
+                size_t ncap = spec_cap * 2;
+                loomc_target_specialization_t* ns =
+                    (loomc_target_specialization_t*)realloc(specs, ncap * sizeof(loomc_target_specialization_t));
+                if (!ns) {
+                  write_err(err_buf, err_cap, "OOM growing target specializations");
+                  goto done;
+                }
+                specs = ns;
+                spec_cap = ncap;
+              }
+              specs[spec_cnt].function_symbol.data = s0;
+              specs[spec_cnt].function_symbol.size = slen;
+              specs[spec_cnt].target_profile = rt->profile;
+              spec_cnt++;
+            }
+          }
+        }
+        p = q;
+        continue;
+      }
+      p++;
+    }
+  }
+
+  loomc_target_specialization_options_t spec_opts;
+  memset(&spec_opts, 0, sizeof(spec_opts));
+  spec_opts.type = LOOMC_STRUCTURE_TYPE_TARGET_SPECIALIZATION_OPTIONS;
+  spec_opts.structure_size = sizeof(spec_opts);
+  spec_opts.specializations = specs;
+  spec_opts.specialization_count = spec_cnt;
+
+  loomc_compile_options_t comp_opts;
+  memset(&comp_opts, 0, sizeof(comp_opts));
+  comp_opts.type = LOOMC_STRUCTURE_TYPE_COMPILE_OPTIONS;
+  comp_opts.structure_size = sizeof(comp_opts);
+  comp_opts.next = &spec_opts;
+  comp_opts.module_name = loomc_make_cstring_view(kernel_symbol);
+  comp_opts.artifact_flags = LOOMC_COMPILE_ARTIFACT_FLAG_LAUNCH_CONFIG;
+  comp_opts.config_module = cfg_mod;
+
+  double t2 = now_us();
+  st = iree_status_from_loomc(loomc_compile_module(
+      rt->compiler, rt->workspace, rt->pipeline, mod, &comp_opts, lalloc, &res));
+  double t3 = now_us();
+  if (out_compile_ms) *out_compile_ms = (t3 - t2) / 1000.0;
+  if (!iree_status_is_ok(st) || !res || !loomc_result_succeeded(res)) {
+    rc = !iree_status_is_ok(st)
+             ? fail_status(st, "compile", err_buf, err_cap)
+             : fail_loomc_result(res, "compile", err_buf, err_cap);
+    goto done;
+  }
+
+  const loomc_artifact_t* launch_art =
+      find_artifact_kind(res, LOOMC_ARTIFACT_KIND_LAUNCH_CONFIG);
+  uint32_t gx = 1, gy = 1, gz = 1;
+  if (launch_art) {
+    st = iree_status_from_loomc(
+        loomc_launch_config_program_load(launch_art, lalloc, &launch_prog));
+    if (iree_status_is_ok(st) && launch_prog) {
+      loomc_launch_config_function_t lfn =
+          loomc_launch_config_function_invalid();
+      st = iree_status_from_loomc(loomc_launch_config_program_lookup_function(
+          launch_prog, loomc_make_cstring_view(kernel_symbol), &lfn));
+      if (iree_status_is_ok(st)) {
+        loomc_launch_config_t lc;
+        memset(&lc, 0, sizeof(lc));
+        st = iree_status_from_loomc(
+            loomc_launch_config_program_invoke(launch_prog, lfn, NULL, 0, &lc));
+        if (iree_status_is_ok(st)) {
+          gx = lc.workgroup_count.x;
+          gy = lc.workgroup_count.y;
+          gz = lc.workgroup_count.z;
+        }
+      }
+      iree_status_ignore(st);
+    }
+  }
+  loomc_result_release(res);
+  res = NULL;
+
+  loomc_emit_options_t emit_opts;
+  memset(&emit_opts, 0, sizeof(emit_opts));
+  emit_opts.type = LOOMC_STRUCTURE_TYPE_EMIT_OPTIONS;
+  emit_opts.structure_size = sizeof(emit_opts);
+  emit_opts.artifact_format =
+      loomc_make_cstring_view(LOOMC_ARTIFACT_FORMAT_AMDGPU_HSACO);
+  emit_opts.artifact_flags = LOOMC_EMIT_ARTIFACT_FLAG_PRIMARY;
+
+  double t4 = now_us();
+  st = iree_status_from_loomc(
+      loomc_emit_module(rt->target_env, rt->workspace, mod, &emit_opts, lalloc, &res));
+  if (!iree_status_is_ok(st) || !res || !loomc_result_succeeded(res)) {
+    rc = !iree_status_is_ok(st)
+             ? fail_status(st, "emit", err_buf, err_cap)
+             : fail_loomc_result(res, "emit", err_buf, err_cap);
+    goto done;
+  }
+
+  const loomc_artifact_t* hsaco =
+      find_artifact_kind(res, LOOMC_ARTIFACT_KIND_EXECUTABLE);
+  if (!hsaco) {
+    write_err(err_buf, err_cap, "HSACO artifact missing");
+    goto done;
+  }
+  loomc_byte_span_t contents = loomc_byte_span_empty();
+  st = iree_status_from_loomc(
+      loomc_byte_sequence_clone(hsaco->contents, lalloc, &contents));
+  if (!iree_status_is_ok(st)) {
+    rc = fail_status(st, "clone_hsaco", err_buf, err_cap);
+    goto done;
+  }
+  if (out_hsaco_bytes) *out_hsaco_bytes = contents.data_length;
+
+  iree_hal_executable_load_params_t load_params;
+  iree_hal_executable_load_params_initialize(&load_params);
+  load_params.executable_data =
+      iree_make_const_byte_span(contents.data, contents.data_length);
+  st = iree_hal_executable_load(iree_hal_queue_family(rt->dispatch_queue),
+                                rt->executable_target, &load_params, &exec);
+  loomc_allocator_free(lalloc, (void*)contents.data);
+  if (!iree_status_is_ok(st)) {
+    rc = fail_status(st, "hal_executable_load", err_buf, err_cap);
+    goto done;
+  }
+
+  iree_hal_executable_function_t fn;
+  st = iree_hal_executable_lookup_function_by_name(
+      exec, iree_make_cstring_view(kernel_symbol), &fn);
+  double t5 = now_us();
+  if (out_load_ms) *out_load_ms = (t5 - t4) / 1000.0;
+  if (!iree_status_is_ok(st)) {
+    rc = fail_status(st, "lookup_function", err_buf, err_cap);
+    goto done;
+  }
+
+  hrx_hal_kernel_t* k = (hrx_hal_kernel_t*)calloc(1, sizeof(hrx_hal_kernel_t));
+  if (!k) {
+    write_err(err_buf, err_cap, "OOM allocating kernel");
+    goto done;
+  }
+  k->executable = exec;
+  exec = NULL;
+  k->function = fn;
+  k->default_gx = gx;
+  k->default_gy = gy;
+  k->default_gz = gz;
+  *out_kernel = k;
+  rc = 0;
+
+done:
+  iree_hal_executable_release(exec);
+  loomc_launch_config_program_release(launch_prog);
+  loomc_result_release(res);
+  loomc_module_release(cfg_mod);
+  loomc_source_release(cfg_src);
+  loomc_module_release(mod);
+  loomc_source_release(src);
+  free(specs);
+  free(src_bytes);
+  return rc;
+}
+
+void hrx_hal_kernel_destroy(hrx_hal_kernel_t* kernel) {
+  if (!kernel) return;
+  iree_hal_executable_release(kernel->executable);
+  free(kernel);
+}
+
+int hrx_hal_buffer_create(hrx_hal_runtime_t* rt, size_t byte_size,
+                          hrx_hal_buffer_t** out_buf, char* err_buf,
+                          size_t err_cap) {
+  if (!out_buf) {
+    write_err(err_buf, err_cap, "hrx_hal_buffer_create: out_buf is NULL");
+    return -1;
+  }
+  *out_buf = NULL;
+  if (!rt || !rt->pool) {
+    write_err(err_buf, err_cap, "hrx_hal_buffer_create: runtime not initialized");
+    return -1;
+  }
+  iree_hal_buffer_t* h = NULL;
+  iree_status_t st = iree_hal_pool_allocate_buffer(
+      rt->pool, iree_hal_make_pool_reservation_request(byte_size, 64),
+      iree_infinite_timeout(), &h);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "pool_allocate_buffer", err_buf, err_cap);
+  }
+  hrx_hal_buffer_t* b = (hrx_hal_buffer_t*)calloc(1, sizeof(hrx_hal_buffer_t));
+  if (!b) {
+    iree_hal_buffer_release(h);
+    write_err(err_buf, err_cap, "OOM allocating buffer");
+    return -1;
+  }
+  b->handle = h;
+  b->byte_size = byte_size;
+  *out_buf = b;
+  return 0;
+}
+
+static int ensure_spill_pool(hrx_hal_runtime_t* rt, char* err_buf, size_t err_cap) {
+  if (rt->spill_pool) return 0;
+  if (rt->spill_pool_failed) {
+    write_err(err_buf, err_cap, "spill pool unavailable on this device");
+    return -1;
+  }
+  iree_hal_pool_family_access_t accesses[2];
+  memset(accesses, 0, sizeof(accesses));
+  accesses[0].family = iree_hal_queue_family(rt->dispatch_queue);
+  accesses[0].usage = IREE_HAL_BUFFER_USAGE_STORAGE;
+  iree_host_size_t access_count = 1;
+  if (iree_hal_queue_family(rt->transfer_queue) == accesses[0].family) {
+    accesses[0].usage |= IREE_HAL_BUFFER_USAGE_TRANSFER;
+  } else {
+    accesses[1].family = iree_hal_queue_family(rt->transfer_queue);
+    accesses[1].usage = IREE_HAL_BUFFER_USAGE_TRANSFER;
+    access_count = 2;
+  }
+  iree_hal_pool_scope_t scope;
+  memset(&scope, 0, sizeof(scope));
+  scope.family_count = access_count;
+  scope.families = accesses;
+  scope.host.access = IREE_HAL_MEMORY_ACCESS_ALL;
+  scope.host.modes = IREE_HAL_MAPPING_MODE_SCOPED;
+
+  iree_hal_slab_pool_options_t pool_opts;
+  iree_hal_slab_pool_options_initialize(&pool_opts);
+  pool_opts.trace_name = iree_make_cstring_view("strata.hrx_spill_gtt");
+  iree_status_t st = iree_hal_slab_pool_create(
+      rt->device_group, scope, &pool_opts, iree_allocator_system(), &rt->spill_pool);
+  if (!iree_status_is_ok(st)) {
+    rt->spill_pool_failed = 1;
+    rt->spill_pool = NULL;
+    return fail_status(st, "spill_pool_create", err_buf, err_cap);
+  }
+  return 0;
+}
+
+int hrx_hal_buffer_create_spill(hrx_hal_runtime_t* rt, size_t byte_size,
+                                hrx_hal_buffer_t** out_buf,
+                                char* err_buf, size_t err_cap) {
+  if (!out_buf) {
+    write_err(err_buf, err_cap, "hrx_hal_buffer_create_spill: out_buf is NULL");
+    return -1;
+  }
+  *out_buf = NULL;
+  if (!rt) {
+    write_err(err_buf, err_cap, "hrx_hal_buffer_create_spill: runtime is NULL");
+    return -1;
+  }
+  if (ensure_spill_pool(rt, err_buf, err_cap) != 0) return -1;
+  iree_hal_buffer_t* h = NULL;
+  iree_status_t st = iree_hal_pool_allocate_buffer(
+      rt->spill_pool, iree_hal_make_pool_reservation_request(byte_size, 64),
+      iree_infinite_timeout(), &h);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "spill_allocate_buffer", err_buf, err_cap);
+  }
+  hrx_hal_buffer_t* b = (hrx_hal_buffer_t*)calloc(1, sizeof(hrx_hal_buffer_t));
+  if (!b) {
+    iree_hal_buffer_release(h);
+    write_err(err_buf, err_cap, "OOM allocating spill buffer");
+    return -1;
+  }
+  b->handle = h;
+  b->byte_size = byte_size;
+  *out_buf = b;
+  return 0;
+}
+
+int hrx_hal_query_vram_info(hrx_hal_runtime_t* rt,
+                            uint64_t* out_total, uint64_t* out_avail,
+                            char* err_buf, size_t err_cap) {
+  if (out_total) *out_total = 0;
+  if (out_avail) *out_avail = 0;
+  if (!rt || !rt->device) {
+    write_err(err_buf, err_cap, "hrx_hal_query_vram_info: runtime not initialized");
+    return -1;
+  }
+  iree_hal_device_observation_t obs;
+  iree_hal_device_observation_initialize(IREE_HAL_DEVICE_OBSERVATION_FLAG_MEMORY, &obs);
+  iree_status_t st = iree_hal_device_sample_observation(
+      rt->device, IREE_HAL_DEVICE_OBSERVATION_FLAG_MEMORY, &obs);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "device_sample_observation", err_buf, err_cap);
+  }
+  if (obs.provided_flags & IREE_HAL_DEVICE_OBSERVATION_FLAG_MEMORY) {
+    if (out_total && (obs.memory.flags & IREE_HAL_DEVICE_MEMORY_OBSERVATION_FLAG_TOTAL_BYTES)) {
+      *out_total = (uint64_t)obs.memory.total_bytes;
+    }
+    if (out_avail && (obs.memory.flags & IREE_HAL_DEVICE_MEMORY_OBSERVATION_FLAG_AVAILABLE_BYTES)) {
+      *out_avail = (uint64_t)obs.memory.available_bytes;
+    }
+  }
+  return 0;
+}
+
+static int validate_buf_range(const hrx_hal_buffer_t* buf, size_t offset,
+                              size_t byte_size, const char* fn,
+                              char* err_buf, size_t err_cap) {
+  if (!buf || !buf->handle) {
+    if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "%s: NULL buffer", fn);
+    return -1;
+  }
+  if (offset > buf->byte_size || byte_size > buf->byte_size - offset) {
+    if (err_buf && err_cap > 0) {
+      snprintf(err_buf, err_cap, "%s: range [%zu, +%zu) exceeds buffer size %zu",
+               fn, offset, byte_size, buf->byte_size);
+    }
+    return -1;
+  }
+  return 0;
+}
+
+int hrx_hal_buffer_upload(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
+                          const void* src, size_t byte_size, char* err_buf,
+                          size_t err_cap) {
+  if (!rt || !src) {
+    write_err(err_buf, err_cap, "hrx_hal_buffer_upload: NULL argument");
+    return -1;
+  }
+  if (validate_buf_range(buf, 0, byte_size, "hrx_hal_buffer_upload", err_buf, err_cap) != 0) {
+    return -1;
+  }
+  iree_hal_semaphore_t* sem = NULL;
+  iree_status_t st = iree_hal_semaphore_create(
+      rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
+      IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &sem);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "sem_create_upload", err_buf, err_cap);
+  }
+  uint64_t val = 1;
+  iree_hal_semaphore_list_t sig = {1, &sem, &val};
+  st = iree_hal_queue_upload_linear(rt->transfer_queue,
+                                    iree_hal_semaphore_list_empty(), sig, src,
+                                    buf->handle, 0, byte_size, NULL);
+  if (iree_status_is_ok(st)) {
+    st = iree_hal_semaphore_wait(sem, 1, iree_infinite_timeout(),
+                                 IREE_ASYNC_WAIT_FLAG_NONE);
+  }
+  iree_hal_semaphore_release(sem);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "buffer_upload", err_buf, err_cap);
+  }
+  return 0;
+}
+
+int hrx_hal_buffer_download(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
+                            void* dst, size_t byte_size, char* err_buf,
+                            size_t err_cap) {
+  if (!rt || !dst) {
+    write_err(err_buf, err_cap, "hrx_hal_buffer_download: NULL argument");
+    return -1;
+  }
+  if (validate_buf_range(buf, 0, byte_size, "hrx_hal_buffer_download", err_buf, err_cap) != 0) {
+    return -1;
+  }
+  iree_hal_semaphore_t* sem = NULL;
+  iree_status_t st = iree_hal_semaphore_create(
+      rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
+      IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &sem);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "sem_create_download", err_buf, err_cap);
+  }
+  uint64_t val = 1;
+  iree_hal_semaphore_list_t sig = {1, &sem, &val};
+  st = iree_hal_queue_download_linear(rt->transfer_queue,
+                                      iree_hal_semaphore_list_empty(), sig,
+                                      buf->handle, 0, dst, byte_size, NULL);
+  if (iree_status_is_ok(st)) {
+    st = iree_hal_semaphore_wait(sem, 1, iree_infinite_timeout(),
+                                 IREE_ASYNC_WAIT_FLAG_NONE);
+  }
+  iree_hal_semaphore_release(sem);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "buffer_download", err_buf, err_cap);
+  }
+  return 0;
+}
+
+void hrx_hal_buffer_destroy(hrx_hal_buffer_t* buf) {
+  if (!buf) return;
+  iree_hal_buffer_release(buf->handle);
+  free(buf);
+}
+
+int hrx_hal_run_sync_sequence(hrx_hal_runtime_t* rt,
+                              const hrx_hal_dispatch_desc_t* dispatches,
+                              size_t count, double* out_elapsed_us,
+                              char* err_buf, size_t err_cap) {
+  iree_hal_semaphore_t* sem = NULL;
+  iree_status_t st = iree_hal_semaphore_create(
+      rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
+      IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &sem);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "sem_create_sync", err_buf, err_cap);
+  }
+  uint64_t timeline = 0;
+  double t0 = now_us();
+  for (size_t i = 0; i < count; ++i) {
+    const hrx_hal_dispatch_desc_t* d = &dispatches[i];
+    iree_hal_buffer_ref_t refs[16];
+    if (d->buffer_count > 16) {
+      iree_hal_semaphore_release(sem);
+      write_err(err_buf, err_cap, "too many bindings (>16)");
+      return -1;
+    }
+    for (size_t b = 0; b < d->buffer_count; ++b) {
+      refs[b] = iree_hal_make_buffer_ref(d->buffers[b]->handle, 0,
+                                         d->buffers[b]->byte_size);
+    }
+    iree_hal_buffer_ref_list_t bindings = {d->buffer_count, refs};
+    uint64_t sig_val = ++timeline;
+    iree_hal_semaphore_list_t sig = {1, &sem, &sig_val};
+    uint32_t gx = d->grid_x ? d->grid_x : d->kernel->default_gx;
+    uint32_t gy = d->grid_y ? d->grid_y : d->kernel->default_gy;
+    uint32_t gz = d->grid_z ? d->grid_z : d->kernel->default_gz;
+    st = iree_hal_queue_dispatch(
+        rt->dispatch_queue, iree_hal_semaphore_list_empty(), sig,
+        d->kernel->executable, d->kernel->function,
+        iree_hal_make_static_dispatch_config(gx, gy, gz),
+        iree_const_byte_span_empty(), bindings, NULL,
+        IREE_HAL_DISPATCH_FLAG_NONE);
+    if (iree_status_is_ok(st)) {
+      st = iree_hal_semaphore_wait(sem, sig_val, iree_infinite_timeout(),
+                                   IREE_ASYNC_WAIT_FLAG_NONE);
+    }
+    if (!iree_status_is_ok(st)) {
+      iree_hal_semaphore_release(sem);
+      return fail_status(st, "sync_dispatch", err_buf, err_cap);
+    }
+  }
+  double t1 = now_us();
+  if (out_elapsed_us) *out_elapsed_us = t1 - t0;
+  iree_hal_semaphore_release(sem);
+  return 0;
+}
+
+int hrx_hal_run_command_buffer(hrx_hal_runtime_t* rt,
+                               const hrx_hal_dispatch_desc_t* dispatches,
+                               size_t count, int insert_barriers,
+                               double* out_record_us, double* out_exec_us,
+                               char* err_buf, size_t err_cap) {
+  iree_hal_command_buffer_t* cmd = NULL;
+  iree_hal_semaphore_t* sem = NULL;
+  iree_status_t st = iree_hal_command_buffer_create(
+      iree_hal_queue_family(rt->dispatch_queue),
+      IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT,
+      IREE_HAL_COMMAND_CATEGORY_DISPATCH, /*binding_capacity=*/0, &cmd);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "cmd_create", err_buf, err_cap);
+  }
+  st = iree_hal_semaphore_create(rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY,
+                                 0, IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &sem);
+  if (!iree_status_is_ok(st)) {
+    iree_hal_command_buffer_release(cmd);
+    return fail_status(st, "sem_create_cmd", err_buf, err_cap);
+  }
+
+  const iree_hal_memory_barrier_t mem_barrier = {
+      IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE |
+          IREE_HAL_ACCESS_SCOPE_MEMORY_WRITE,
+      IREE_HAL_ACCESS_SCOPE_DISPATCH_READ | IREE_HAL_ACCESS_SCOPE_MEMORY_READ,
+  };
+  const iree_hal_barrier_t exec_barrier = {
+      .source_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
+      .target_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
+      .flags = IREE_HAL_BARRIER_FLAG_NONE,
+      .effects = {0},
+      .memory_barrier_count = 1,
+      .memory_barriers = &mem_barrier,
+      .buffer_barrier_count = 0,
+      .buffer_barriers = NULL,
+  };
+
+  double tr0 = now_us();
+  st = iree_hal_command_buffer_begin(cmd);
+  for (size_t i = 0; i < count && iree_status_is_ok(st); ++i) {
+    const hrx_hal_dispatch_desc_t* d = &dispatches[i];
+    iree_hal_buffer_ref_t refs[16];
+    if (d->buffer_count > 16) {
+      st = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "too many bindings (>16)");
+      break;
+    }
+    for (size_t b = 0; b < d->buffer_count; ++b) {
+      refs[b] = iree_hal_make_buffer_ref(d->buffers[b]->handle, 0,
+                                         d->buffers[b]->byte_size);
+    }
+    iree_hal_buffer_ref_list_t bindings = {d->buffer_count, refs};
+    uint32_t gx = d->grid_x ? d->grid_x : d->kernel->default_gx;
+    uint32_t gy = d->grid_y ? d->grid_y : d->kernel->default_gy;
+    uint32_t gz = d->grid_z ? d->grid_z : d->kernel->default_gz;
+    st = iree_hal_command_buffer_dispatch(
+        cmd, d->kernel->executable, d->kernel->function,
+        iree_hal_make_static_dispatch_config(gx, gy, gz),
+        iree_const_byte_span_empty(), bindings, IREE_HAL_DISPATCH_FLAG_NONE);
+    if (iree_status_is_ok(st) && insert_barriers && i + 1 < count) {
+      st = iree_hal_command_buffer_barrier(cmd, &exec_barrier);
+    }
+  }
+  if (iree_status_is_ok(st)) {
+    st = iree_hal_command_buffer_end(cmd);
+  }
+  double tr1 = now_us();
+  if (out_record_us) *out_record_us = tr1 - tr0;
+  if (!iree_status_is_ok(st)) {
+    iree_hal_semaphore_release(sem);
+    iree_hal_command_buffer_release(cmd);
+    return fail_status(st, "cmd_record", err_buf, err_cap);
+  }
+
+  uint64_t sig_val = 1;
+  iree_hal_semaphore_list_t sig = {1, &sem, &sig_val};
+  double te0 = now_us();
+  st = iree_hal_queue_execute(rt->dispatch_queue,
+                              iree_hal_semaphore_list_empty(), sig, cmd,
+                              iree_hal_buffer_binding_table_empty(),
+                              IREE_HAL_QUEUE_EXECUTE_FLAG_NONE);
+  if (iree_status_is_ok(st)) {
+    st = iree_hal_semaphore_wait(sem, 1, iree_infinite_timeout(),
+                                 IREE_ASYNC_WAIT_FLAG_NONE);
+  }
+  double te1 = now_us();
+  if (out_exec_us) *out_exec_us = te1 - te0;
+
+  iree_hal_semaphore_release(sem);
+  iree_hal_command_buffer_release(cmd);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "cmd_execute", err_buf, err_cap);
+  }
+  return 0;
+}
+
+int hrx_hal_buffer_upload_slice(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
+                                size_t dst_offset, const void* src,
+                                size_t byte_size, char* err_buf,
+                                size_t err_cap) {
+  if (!rt || !src) {
+    write_err(err_buf, err_cap, "hrx_hal_buffer_upload_slice: NULL argument");
+    return -1;
+  }
+  if (validate_buf_range(buf, dst_offset, byte_size, "hrx_hal_buffer_upload_slice", err_buf, err_cap) != 0) {
+    return -1;
+  }
+  iree_hal_semaphore_t* sem = NULL;
+  iree_status_t st = iree_hal_semaphore_create(
+      rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
+      IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &sem);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "sem_create_upload_slice", err_buf, err_cap);
+  }
+  uint64_t val = 1;
+  iree_hal_semaphore_list_t sig = {1, &sem, &val};
+  st = iree_hal_queue_upload_linear(rt->transfer_queue,
+                                    iree_hal_semaphore_list_empty(), sig, src,
+                                    buf->handle, dst_offset, byte_size, NULL);
+  if (iree_status_is_ok(st)) {
+    st = iree_hal_semaphore_wait(sem, 1, iree_infinite_timeout(),
+                                 IREE_ASYNC_WAIT_FLAG_NONE);
+  }
+  iree_hal_semaphore_release(sem);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "buffer_upload_slice", err_buf, err_cap);
+  }
+  return 0;
+}
+
+static int cmp_double(const void* a, const void* b) {
+  double da = *(const double*)a;
+  double db = *(const double*)b;
+  return (da > db) - (da < db);
+}
+
+int hrx_hal_run_command_buffer_iter(hrx_hal_runtime_t* rt,
+                                    const hrx_hal_dispatch_desc_t* dispatches,
+                                    size_t count, int insert_barriers,
+                                    int warmup_iters, int bench_iters,
+                                    double* out_p50_exec_us,
+                                    double* out_min_exec_us,
+                                    double* out_record_us,
+                                    char* err_buf, size_t err_cap) {
+  if (!rt || (!dispatches && count > 0) || warmup_iters < 0 || bench_iters < 0) {
+    write_err(err_buf, err_cap, "hrx_hal_run_command_buffer_iter: invalid argument");
+    return -1;
+  }
+  int total = warmup_iters + bench_iters;
+  double* samples = (double*)calloc((size_t)(bench_iters > 0 ? bench_iters : 1), sizeof(double));
+  if (!samples) {
+    write_err(err_buf, err_cap, "OOM allocating samples");
+    return -1;
+  }
+  double last_rec = 0.0;
+  for (int it = 0; it < total; ++it) {
+    double rec = 0.0, exec = 0.0;
+    int rc = hrx_hal_run_command_buffer(rt, dispatches, count, insert_barriers,
+                                        &rec, &exec, err_buf, err_cap);
+    if (rc != 0) {
+      free(samples);
+      return rc;
+    }
+    last_rec = rec;
+    if (it >= warmup_iters) {
+      samples[it - warmup_iters] = exec;
+    }
+  }
+  if (bench_iters > 0) {
+    qsort(samples, (size_t)bench_iters, sizeof(double), cmp_double);
+    if (out_min_exec_us) *out_min_exec_us = samples[0];
+    if (out_p50_exec_us) *out_p50_exec_us = samples[bench_iters / 2];
+  }
+  if (out_record_us) *out_record_us = last_rec;
+  free(samples);
+  return 0;
+}
+
+struct hrx_hal_cmdbuf_t {
+  iree_hal_command_buffer_t* cmd;
+  iree_hal_semaphore_t* sem;
+  uint64_t timeline;
+};
+
+int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
+                          const hrx_hal_dispatch_desc_t* dispatches,
+                          size_t count, int insert_barriers,
+                          hrx_hal_cmdbuf_t** out_cmd,
+                          double* out_record_us,
+                          char* err_buf, size_t err_cap) {
+  *out_cmd = NULL;
+  hrx_hal_cmdbuf_t* c = (hrx_hal_cmdbuf_t*)calloc(1, sizeof(*c));
+  if (!c) {
+    write_err(err_buf, err_cap, "OOM allocating hrx_hal_cmdbuf_t");
+    return -1;
+  }
+  iree_status_t st = iree_hal_command_buffer_create(
+      iree_hal_queue_family(rt->dispatch_queue),
+      (iree_hal_command_buffer_mode_t)0,
+      IREE_HAL_COMMAND_CATEGORY_DISPATCH, /*binding_capacity=*/0, &c->cmd);
+  if (!iree_status_is_ok(st)) {
+    free(c);
+    return fail_status(st, "reusable_cmd_create", err_buf, err_cap);
+  }
+  st = iree_hal_semaphore_create(rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY,
+                                 0, IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &c->sem);
+  if (!iree_status_is_ok(st)) {
+    iree_hal_command_buffer_release(c->cmd);
+    free(c);
+    return fail_status(st, "reusable_sem_create", err_buf, err_cap);
+  }
+  int bscope = 0;
+  const char* env_bs = getenv("STRATA_HRX_BARRIER_SCOPE");
+  if (env_bs) bscope = atoi(env_bs);
+  const iree_hal_memory_barrier_t mem_barrier =
+      (bscope == 1)
+          ? (iree_hal_memory_barrier_t){IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE,
+                                        IREE_HAL_ACCESS_SCOPE_DISPATCH_READ}
+          : (iree_hal_memory_barrier_t){
+                IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE |
+                    IREE_HAL_ACCESS_SCOPE_MEMORY_WRITE,
+                IREE_HAL_ACCESS_SCOPE_DISPATCH_READ |
+                    IREE_HAL_ACCESS_SCOPE_MEMORY_READ};
+  const iree_hal_barrier_t exec_barrier = {
+      .source_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
+      .target_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
+      .flags = IREE_HAL_BARRIER_FLAG_NONE,
+      .effects = {0},
+      .memory_barrier_count = 1,
+      .memory_barriers = &mem_barrier,
+      .buffer_barrier_count = 0,
+      .buffer_barriers = NULL,
+  };
+  double tr0 = now_us();
+  st = iree_hal_command_buffer_begin(c->cmd);
+  for (size_t i = 0; i < count && iree_status_is_ok(st); ++i) {
+    const hrx_hal_dispatch_desc_t* d = &dispatches[i];
+    iree_hal_buffer_ref_t refs[16];
+    if (d->buffer_count > 16) {
+      st = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "too many bindings (>16)");
+      break;
+    }
+    for (size_t b = 0; b < d->buffer_count; ++b) {
+      refs[b] = iree_hal_make_buffer_ref(d->buffers[b]->handle, 0,
+                                         d->buffers[b]->byte_size);
+    }
+    iree_hal_buffer_ref_list_t bindings = {d->buffer_count, refs};
+    uint32_t gx = d->grid_x ? d->grid_x : d->kernel->default_gx;
+    uint32_t gy = d->grid_y ? d->grid_y : d->kernel->default_gy;
+    uint32_t gz = d->grid_z ? d->grid_z : d->kernel->default_gz;
+    st = iree_hal_command_buffer_dispatch(
+        c->cmd, d->kernel->executable, d->kernel->function,
+        iree_hal_make_static_dispatch_config(gx, gy, gz),
+        iree_const_byte_span_empty(), bindings, IREE_HAL_DISPATCH_FLAG_NONE);
+    if (iree_status_is_ok(st) && i + 1 < count &&
+        (insert_barriers == 1 || (insert_barriers == 2 && d->barrier_after))) {
+      st = iree_hal_command_buffer_barrier(c->cmd, &exec_barrier);
+    }
+  }
+  if (iree_status_is_ok(st)) {
+    st = iree_hal_command_buffer_end(c->cmd);
+  }
+  double tr1 = now_us();
+  if (out_record_us) *out_record_us = tr1 - tr0;
+  if (!iree_status_is_ok(st)) {
+    iree_hal_semaphore_release(c->sem);
+    iree_hal_command_buffer_release(c->cmd);
+    free(c);
+    return fail_status(st, "reusable_cmd_record", err_buf, err_cap);
+  }
+  *out_cmd = c;
+  return 0;
+}
+
+int hrx_hal_cmdbuf_execute(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
+                           double* out_exec_us, char* err_buf, size_t err_cap) {
+  uint64_t sig_val = ++c->timeline;
+  iree_hal_semaphore_list_t sig = {1, &c->sem, &sig_val};
+  double te0 = now_us();
+  iree_status_t st = iree_hal_queue_execute(
+      rt->dispatch_queue, iree_hal_semaphore_list_empty(), sig, c->cmd,
+      iree_hal_buffer_binding_table_empty(), IREE_HAL_QUEUE_EXECUTE_FLAG_NONE);
+  if (iree_status_is_ok(st)) {
+    st = iree_hal_semaphore_wait(c->sem, sig_val, iree_infinite_timeout(),
+                                 IREE_ASYNC_WAIT_FLAG_NONE);
+  }
+  double te1 = now_us();
+  if (out_exec_us) *out_exec_us = te1 - te0;
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "reusable_cmd_exec", err_buf, err_cap);
+  }
+  return 0;
+}
+
+void hrx_hal_cmdbuf_destroy(hrx_hal_cmdbuf_t* c) {
+  if (!c) return;
+  iree_hal_semaphore_release(c->sem);
+  iree_hal_command_buffer_release(c->cmd);
+  free(c);
+}

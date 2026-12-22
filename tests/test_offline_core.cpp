@@ -1,0 +1,477 @@
+// Offline unit test for SpeculativeGate, SuffixDrafter, JSON unescaping,
+// and overflow-safe bounds arithmetic. Requires NO GPU, NO GGUF, NO HAL runtime.
+
+#include "../speculative_gate.hpp"
+#include "../dense_transformer.hpp"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace {
+
+static std::string ref_json_unescape(const std::string& src, size_t& i) {
+  auto append_utf8 = [](std::string& out, uint32_t cp) {
+    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu;
+    if (cp < 0x80u) out.push_back((char)cp);
+    else if (cp < 0x800u) {
+      out.push_back((char)(0xC0u | (cp >> 6)));
+      out.push_back((char)(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+      out.push_back((char)(0xE0u | (cp >> 12)));
+      out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back((char)(0x80u | (cp & 0x3Fu)));
+    } else {
+      out.push_back((char)(0xF0u | (cp >> 18)));
+      out.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+      out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back((char)(0x80u | (cp & 0x3Fu)));
+    }
+  };
+  auto parse_hex4 = [&](size_t pos, uint32_t& val) -> bool {
+    if (pos + 4 > src.size()) return false;
+    uint32_t v = 0;
+    for (int k = 0; k < 4; ++k) {
+      unsigned char ch = (unsigned char)src[pos + (size_t)k];
+      uint32_t d = 0;
+      if (ch >= '0' && ch <= '9') d = (uint32_t)(ch - '0');
+      else if (ch >= 'a' && ch <= 'f') d = (uint32_t)(ch - 'a' + 10);
+      else if (ch >= 'A' && ch <= 'F') d = (uint32_t)(ch - 'A' + 10);
+      else return false;
+      v = (v << 4) | d;
+    }
+    val = v;
+    return true;
+  };
+  std::string out;
+  if (i < src.size() && src[i] == '"') i++;
+  while (i < src.size()) {
+    char c = src[i++];
+    if (c == '"') break;
+    if (c == '\\' && i < src.size()) {
+      char e = src[i++];
+      if (e == '"') out.push_back('"');
+      else if (e == '\\') out.push_back('\\');
+      else if (e == '/') out.push_back('/');
+      else if (e == 'b') out.push_back('\b');
+      else if (e == 'f') out.push_back('\f');
+      else if (e == 'n') out.push_back('\n');
+      else if (e == 'r') out.push_back('\r');
+      else if (e == 't') out.push_back('\t');
+      else if (e == 'u') {
+        uint32_t cp = 0;
+        if (parse_hex4(i, cp)) {
+          i += 4;
+          if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            uint32_t lo = 0;
+            if (i + 6 <= src.size() && src[i] == '\\' && src[i + 1] == 'u' &&
+                parse_hex4(i + 2, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+              i += 6;
+              cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+            } else {
+              cp = 0xFFFDu;
+            }
+          } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            cp = 0xFFFDu;
+          }
+          append_utf8(out, cp);
+        } else {
+          for (int k = 0; k < 4 && i < src.size() && src[i] != '"'; ++k) i++;
+          append_utf8(out, 0xFFFDu);
+        }
+      }
+    } else {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+static void test_gate_eos_truncation_mid_batch() {
+  constexpr int32_t kEos = 999;
+  int committed = -1;
+  bool full_accept_called = false;
+
+  strata::gate::VerifyBatchConfig cfg;
+  cfg.draft_k = 3;
+  cfg.max_tokens = 16;
+  cfg.exact_kv_sync = true;
+
+  strata::gate::SpeculativeGateHooks hooks;
+  hooks.draft_step = [](int32_t, int32_t, int depth) -> int32_t {
+    // Draft proposes [11, 999(EOS), 13]
+    static const int32_t d[3] = {11, kEos, 13};
+    return d[depth];
+  };
+  hooks.verify_batch = [](const std::vector<int32_t>&, int32_t, std::vector<int32_t>& preds, double& ms) {
+    // All drafts match target predictions: preds = [11, 999(EOS), 13, 14]
+    preds = {11, kEos, 13, 14};
+    ms = 0.01;
+  };
+  hooks.commit_accepted = [&](int n_acc, int32_t, double& ms) {
+    committed = n_acc;
+    ms = 0.01;
+  };
+  hooks.on_full_accept = [&](int32_t, int32_t) { full_accept_called = true; };
+  hooks.is_eos = [](int32_t tok) { return tok == kEos; };
+
+  strata::gate::SpeculativeGate gate(cfg, std::move(hooks));
+  auto step = gate.step_once(/*cur_tok=*/10, /*cur_pos=*/5, /*rem_tokens=*/10);
+  // Must stop at preds[1]==EOS -> commit ONLY [10, 11] (n_acc=2), NOT EOS or 13/14!
+  assert(step.n_acc == 2);
+  assert(committed == 2);
+  assert(!full_accept_called);
+  std::printf("[PASS] test_gate_eos_truncation_mid_batch\n");
+}
+
+static void test_gate_eos_first_pred() {
+  constexpr int32_t kEos = 999;
+  int committed = -1;
+  bool full_accept_called = false;
+
+  strata::gate::VerifyBatchConfig cfg;
+  cfg.draft_k = 3;
+  cfg.max_tokens = 16;
+  cfg.exact_kv_sync = true;
+
+  strata::gate::SpeculativeGateHooks hooks;
+  hooks.draft_step = [](int32_t, int32_t, int depth) -> int32_t {
+    static const int32_t d[3] = {kEos, 12, 13};
+    return d[depth];
+  };
+  hooks.verify_batch = [](const std::vector<int32_t>&, int32_t, std::vector<int32_t>& preds, double& ms) {
+    preds = {kEos, 12, 13, 14};
+    ms = 0.01;
+  };
+  hooks.commit_accepted = [&](int n_acc, int32_t, double& ms) {
+    committed = n_acc;
+    ms = 0.01;
+  };
+  hooks.on_full_accept = [&](int32_t, int32_t) { full_accept_called = true; };
+  hooks.is_eos = [](int32_t tok) { return tok == kEos; };
+
+  strata::gate::SpeculativeGate gate(cfg, std::move(hooks));
+  auto step = gate.step_once(10, 5, 10);
+  assert(step.n_acc == 1);
+  assert(committed == 1);
+  assert(!full_accept_called);
+  std::printf("[PASS] test_gate_eos_first_pred\n");
+}
+
+static void test_gate_rem_tokens_truncation() {
+  int committed = -1;
+  bool full_accept_called = false;
+  std::vector<int32_t> emitted;
+
+  strata::gate::VerifyBatchConfig cfg;
+  cfg.draft_k = 3;
+  cfg.max_tokens = 3; // prefill emits 1, then step_once has rem_tokens=2
+  cfg.exact_kv_sync = true;
+
+  strata::gate::SpeculativeGateHooks hooks;
+  hooks.draft_step = [](int32_t, int32_t, int depth) -> int32_t {
+    return 100 + depth;
+  };
+  hooks.verify_batch = [](const std::vector<int32_t>&, int32_t, std::vector<int32_t>& preds, double& ms) {
+    preds = {100, 101, 102, 103};
+    ms = 0.01;
+  };
+  hooks.commit_accepted = [&](int n_acc, int32_t, double& ms) {
+    committed = n_acc;
+    ms = 0.01;
+  };
+  hooks.on_full_accept = [&](int32_t, int32_t) { full_accept_called = true; };
+  hooks.on_emit = [&](int32_t t) { emitted.push_back(t); };
+  hooks.is_eos = [](int32_t) { return false; };
+
+  strata::gate::SpeculativeGate gate(cfg, std::move(hooks));
+  std::vector<int32_t> out_ids;
+  auto stats = gate.run_loop(50, 0, out_ids);
+  assert(stats.tokens_emitted == 3);
+  assert(out_ids.size() == 3);
+  assert(out_ids[0] == 50 && out_ids[1] == 100 && out_ids[2] == 101);
+  assert(committed == 2);
+  assert(!full_accept_called);
+  std::printf("[PASS] test_gate_rem_tokens_truncation\n");
+}
+
+static void test_gate_full_accept_normal() {
+  int committed = -1;
+  bool full_accept_called = false;
+
+  strata::gate::VerifyBatchConfig cfg;
+  cfg.draft_k = 3;
+  cfg.max_tokens = 16;
+  cfg.exact_kv_sync = true;
+
+  strata::gate::SpeculativeGateHooks hooks;
+  hooks.draft_step = [](int32_t, int32_t, int depth) -> int32_t {
+    return 20 + depth;
+  };
+  hooks.verify_batch = [](const std::vector<int32_t>&, int32_t, std::vector<int32_t>& preds, double& ms) {
+    preds = {20, 21, 22, 23};
+    ms = 0.01;
+  };
+  hooks.commit_accepted = [&](int n_acc, int32_t, double& ms) {
+    committed = n_acc;
+    ms = 0.01;
+  };
+  hooks.on_full_accept = [&](int32_t, int32_t) { full_accept_called = true; };
+  hooks.is_eos = [](int32_t) { return false; };
+
+  strata::gate::SpeculativeGate gate(cfg, std::move(hooks));
+  auto step = gate.step_once(19, 0, 10);
+  assert(step.n_acc == 4);
+  assert(committed == 4);
+  assert(full_accept_called);
+  std::printf("[PASS] test_gate_full_accept_normal\n");
+}
+
+static void test_suffix_drafter() {
+  strata::gate::SuffixDrafter sd(3, 12, 64);
+  sd.seed({1, 2, 3, 4, 5, 6, 7, 1, 2, 3});
+  std::vector<int32_t> out;
+  bool ok = sd.propose(3, out);
+  assert(ok);
+  assert(out.size() == 3 && out[0] == 4 && out[1] == 5 && out[2] == 6);
+  sd.reset();
+  assert(!sd.propose(3, out));
+  std::printf("[PASS] test_suffix_drafter\n");
+}
+
+static void test_json_unescape() {
+  size_t i = 0;
+  assert(ref_json_unescape("\"a\\nb\\tc\\bd\\f\"", i) == std::string("a\nb\tc\bd\f"));
+  i = 0;
+  assert(ref_json_unescape("\"\\uD83D\\uDE00\"", i) == std::string("\xF0\x9F\x98\x80")); // 😀
+  i = 0;
+  assert(ref_json_unescape("\"\\uD83D\"", i) == std::string("\xEF\xBF\xBD")); // lone high
+  i = 0;
+  assert(ref_json_unescape("\"\\uDE00\"", i) == std::string("\xEF\xBF\xBD")); // lone low
+  i = 0;
+  assert(ref_json_unescape("\"\\u123Z\"", i) == std::string("\xEF\xBF\xBD")); // invalid hex
+  i = 0;
+  assert(ref_json_unescape("\"\\u65E5\\u672C\\u8A9E\"", i) == std::string("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E")); // 日本語
+  std::printf("[PASS] test_json_unescape\n");
+}
+
+}  // namespace
+
+static void test_sentencepiece_and_dense_cfg() {
+  using strata::dt::DenseConfig;
+  using strata::dt::SentencePieceTokenizer;
+
+  // Test SentencePiece encoding/decoding (Gemma-style special tokens + score merge + byte fallback)
+  std::vector<std::string> vocab = {
+      "<pad>", "<eos>", "<bos>", "<start_of_turn>", "<end_of_turn>",
+      "h", "e", "l", "o", "he", "ll", "hello", "\xE2\x96\x81", "\xE2\x96\x81world",
+      "<0xF0>", "<0x9F>", "<0x98>", "<0x80>",
+      "\xE2\x96\x81hello", "user", "\n", "w", "o", "r", "d"
+  };
+  std::vector<int32_t> ttypes(vocab.size(), 1);
+  ttypes[1] = 3; ttypes[2] = 3; ttypes[3] = 3; ttypes[4] = 3;
+  std::vector<float> scores(vocab.size(), -10.0f);
+  scores[9] = -2.0f;   // he
+  scores[10] = -2.5f;  // ll
+  scores[11] = -0.5f;  // hello
+  scores[13] = -0.4f;  // ▁world
+  scores[18] = -0.3f;  // ▁hello
+
+  SentencePieceTokenizer sp;
+  sp.build(vocab, ttypes, scores, /*bos=*/2, /*eos=*/1, /*add_bos=*/true, /*add_space_prefix=*/false);
+  auto ids = sp.encode("<start_of_turn>user\nhello world<end_of_turn>");
+  assert(!ids.empty() && ids[0] == 2); // auto BOS
+  assert(ids[1] == 3); // <start_of_turn>
+  assert(ids.back() == 4); // <end_of_turn>
+  // Decode checks
+  assert(SentencePieceTokenizer::decode_token("\xE2\x96\x81world") == " world");
+  assert(SentencePieceTokenizer::decode_token("<0x41>") == "A");
+  // Byte fallback check for emoji
+  auto b_ids = sp.encode("\xF0\x9F\x98\x80", /*allow_bos=*/false);
+  assert(b_ids.size() == 4 && b_ids[0] == 14 && b_ids[3] == 17);
+
+  // Verify add_space_prefix applies to the first plain text segment even after a leading special token.
+  // With {"▁", "h", "e", ...} and no intermediate "▁h", "▁" (id=12) is prepended before "hello" (id=11).
+  SentencePieceTokenizer sp_pfx;
+  sp_pfx.build(vocab, ttypes, scores, /*bos=*/2, /*eos=*/1, /*add_bos=*/true, /*add_space_prefix=*/true);
+  auto pfx_ids = sp_pfx.encode("<start_of_turn>hello");
+  // Note: "o" appears twice in vocab (indices 8 and 22), so token_to_id["o"] resolves to 22.
+  assert(pfx_ids.size() == 6 && pfx_ids[0] == 2 && pfx_ids[1] == 3 &&
+         pfx_ids[2] == 12 && pfx_ids[3] == 9 && pfx_ids[4] == 10 && pfx_ids[5] == 22); // <bos> <start_of_turn> ▁ he ll o
+  // Also confirm full merge when intermediate token exists.
+  std::vector<std::string> vocab2 = {"<pad>", "<eos>", "<bos>", "<start_of_turn>", "\xE2\x96\x81", "a", "\xE2\x96\x81" "a"};
+  std::vector<int32_t> ttypes2 = {1, 3, 3, 3, 1, 1, 1};
+  std::vector<float> scores2 = {-10, 0, 0, 0, -5, -5, -0.1f};
+  SentencePieceTokenizer sp_pfx2;
+  sp_pfx2.build(vocab2, ttypes2, scores2, /*bos=*/2, /*eos=*/1, /*add_bos=*/true, /*add_space_prefix=*/true);
+  auto pfx_ids2 = sp_pfx2.encode("<start_of_turn>a");
+  assert(pfx_ids2.size() == 3 && pfx_ids2[0] == 2 && pfx_ids2[1] == 3 && pfx_ids2[2] == 6); // ▁a
+
+  // Test Gemma 3 27B & 4B config logic
+  DenseConfig g27;
+  g27.arch = "gemma3";
+  g27.n_layer = 62;
+  g27.n_embd = 5376;
+  g27.n_head = 32;
+  g27.head_dim = 128;
+  g27.swa_window = 1024;
+  g27.rope_scaling_factor = 8.0f;
+  assert(g27.is_geglu());
+  assert(g27.use_rope_neox());
+  assert(std::abs(g27.attn_scale() - (1.0f / std::sqrt(168.0f))) < 1e-6f);
+  assert(!g27.layer_is_global(0) && g27.layer_swa_window(0) == 1024);
+  assert(g27.layer_is_global(5) && g27.layer_swa_window(5) == 0);
+  assert(std::abs(g27.embed_scale() - std::sqrt(5376.0f)) < 1e-3f);
+  assert(std::abs(g27.effective_rope_scale() - 8.0f) < 1e-6f);
+  g27.rope_scaling_type = "linear";
+  assert(std::abs(g27.effective_rope_scale() - 8.0f) < 1e-6f);
+
+  DenseConfig l3;
+  l3.arch = "llama";
+  l3.rope_scaling_type = "llama3";
+  l3.rope_scaling_factor = 8.0f;
+  assert(std::abs(l3.effective_rope_scale() - 1.0f) < 1e-6f);
+
+  DenseConfig g4;
+  g4.arch = "gemma3";
+  g4.n_embd = 2560;
+  g4.head_dim = 256;
+  assert(std::abs(g4.attn_scale() - (1.0f / std::sqrt(256.0f))) < 1e-6f);
+
+  std::printf("[PASS] test_sentencepiece_and_dense_cfg\n");
+}
+
+static void test_decode_quant_row_f32() {
+  using strata::dt::decode_quant_row_f32;
+  using strata::dt::dt_row_bytes;
+
+  // Row byte sizing checks (matches UD-IQ4_XS Q5_K & Uncensored-ja-IQ3_XXS IQ3_S for cols=2048)
+  uint64_t rb = 0;
+  assert(dt_row_bytes(13, 2048, rb) && rb == 8ULL * 176ULL); // Q5_K = 1408 B
+  assert(dt_row_bytes(21, 2048, rb) && rb == 8ULL * 110ULL); // IQ3_S = 880 B
+  assert(dt_row_bytes(18, 2048, rb) && rb == 8ULL * 98ULL);  // IQ3_XXS = 784 B
+  assert(dt_row_bytes(22, 2048, rb) && rb == 8ULL * 82ULL);  // IQ2_S = 656 B
+  assert(dt_row_bytes(12, 2048, rb) && rb == 8ULL * 144ULL); // Q4_K = 1152 B
+  assert(dt_row_bytes(23, 2048, rb) && rb == 8ULL * 136ULL); // IQ4_XS = 1088 B
+  assert(dt_row_bytes(20, 2048, rb) && rb == 64ULL * 18ULL); // IQ4_NL = 1152 B
+  assert(dt_row_bytes(14, 2048, rb) && rb == 8ULL * 210ULL); // Q6_K = 1680 B
+  assert(dt_row_bytes(8, 2048, rb) && rb == 64ULL * 34ULL);  // Q8_0 = 2176 B
+  assert(!dt_row_bytes(13, 200, rb)); // unaligned cols rejected
+  assert(!dt_row_bytes(999, 256, rb)); // unknown type rejected
+
+  std::vector<float> out(256, 0.0f);
+  constexpr uint16_t kFp16One = 0x3C00u;
+
+  // Q5_K: d=1.0, dmin=0.0, scales[0]=1, qh[0]=1 (+16), ql[0]=3 -> (3+16)*1 = 19.0; out[32] = 0
+  {
+    std::vector<uint8_t> blk(176, 0);
+    std::memcpy(blk.data(), &kFp16One, 2);
+    blk[4] = 1; // sc[0]=1
+    blk[16] = 1; // qh bit 0 -> +16 for elem 0
+    blk[48] = 3; // ql low nibble = 3 for elem 0
+    assert(!decode_quant_row_f32(13, blk.data(), 175, 256, out.data())); // bounds check
+    assert(decode_quant_row_f32(13, blk.data(), blk.size(), 256, out.data()));
+    assert(std::abs(out[0] - 19.0f) < 1e-5f);
+    assert(std::abs(out[32] - 0.0f) < 1e-5f);
+  }
+  // Q4_K: d=1.0, dmin=1.0, sc[0]=2, m[0]=1, ql[0]=0x54 -> elem0=2*4-1=7.0, elem32=0
+  {
+    std::vector<uint8_t> blk(144, 0);
+    std::memcpy(blk.data(), &kFp16One, 2);
+    std::memcpy(blk.data() + 2, &kFp16One, 2);
+    blk[4] = 2; // sc[0]=2
+    blk[8] = 1; // m[0]=1
+    blk[16] = 0x54; // lo=4
+    assert(decode_quant_row_f32(12, blk.data(), blk.size(), 256, out.data()));
+    assert(std::abs(out[0] - 7.0f) < 1e-5f);
+  }
+  // IQ3_S: d=1.0, sc=0 -> scale=1.0, qs[0]=0 -> kIq3sGridU32[0]=0x01010101, signs[0]=0x05 -> [-1,+1,-1,+1]
+  {
+    std::vector<uint8_t> blk(110, 0);
+    std::memcpy(blk.data(), &kFp16One, 2);
+    blk[74] = 0x05;
+    assert(decode_quant_row_f32(21, blk.data(), blk.size(), 256, out.data()));
+    assert(std::abs(out[0] - (-1.0f)) < 1e-5f);
+    assert(std::abs(out[1] - 1.0f) < 1e-5f);
+    assert(std::abs(out[2] - (-1.0f)) < 1e-5f);
+    assert(std::abs(out[3] - 1.0f) < 1e-5f);
+  }
+  // IQ3_XXS: d=1.0 -> d*0.25=0.25, aux=0 -> scale=0.25, grid[0]=0x04040404 -> elem0..7 = 1.0
+  {
+    std::vector<uint8_t> blk(98, 0);
+    std::memcpy(blk.data(), &kFp16One, 2);
+    assert(decode_quant_row_f32(18, blk.data(), blk.size(), 256, out.data()));
+    assert(std::abs(out[0] - 1.0f) < 1e-5f);
+    assert(std::abs(out[7] - 1.0f) < 1e-5f);
+    // aux with bit0=1 (sf=1, parity=1 -> bit7=1): elem0=-1.0, elem7=-1.0
+    uint32_t aux = 1u;
+    std::memcpy(blk.data() + 66, &aux, 4);
+    assert(decode_quant_row_f32(18, blk.data(), blk.size(), 256, out.data()));
+    assert(std::abs(out[0] - (-1.0f)) < 1e-5f);
+    assert(std::abs(out[7] - (-1.0f)) < 1e-5f);
+  }
+  // IQ2_S: d=1.0 -> d*0.125=0.125, sc=0 -> scale=0.125, grid[0] decoded matches kIq2sGridU32[0..1]
+  {
+    std::vector<uint8_t> blk(82, 0);
+    std::memcpy(blk.data(), &kFp16One, 2);
+    blk[34] = 0x01; // negate elem 0
+    assert(decode_quant_row_f32(22, blk.data(), blk.size(), 256, out.data()));
+    float e0 = -(float)(int8_t)(kIq2sGridU32[0] & 0xFFu) * 0.125f;
+    float e1 = (float)(int8_t)((kIq2sGridU32[0] >> 8) & 0xFFu) * 0.125f;
+    assert(std::abs(out[0] - e0) < 1e-5f);
+    assert(std::abs(out[1] - e1) < 1e-5f);
+  }
+  // IQ4_XS: d=1.0, scales_l=0x01 (ls=33 -> dl=1.0), qs[0]=0x80 -> elem0=-127, elem16=+1
+  {
+    std::vector<uint8_t> blk(136, 0);
+    std::memcpy(blk.data(), &kFp16One, 2);
+    blk[4] = 0x01; // scales_l=1, scales_h=2 -> ls = 1 | (2 << 4) = 33 -> dl = 1.0
+    uint16_t sh = 2u;
+    std::memcpy(blk.data() + 2, &sh, 2);
+    blk[8] = 0x80;
+    assert(decode_quant_row_f32(23, blk.data(), blk.size(), 256, out.data()));
+    assert(std::abs(out[0] - (-127.0f)) < 1e-5f);
+    assert(std::abs(out[16] - 1.0f) < 1e-5f);
+  }
+  // IQ4_NL: d=1.0, qs[0]=0x80 -> elem0=-127, elem16=+1
+  {
+    std::vector<uint8_t> blk(18, 0);
+    std::memcpy(blk.data(), &kFp16One, 2);
+    blk[2] = 0x80;
+    assert(decode_quant_row_f32(20, blk.data(), blk.size(), 32, out.data()));
+    assert(std::abs(out[0] - (-127.0f)) < 1e-5f);
+    assert(std::abs(out[16] - 1.0f) < 1e-5f);
+  }
+
+  std::printf("[PASS] test_decode_quant_row_f32\n");
+}
+
+static void test_prefill_chunk_policy() {
+  using strata::dt::resolve_prefill_chunk;
+  assert(resolve_prefill_chunk(nullptr, 1, 256, false) == 1);     // explicit legacy sequential fallback
+  assert(resolve_prefill_chunk(nullptr, 0, 256, false) == 256);   // Qwen4 default
+  assert(resolve_prefill_chunk(nullptr, 0, 128, false) == 128);   // Dense default
+  assert(resolve_prefill_chunk(nullptr, 0, 256, true) == 64);     // offloaded auto-clamp
+  assert(resolve_prefill_chunk(nullptr, 0, 128, true) == 64);     // offloaded Dense auto-clamp
+  assert(resolve_prefill_chunk(nullptr, 128, 256, false) == 128);  // explicit override
+  assert(resolve_prefill_chunk(nullptr, 2048, 256, false) == 2048); // explicit 2048 allowed when VRAM query unavailable
+  assert(resolve_prefill_chunk(nullptr, 4096, 256, false) == 2048); // upper bound clamp
+  std::printf("[PASS] test_prefill_chunk_policy\n");
+}
+
+int main() {
+  test_gate_eos_truncation_mid_batch();
+  test_gate_eos_first_pred();
+  test_gate_rem_tokens_truncation();
+  test_gate_full_accept_normal();
+  test_suffix_drafter();
+  test_json_unescape();
+  test_sentencepiece_and_dense_cfg();
+  test_decode_quant_row_f32();
+  test_prefill_chunk_policy();
+  std::printf("ALL OFFLINE CORE TESTS PASSED\n");
+  return 0;
+}
