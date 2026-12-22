@@ -19,11 +19,13 @@
 
 ## 検証済みベンチマークハイライト（AMD Radeon RX 9070 XT, 16 GB VRAM）
 
-すべて Windows + AMD Radeon RX 9070 XT（`gfx1201`, 64 CU, 16 GB VRAM）での同一 GPU 比較実測値です。
+すべて Windows + AMD Radeon RX 9070 XT（`gfx1201`, 64 CU, 16 GB VRAM）での実測値です。他エンジンの数値は性能を測る参考指標として同一 GPU 上で併記しています。
+
+> **表記の補足**: **`E2E`**（End-to-End）= トークナイズ・ホスト側オーバーヘッドを含む全体処理速度、**`GPU-only`** = GPU 実行時間のみの速度、**`ppN`** = N トークン入力のプレフィル速度、**`tgN`** = N トークン生成（デコード）速度。
 
 ### 1. バッチプレフィル（RDNA4 Wave32 WMMA + FlashAttention-2、2w+5r ウォーム中央値）
 
-| モデル / 条件 | **Strata HRX-Loom E2E** | **Strata HRX-Loom GPU-only** | 競合実測（同一 GPU） | 結果 |
+| モデル / 条件 | **Strata HRX-Loom E2E** | **Strata HRX-Loom GPU-only** | 参考実測（同一 GPU） | 参考比 |
 | :--- | ---: | ---: | ---: | :--- |
 | `Qwen4 Q2_K_XL` `pp512`（`chunk=512, mtp=3`） | **`3,347.53 tok/s`** | **`3,890.24 tok/s`** | `RustingStrata v1.8.8`: `2,382.3` | **E2E +40.5% / GPU 1.63×** |
 | `Qwen4 Q2_K_XL` `pp512`（`chunk=512, mtp=0`） | **`3,402.56 tok/s`** | **`3,860.97 tok/s`** | `RustingStrata v1.8.8`: `2,361.4` | **E2E +44.1% / GPU 1.64×** |
@@ -44,15 +46,15 @@
 | `Strata v0.2.37`（参考） | `211.71 tok/s` | `146.82 tok/s` | 外部比較ベースライン |
 | `RustingStrata v1.8.8`（参考） | `282.5 tok/s` | — | 外部比較ベースライン |
 
-### 3. Meta Muse Glimmer 1.5 30B（`muse-glimmer`）vs `llama.cpp Vulkan`
+### 3. Meta Muse Glimmer 1.5 30B（`muse-glimmer`）（参考: `llama.cpp Vulkan`）
 
-| モデル | 指標 | **Strata HRX-Loom E2E / GPU-only** | `llama.cpp Vulkan` | 結果 |
+| モデル | 指標 | **Strata HRX-Loom E2E / GPU-only** | `llama.cpp Vulkan`（参考） | 参考比 |
 | :--- | :--- | ---: | ---: | :--- |
-| `UD-IQ3_XXS`（`12.21 GiB`, 52/52 VRAM） | `pp512`（`chunk=512`） | **`1,314.41 / 1,335.54 tok/s`** | `1,245.69 ± 29.85` | **撃破 (+5.5% / +7.2%)** |
-| `UD-IQ3_XXS`（`12.21 GiB`, 52/52 VRAM） | `pp2048`（`chunk=1024`） | **`1,316.15 / 1,333.18 tok/s`** | `1,261.42 ± 0.62` | **撃破 (+4.3% / +5.7%)** |
+| `UD-IQ3_XXS`（`12.21 GiB`, 52/52 VRAM） | `pp512`（`chunk=512`） | **`1,314.41 / 1,335.54 tok/s`** | `1,245.69 ± 29.85` | **E2E +5.5% / GPU +7.2%** |
+| `UD-IQ3_XXS`（`12.21 GiB`, 52/52 VRAM） | `pp2048`（`chunk=1024`） | **`1,316.15 / 1,333.18 tok/s`** | `1,261.42 ± 0.62` | **E2E +4.3% / GPU +5.7%** |
 | `UD-IQ3_XXS`（`12.21 GiB`, 52/52 VRAM） | `tg64` | **`36.58 / 36.31 tok/s`** *(`wmma=off`: `36.81 / 36.57`)* | `38.09 ± 1.70` | 96.0–96.6%・EN/JA 完全一致 |
-| `UD-Q4_K_XL`（`14.60 GiB`, GTT 3L） | `pp512`（`chunk=256`） | **`732.95 / 739.03 tok/s`** | `614.92 ± 0.93` | **撃破 (+19.2% / +20.2%)** |
-| `UD-Q4_K_XL`（`14.60 GiB`, GTT 3L） | `tg64` | **`17.42 / 17.23 tok/s`** | `8.88 ± 0.07` | **1.96× 粉砕** |
+| `UD-Q4_K_XL`（`14.60 GiB`, GTT 3L） | `pp512`（`chunk=256`） | **`732.95 / 739.03 tok/s`** | `614.92 ± 0.93` | **E2E +19.2% / GPU +20.2%** |
+| `UD-Q4_K_XL`（`14.60 GiB`, GTT 3L） | `tg64` | **`17.42 / 17.23 tok/s`** | `8.88 ± 0.07` | **E2E 1.96×** |
 
 ### 4. 大型 VRAM 超過モデル（16 GB VRAM 上で `> 15 GiB`）
 
@@ -236,5 +238,5 @@ python verify_gate.py --manifest models.json --max-seq 4096 --mtp 3 --draft-voca
 ## コントリビュート・お問い合わせ・ライセンス
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · [RELEASE_NOTES_v0.1.0.md](RELEASE_NOTES_v0.1.0.md)
-- **お問い合わせ・技術相談**: バグ報告・機能要望・独自モデル対応や RDNA4 / AMD GPU ローカル LLM 最適化のスポット相談は [github.com/kiriforge](https://github.com/kiriforge) の Issues / Discussions よりご連絡ください。
+- **お問い合わせ**: バグ報告・機能要望・ご質問は、本リポジトリの Issues / Discussions よりどうぞ。個別のご相談がある場合は GitHub プロフィール（[github.com/kiriforge](https://github.com/kiriforge)）経由でご連絡ください。
 - [MIT License](LICENSE) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)

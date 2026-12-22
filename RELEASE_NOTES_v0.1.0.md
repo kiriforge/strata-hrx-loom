@@ -14,12 +14,14 @@ First public release of **Strata HRX-Loom**, a standalone direct-GGUF inference 
 
 ## Benchmark Summary (RX 9070 XT 16 GB, Windows)
 
-| Workload | Strata HRX-Loom E2E / GPU-only | Same-GPU Reference | Delta |
+> **Metrics**: **`E2E`** (End-to-End) = full throughput including host/tokenization overhead, **`GPU-only`** = GPU execution time only, **`ppN`** = prompt prefill, **`tgN`** = token generation. Other engines are listed as same-GPU performance reference baselines.
+
+| Workload | Strata HRX-Loom E2E / GPU-only | Same-GPU Reference | Relative |
 | :--- | ---: | ---: | :--- |
 | `Qwen4 Q2_K_XL` `pp512` (`mtp=3`) | **`3,347.53 / 3,890.24 tok/s`** | `RustingStrata v1.8.8`: `2,382.3` | **+40.5% E2E / 1.63× GPU** |
 | `Qwen4 Q2_K_XL` `pp2048` (`mtp=0`) | **`3,692.08 / 4,204.57 tok/s`** | `RustingStrata v1.8.8`: `2,990.0` | **+23.5% E2E / 1.41× GPU** |
 | `Qwen4 Q2_K_XL` `MTP=3 + Suffix` | **`393.85 synth / 197.04–227.43 nat`** | `Strata v0.2.37`: `211.71 / 146.82` | **1.86× synth** |
-| `Gemma 3 4B` `pp512` / `pp2048` | **`7,315.73 (7,675 GPU)` / `8,822.33 (9,325 GPU)`** | `llama.cpp Vulkan`: `7,432.67 / 7,892.03` | **GPU win / +11.8% E2E** |
+| `Gemma 3 4B` `pp512` / `pp2048` | **`7,315.73 (7,675 GPU)` / `8,822.33 (9,325 GPU)`** | `llama.cpp Vulkan`: `7,432.67 / 7,892.03` | **GPU +242.6 tok/s / E2E +11.8%** |
 | `Gemma 3 4B` `tg` (JA) | **`142.12 tok/s`** | `llama.cpp Vulkan`: `147.59` | **96.3%, exact text match** |
 | `Muse Glimmer 30B UD-IQ3_XXS` `pp512` / `pp2048` | **`1,314.41` / `1,316.15 tok/s`** | `llama.cpp Vulkan`: `1,245.69 / 1,261.42` | **+5.5% / +4.3%** |
 | `Muse Glimmer 30B UD-Q4_K_XL` `pp512` / `tg64` | **`732.95` / `17.42 tok/s`** | `llama.cpp Vulkan`: `614.92 / 8.88` | **+19.2% / 1.96×** |

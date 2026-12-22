@@ -37,5 +37,5 @@ First public release of **Strata HRX-Loom**, a portable, standalone direct-GGUF 
 ### Verified Highlights (RX 9070 XT 16 GB)
 - **Prefill**: `Qwen4 Q2_K_XL` `pp512` `3,347.53 E2E / 3,890.24 GPU tok/s` (`mtp=3`), `pp2048` `3,692.08 E2E / 4,204.57 GPU tok/s` (`mtp=0`); `Gemma 3 4B` `pp512` `7,315.73 / 7,675.27`, `pp2048` `8,822.33 / 9,325.02`.
 - **Decode**: `Qwen4 Q2_K_XL` `T=1` `146–153 tok/s`, `MTP=3 + Suffix` `393.85 tok/s` synth / `197.04 tok/s` natural (`225–227 tok/s` warm with `--max-seq 4096`).
-- **Muse Glimmer 1.5 30B**: `UD-IQ3_XXS` `pp512 1,314.41`, `pp2048 1,316.15`, `tg64 36.58–36.81 tok/s`; `UD-Q4_K_XL` `pp512 732.95`, `tg64 17.42 tok/s` (1.96× vs `llama.cpp`).
+- **Muse Glimmer 1.5 30B**: `UD-IQ3_XXS` `pp512 1,314.41`, `pp2048 1,316.15`, `tg64 36.58–36.81 tok/s`; `UD-Q4_K_XL` `pp512 732.95`, `tg64 17.42 tok/s` (1.96× relative to `llama.cpp`).
 - **Compile & audit**: 20 `.loom` modules `54/54 PASS` (`skipped 6 arch-specific`), offline tests passing, zero hardcoded paths/UUIDs.

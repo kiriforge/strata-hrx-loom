@@ -19,11 +19,13 @@ It executes **Qwen4-35B-A3B** (MoE + PLE + MTP), **Meta Muse Glimmer 1.5 30B** (
 
 ## Verified Benchmark Highlights (AMD Radeon RX 9070 XT, 16 GB VRAM)
 
-All numbers below were measured on Windows with AMD Radeon RX 9070 XT (`gfx1201`, 64 CU, 16 GB VRAM) against same-GPU reference engines.
+All numbers below were measured on Windows with AMD Radeon RX 9070 XT (`gfx1201`, 64 CU, 16 GB VRAM). Numbers from other engines are listed alongside as same-GPU performance reference baselines.
+
+> **Metrics**: **`E2E`** (End-to-End) = full throughput including host/tokenization overhead, **`GPU-only`** = GPU execution time only, **`ppN`** = N-token prompt prefill, **`tgN`** = N-token generation (decode).
 
 ### 1. Batched Prefill (RDNA4 Wave32 WMMA + FlashAttention-2, 2w+5r warm median)
 
-| Model / Workload | **Strata HRX-Loom E2E** | **Strata HRX-Loom GPU-only** | Reference (same GPU) | Speedup |
+| Model / Workload | **Strata HRX-Loom E2E** | **Strata HRX-Loom GPU-only** | Reference (same GPU) | Relative |
 | :--- | ---: | ---: | ---: | :--- |
 | `Qwen4 Q2_K_XL` `pp512` (`chunk=512, mtp=3`) | **`3,347.53 tok/s`** | **`3,890.24 tok/s`** | `RustingStrata v1.8.8`: `2,382.3` | **E2E +40.5% / GPU 1.63×** |
 | `Qwen4 Q2_K_XL` `pp512` (`chunk=512, mtp=0`) | **`3,402.56 tok/s`** | **`3,860.97 tok/s`** | `RustingStrata v1.8.8`: `2,361.4` | **E2E +44.1% / GPU 1.64×** |
@@ -44,15 +46,15 @@ All numbers below were measured on Windows with AMD Radeon RX 9070 XT (`gfx1201`
 | `Strata v0.2.37` (reference) | `211.71 tok/s` | `146.82 tok/s` | External baseline |
 | `RustingStrata v1.8.8` (reference) | `282.5 tok/s` | — | External baseline |
 
-### 3. Meta Muse Glimmer 1.5 30B (`muse-glimmer`) vs `llama.cpp Vulkan`
+### 3. Meta Muse Glimmer 1.5 30B (`muse-glimmer`) (Reference: `llama.cpp Vulkan`)
 
-| Model | Metric | **Strata HRX-Loom E2E / GPU-only** | `llama.cpp Vulkan` | Result |
+| Model | Metric | **Strata HRX-Loom E2E / GPU-only** | `llama.cpp Vulkan` (ref.) | Relative |
 | :--- | :--- | ---: | ---: | :--- |
-| `UD-IQ3_XXS` (`12.21 GiB`, 52/52 VRAM) | `pp512` (`chunk=512`) | **`1,314.41 / 1,335.54 tok/s`** | `1,245.69 ± 29.85` | **+5.5% / +7.2%** |
-| `UD-IQ3_XXS` (`12.21 GiB`, 52/52 VRAM) | `pp2048` (`chunk=1024`) | **`1,316.15 / 1,333.18 tok/s`** | `1,261.42 ± 0.62` | **+4.3% / +5.7%** |
+| `UD-IQ3_XXS` (`12.21 GiB`, 52/52 VRAM) | `pp512` (`chunk=512`) | **`1,314.41 / 1,335.54 tok/s`** | `1,245.69 ± 29.85` | **E2E +5.5% / GPU +7.2%** |
+| `UD-IQ3_XXS` (`12.21 GiB`, 52/52 VRAM) | `pp2048` (`chunk=1024`) | **`1,316.15 / 1,333.18 tok/s`** | `1,261.42 ± 0.62` | **E2E +4.3% / GPU +5.7%** |
 | `UD-IQ3_XXS` (`12.21 GiB`, 52/52 VRAM) | `tg64` | **`36.58 / 36.31 tok/s`** *(`wmma=off`: `36.81 / 36.57`)* | `38.09 ± 1.70` | 96.0–96.6%, exact EN/JA parity |
-| `UD-Q4_K_XL` (`14.60 GiB`, GTT 3L) | `pp512` (`chunk=256`) | **`732.95 / 739.03 tok/s`** | `614.92 ± 0.93` | **+19.2% / +20.2%** |
-| `UD-Q4_K_XL` (`14.60 GiB`, GTT 3L) | `tg64` | **`17.42 / 17.23 tok/s`** | `8.88 ± 0.07` | **1.96× faster** |
+| `UD-Q4_K_XL` (`14.60 GiB`, GTT 3L) | `pp512` (`chunk=256`) | **`732.95 / 739.03 tok/s`** | `614.92 ± 0.93` | **E2E +19.2% / GPU +20.2%** |
+| `UD-Q4_K_XL` (`14.60 GiB`, GTT 3L) | `tg64` | **`17.42 / 17.23 tok/s`** | `8.88 ± 0.07` | **E2E 1.96×** |
 
 ### 4. Large VRAM-Overflow Models (`> 15 GiB` on 16 GB VRAM)
 
@@ -237,5 +239,5 @@ python verify_gate.py --manifest models.json --max-seq 4096 --mtp 3 --draft-voca
 ## Contributing, Contact & License
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · [RELEASE_NOTES_v0.1.0.md](RELEASE_NOTES_v0.1.0.md)
-- **Contact / Consulting**: For bug reports, feature requests, custom model porting, or RDNA4/AMD GPU optimization inquiries, please open an issue or discussion at [github.com/kiriforge](https://github.com/kiriforge).
+- **Contact**: For bug reports, feature requests, or questions, please open an issue or discussion in this repository. For private inquiries, please reach out via the GitHub profile ([github.com/kiriforge](https://github.com/kiriforge)).
 - Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream credits (`ROCm/hrx-system`, `ggml-org/llama.cpp`, `Niko1221/Strata`, `RustingStudio/RustingStrata`).
