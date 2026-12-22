@@ -6,6 +6,7 @@
 #include "hrx_hal_runtime.h"
 #include "speculative_gate.hpp"
 #include "dense_transformer.hpp"
+#include "dflash_drafter.hpp"
 #include "ggml_quant_tables_all.h"
 
 #include <algorithm>
@@ -4326,7 +4327,11 @@ static int run_dense_transformer(GgufFile& model,
                                  float top_p,
                                  int top_k,
                                  int64_t seed,
-                                 const std::string& json_out) {
+                                 const std::string& json_out,
+                                 const std::string& kv_type_str,
+                                 const std::string& kv_offload_str,
+                                 const std::string& dflash_path,
+                                 int dflash_block) {
   hrx_hal_runtime_t* rt = nullptr;
   char err[512] = {};
   if (hrx_hal_runtime_create(device_uri.c_str(), &rt, err, sizeof(err)) != 0) {
@@ -4377,6 +4382,22 @@ static int run_dense_transformer(GgufFile& model,
     dmeta[kv.first] = {kv.second.name, kv.second.dims, kv.second.type, kv.second.offset, kv.second.nbytes};
   }
   uint64_t budget_bytes = resolve_vram_budget_bytes(rt, vram_budget_mb, log_fp);
+  // Reserve headroom for DFlash-2 drafter (~1.54 GiB weights + scratch) when auto-sizing target VRAM
+  const bool want_dflash = !dflash_path.empty();
+  if (want_dflash && vram_budget_mb == 0) {
+    constexpr uint64_t kDFlashReserveBytes = 1850ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMinTargetBudget = 1024ULL * 1024ULL * 1024ULL;
+    uint64_t adj = (budget_bytes > kDFlashReserveBytes + kMinTargetBudget)
+                       ? (budget_bytes - kDFlashReserveBytes)
+                       : budget_bytes;
+    if (log_fp) {
+      std::fprintf(log_fp, "[DFLASH2] reserving %.2f GiB VRAM for drafter (target budget %.3f -> %.3f GiB)\n",
+                   kDFlashReserveBytes / (1024.0 * 1024.0 * 1024.0),
+                   budget_bytes / (1024.0 * 1024.0 * 1024.0),
+                   adj / (1024.0 * 1024.0 * 1024.0));
+    }
+    budget_bytes = adj;
+  }
 
   std::fprintf(log_fp,
                "[DT] arch=%s, n_layer=%u, n_embd=%u, n_ff=%u, n_head=%u, n_kv=%u, head_dim=%u, vocab=%u, "
@@ -4390,6 +4411,29 @@ static int run_dense_transformer(GgufFile& model,
   int rc = 0;
   {
     strata::dt::DenseTransformerEngine eng;
+    if (!kv_type_str.empty()) {
+      strata::dt::KvType kvt = strata::dt::KV_F32;
+      if (!strata::dt::parse_kv_type(kv_type_str, kvt)) {
+        std::fprintf(stderr, "FATAL [DT] invalid --kv-type '%s' (expected f32|f16|q8_0)\n", kv_type_str.c_str());
+        hrx_hal_runtime_destroy(rt);
+        return 1;
+      }
+      eng.kv_type = kvt;
+    }
+    if (!kv_offload_str.empty()) {
+      strata::dt::KvOffloadMode kvm = strata::dt::KV_OFFLOAD_AUTO;
+      if (!strata::dt::parse_kv_offload_mode(kv_offload_str, kvm)) {
+        std::fprintf(stderr, "FATAL [DT] invalid --kv-offload '%s' (expected auto|vram|gtt)\n", kv_offload_str.c_str());
+        hrx_hal_runtime_destroy(rt);
+        return 1;
+      }
+      eng.kv_offload_mode = kvm;
+    }
+    eng.kv_chunk_hint = (prefill_chunk_req > 0) ? prefill_chunk_req : 512;
+    bool may_use_wmma = (prefill_wmma_mode != "off") && (hrx_hal_runtime_is_gfx12(rt) != 0);
+    if (eng.kv_type == strata::dt::KV_F32 && !may_use_wmma) {
+      eng.kv_allow_swa_ring = false;
+    }
     try {
       eng.init(rt, kernel_dir, dc, dmeta, model.fp, model.file_size, model.data_offset, budget_bytes, offload_policy, log_fp);
     } catch (const std::exception& ex) {
@@ -4411,10 +4455,35 @@ static int run_dense_transformer(GgufFile& model,
       }
       eng.use_pf_wmma = false;
     }
+    if (eng.kv_type == strata::dt::KV_F32 && !eng.use_pf_wmma && eng.kv_swa_ring_cap > 0) {
+      std::fprintf(stderr,
+                   "FATAL [DT] --kv-type f32 with DP4A (non-WMMA) prefill does not support SWA ring buffer. "
+                   "Use --kv-type f16 (default) or --kv-type q8_0 or --prefill-wmma on.\n");
+      hrx_hal_runtime_destroy(rt);
+      return 1;
+    }
     eng.profile_pf = profile_pf;
     eng.profile_pf_ops = profile_pf_ops;
     std::fprintf(log_fp, "[DT] prefill_chunk=%d (requested=%d, wmma=%s, profile_pf=%d)\n",
                  eng.prefill_chunk, prefill_chunk_req, eng.use_pf_wmma ? "ON" : "OFF", profile_pf ? 1 : 0);
+
+    // Optional DFlash-2 block-diffusion speculative drafter
+    std::unique_ptr<strata::dflash::DFlashDrafter> drafter;
+    bool dflash_active = false;
+    if (want_dflash && bench_pp == 0) {
+      if (!eng.use_pf_wmma || hrx_hal_runtime_is_gfx12(rt) == 0) {
+        std::fprintf(stderr, "[WARN] [DFLASH2] requires gfx12 WMMA prefill; falling back to standard decode.\n");
+      } else {
+        drafter = std::make_unique<strata::dflash::DFlashDrafter>();
+        if (!drafter->load(rt, kernel_dir, dflash_path, dc, eng.kv_type, dflash_block, (uint64_t)dc.max_seq, log_fp)) {
+          hrx_hal_runtime_destroy(rt);
+          return 1;
+        }
+        eng.enable_dflash_hooks(drafter->cfg.target_layers, (int)drafter->cfg.block_size, log_fp);
+        drafter->ensure_graphs(eng, log_fp);
+        dflash_active = true;
+      }
+    }
     eng.build_graphs(log_fp);
 
     auto decode_piece = [&](int32_t tok) -> std::string {
@@ -4616,7 +4685,14 @@ static int run_dense_transformer(GgufFile& model,
         int32_t next_tok = 0;
         double t0 = now_ms();
         size_t rem_pp = pids.size() - prefix_cached;
-        if (rem_pp >= 2 && eng.prefill_chunk > 1) {
+        bool use_df_req = (dflash_active && req_temp <= 0.0f);
+        if (use_df_req) {
+          auto df_cb = [&](hrx_hal_buffer_t*, int ch, int32_t sp) {
+            drafter->inject_context_pf(ch, sp, nullptr);
+          };
+          next_tok = eng.prefill_tokens(pids.data() + prefix_cached, rem_pp, (int32_t)prefix_cached, nullptr, log_fp, df_cb);
+          for (size_t i = prefix_cached; i < pids.size(); ++i) cache_tokens.push_back(pids[i]);
+        } else if (rem_pp >= 2 && eng.prefill_chunk > 1) {
           next_tok = eng.prefill_tokens(pids.data() + prefix_cached, rem_pp, (int32_t)prefix_cached, nullptr, log_fp);
           for (size_t i = prefix_cached; i < pids.size(); ++i) cache_tokens.push_back(pids[i]);
         } else {
@@ -4633,39 +4709,103 @@ static int run_dense_transformer(GgufFile& model,
         std::string accum;
         bool hit_stop = false, hit_custom_stop = false;
         int emitted = 0;
+        int df_rounds = 0, df_total_acc = 0, df_total_drafted = 0;
         double td0 = now_ms();
         int32_t ct = next_tok;
         int32_t cp = (int32_t)pids.size();
-        for (int s = 0; s < avail_max; ++s) {
-          if (model.is_stop_token(ct)) { hit_stop = true; break; }
-          std::string piece = decode_piece(ct);
+        auto emit_one = [&](int32_t tok) -> bool {
+          if (model.is_stop_token(tok)) { hit_stop = true; return false; }
+          std::string piece = decode_piece(tok);
           accum += piece;
           for (const auto& st : stops) {
             if (!st.empty() && accum.size() >= st.size() &&
                 accum.compare(accum.size() - st.size(), st.size(), st) == 0) {
-              hit_stop = true; hit_custom_stop = true; break;
+              hit_stop = true; hit_custom_stop = true; return false;
             }
           }
-          if (hit_stop) break;
           emitted++;
-          std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
-                       ct, json_escape(piece).c_str());
-          std::fflush(json_fp);
-          if (s + 1 == avail_max) break;
-          int32_t fed = ct;
-          ct = eng.forward_token(fed, cp++, nullptr);
-          cache_tokens.push_back(fed);
           cache_text += piece;
-          if (req_temp > 0.0f) ct = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
+          std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
+                       tok, json_escape(piece).c_str());
+          std::fflush(json_fp);
+          return true;
+        };
+        if (use_df_req) {
+          std::vector<int32_t> draft_toks, verify_toks, verify_preds;
+          while (emitted < avail_max && !hit_stop) {
+            if (!emit_one(ct)) break;
+            int rem = avail_max - emitted;
+            if (rem <= 0 || cp + 1 >= dc.max_seq - 4) break;
+            int B = (int)drafter->cfg.block_size;
+            int max_v = std::min(B, (dc.max_seq - 4) - cp);
+            max_v = std::min(max_v, rem + 1);
+            if (max_v <= 1) {
+              int32_t fed = ct;
+              ct = eng.forward_token(fed, cp++, nullptr);
+              cache_tokens.push_back(fed);
+              break;
+            }
+            drafter->draft_block(ct, cp, eng, draft_toks, nullptr);
+            int n_draft = std::min<int>((int)draft_toks.size(), max_v - 1);
+            verify_toks.clear();
+            verify_toks.reserve((size_t)(1 + n_draft));
+            verify_toks.push_back(ct);
+            for (int i = 0; i < n_draft; ++i) verify_toks.push_back(draft_toks[(size_t)i]);
+            eng.verify_block_dflash(verify_toks.data(), 1 + n_draft, cp, verify_preds, nullptr, log_fp);
+            int32_t bonus_tok = 0;
+            int n_acc = strata::dflash::compute_dflash_accept(draft_toks.data(), n_draft, verify_preds.data(), bonus_tok);
+            int n_commit = n_acc + 1;
+            drafter->inject_context_ver(n_commit, cp, nullptr);
+            df_rounds++;
+            df_total_acc += n_acc;
+            df_total_drafted += n_draft;
+            cache_tokens.push_back(ct);
+            bool stopped_mid = false;
+            for (int i = 0; i < n_acc; ++i) {
+              int32_t dt = draft_toks[(size_t)i];
+              if (!emit_one(dt)) { stopped_mid = true; break; }
+              cache_tokens.push_back(dt);
+              if (emitted >= avail_max) { stopped_mid = true; break; }
+            }
+            cp += n_commit;
+            ct = bonus_tok;
+            if (stopped_mid) { cache_valid = false; break; }
+          }
+          if (hit_custom_stop || hit_stop) cache_valid = false;
+        } else {
+          for (int s = 0; s < avail_max; ++s) {
+            if (model.is_stop_token(ct)) { hit_stop = true; break; }
+            std::string piece = decode_piece(ct);
+            accum += piece;
+            for (const auto& st : stops) {
+              if (!st.empty() && accum.size() >= st.size() &&
+                  accum.compare(accum.size() - st.size(), st.size(), st) == 0) {
+                hit_stop = true; hit_custom_stop = true; break;
+              }
+            }
+            if (hit_stop) break;
+            emitted++;
+            std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
+                         ct, json_escape(piece).c_str());
+            std::fflush(json_fp);
+            if (s + 1 == avail_max) break;
+            int32_t fed = ct;
+            ct = eng.forward_token(fed, cp++, nullptr);
+            cache_tokens.push_back(fed);
+            cache_text += piece;
+            if (req_temp > 0.0f) ct = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
+          }
+          if (dflash_active) cache_valid = false; // keep DFlash KV strictly synced
         }
-        cache_valid = !hit_custom_stop && ((int)cache_tokens.size() < dc.max_seq - 8);
+        cache_valid = cache_valid && !hit_custom_stop && ((int)cache_tokens.size() < dc.max_seq - 8);
         if (!cache_valid) cache_text.clear();
         double decode_ms = now_ms() - td0;
         double tps = decode_ms > 0.0 ? (1000.0 * emitted / decode_ms) : 0.0;
+        double acc_rate = df_total_drafted > 0 ? (100.0 * df_total_acc / df_total_drafted) : 0.0;
         const char* stop_reason = hit_custom_stop ? "stop" : (hit_stop ? "eos" : "length");
         std::fprintf(json_fp,
-                     "{\"event\":\"done\",\"prompt_tokens\":%zu,\"generated_tokens\":%d,\"prefix_cached\":%zu,\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"tps\":%.2f,\"accept_rate\":0.0,\"finish_reason\":\"%s\",\"stop_reason\":\"%s\"}\n",
-                     pids.size(), emitted, prefix_cached, ttft_ms, decode_ms, tps,
+                     "{\"event\":\"done\",\"prompt_tokens\":%zu,\"generated_tokens\":%d,\"prefix_cached\":%zu,\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"tps\":%.2f,\"accept_rate\":%.2f,\"dflash_rounds\":%d,\"finish_reason\":\"%s\",\"stop_reason\":\"%s\"}\n",
+                     pids.size(), emitted, prefix_cached, ttft_ms, decode_ms, tps, acc_rate, df_rounds,
                      hit_stop ? "stop" : "length", stop_reason);
         std::fflush(json_fp);
       }
@@ -4761,7 +4901,14 @@ static int run_dense_transformer(GgufFile& model,
           }
         } else {
           double t0 = now_ms();
-          next_tok = eng.prefill_tokens(pids.data(), pids.size(), 0, &pp_gpu_us, log_fp);
+          if (dflash_active && temperature <= 0.0f) {
+            auto df_cb = [&](hrx_hal_buffer_t*, int ch, int32_t sp) {
+              drafter->inject_context_pf(ch, sp, nullptr);
+            };
+            next_tok = eng.prefill_tokens(pids.data(), pids.size(), 0, &pp_gpu_us, log_fp, df_cb);
+          } else {
+            next_tok = eng.prefill_tokens(pids.data(), pids.size(), 0, &pp_gpu_us, log_fp);
+          }
           if (temperature > 0.0f) next_tok = eng.sample_last_logits(temperature, top_p, top_k, rng);
           pp_ms = now_ms() - t0;
         }
@@ -4804,26 +4951,111 @@ static int run_dense_transformer(GgufFile& model,
         std::vector<int32_t> gen_ids;
         double gpu_sum_ms = 0.0;
         int gpu_steps = 0;
+        int df_rounds = 0;
+        int df_total_acc = 0;
+        int df_total_drafted = 0;
+        double df_draft_ms = 0.0, df_verify_ms = 0.0, df_inject_ms = 0.0;
+        double df_draft_gpu_ms = 0.0, df_verify_gpu_ms = 0.0, df_inject_gpu_ms = 0.0;
         double tg0 = now_ms();
         int32_t ct = next_tok;
         int32_t cp = (int32_t)pids.size();
-        for (int s = 0; s < lim; ++s) {
-          gen_ids.push_back(ct);
-          std::string piece = decode_piece(ct);
-          gen_text += piece;
-          std::printf("%s", piece.c_str());
-          std::fflush(stdout);
-          if (model.is_stop_token(ct) || s + 1 == lim) break;
-          double gu = 0.0;
-          ct = eng.forward_token(ct, cp++, &gu);
-          gpu_sum_ms += gu / 1000.0;
-          gpu_steps++;
-          if (temperature > 0.0f) ct = eng.sample_last_logits(temperature, top_p, top_k, rng);
+        if (dflash_active && temperature <= 0.0f && lim > 0) {
+          std::vector<int32_t> draft_toks, verify_toks, verify_preds;
+          while ((int)gen_ids.size() < lim) {
+            gen_ids.push_back(ct);
+            std::string piece = decode_piece(ct);
+            gen_text += piece;
+            std::printf("%s", piece.c_str());
+            std::fflush(stdout);
+            if (model.is_stop_token(ct) || (int)gen_ids.size() >= lim) break;
+
+            int rem = lim - (int)gen_ids.size();
+            int B = (int)drafter->cfg.block_size;
+            int max_v = std::min(B, (dc.max_seq - 4) - cp);
+            max_v = std::min(max_v, rem + 1);
+            if (max_v <= 1) {
+              double gu = 0.0;
+              ct = eng.forward_token(ct, cp++, &gu);
+              gpu_sum_ms += gu / 1000.0;
+              gpu_steps++;
+              continue;
+            }
+            double td_s = now_ms();
+            double d_us = 0.0;
+            drafter->draft_block(ct, cp, eng, draft_toks, &d_us);
+            df_draft_ms += (now_ms() - td_s);
+            df_draft_gpu_ms += d_us / 1000.0;
+
+            int n_draft = std::min<int>((int)draft_toks.size(), max_v - 1);
+            verify_toks.clear();
+            verify_toks.reserve((size_t)(1 + n_draft));
+            verify_toks.push_back(ct);
+            for (int i = 0; i < n_draft; ++i) verify_toks.push_back(draft_toks[(size_t)i]);
+
+            double tv_s = now_ms();
+            double v_us = 0.0;
+            eng.verify_block_dflash(verify_toks.data(), 1 + n_draft, cp, verify_preds, &v_us, log_fp);
+            df_verify_ms += (now_ms() - tv_s);
+            df_verify_gpu_ms += v_us / 1000.0;
+            gpu_sum_ms += v_us / 1000.0;
+            gpu_steps++;
+
+            int32_t bonus_tok = 0;
+            int n_acc = strata::dflash::compute_dflash_accept(draft_toks.data(), n_draft, verify_preds.data(), bonus_tok);
+            int n_commit = n_acc + 1;
+
+            double ti_s = now_ms();
+            double i_us = 0.0;
+            drafter->inject_context_ver(n_commit, cp, &i_us);
+            df_inject_ms += (now_ms() - ti_s);
+            df_inject_gpu_ms += i_us / 1000.0;
+
+            df_rounds++;
+            df_total_acc += n_acc;
+            df_total_drafted += n_draft;
+
+            bool stop_hit = false;
+            for (int i = 0; i < n_acc; ++i) {
+              int32_t dt = draft_toks[(size_t)i];
+              gen_ids.push_back(dt);
+              std::string dp = decode_piece(dt);
+              gen_text += dp;
+              std::printf("%s", dp.c_str());
+              std::fflush(stdout);
+              if (model.is_stop_token(dt) || (int)gen_ids.size() >= lim) { stop_hit = true; break; }
+            }
+            cp += n_commit;
+            ct = bonus_tok;
+            if (stop_hit) break;
+          }
+        } else {
+          for (int s = 0; s < lim; ++s) {
+            gen_ids.push_back(ct);
+            std::string piece = decode_piece(ct);
+            gen_text += piece;
+            std::printf("%s", piece.c_str());
+            std::fflush(stdout);
+            if (model.is_stop_token(ct) || s + 1 == lim) break;
+            double gu = 0.0;
+            ct = eng.forward_token(ct, cp++, &gu);
+            gpu_sum_ms += gu / 1000.0;
+            gpu_steps++;
+            if (temperature > 0.0f) ct = eng.sample_last_logits(temperature, top_p, top_k, rng);
+          }
         }
         double tg_ms = now_ms() - tg0;
         double e2e_tps = tg_ms > 0.0 ? (1000.0 * gen_ids.size() / tg_ms) : 0.0;
         double mean_gpu_ms = gpu_steps > 0 ? (gpu_sum_ms / gpu_steps) : 0.0;
         double gpu_only_tps = mean_gpu_ms > 0.0 ? (1000.0 / mean_gpu_ms) : e2e_tps;
+        double df_mean_acc = df_rounds > 0 ? ((double)(df_total_acc + df_rounds) / (double)df_rounds) : 0.0;
+        double df_acc_rate = df_total_drafted > 0 ? (100.0 * df_total_acc / df_total_drafted) : 0.0;
+        if (df_rounds > 0) {
+          std::printf("\n[DFLASH2] rounds=%d total_gen=%zu mean_accept=%.2f accept_rate=%.2f%% "
+                      "draft_ms=%.2f(gpu=%.2f) verify_ms=%.2f(gpu=%.2f) inject_ms=%.2f(gpu=%.2f) e2e_tps=%.2f\n",
+                      df_rounds, gen_ids.size(), df_mean_acc, df_acc_rate,
+                      df_draft_ms, df_draft_gpu_ms, df_verify_ms, df_verify_gpu_ms,
+                      df_inject_ms, df_inject_gpu_ms, e2e_tps);
+        }
         size_t disp_per_tok = eng.full_items.size();
         if (disp_per_tok == 0) {
           disp_per_tok = eng.prefix_items.size() + eng.head_items.size();
@@ -4855,6 +5087,17 @@ static int run_dense_transformer(GgufFile& model,
              << "  \"dispatches_per_token\": " << disp_per_tok << ",\n"
              << "  \"resident_vram_bytes\": " << eng.resident_vram_bytes << ",\n"
              << "  \"vram_gib\": " << std::setprecision(3) << (eng.resident_vram_bytes / (1024.0 * 1024.0 * 1024.0)) << ",\n"
+             << "  \"kv_type\": \"" << strata::dt::kv_type_name(eng.kv_type) << "\",\n"
+             << "  \"kv_swa_ring\": " << eng.kv_swa_ring_cap << ",\n"
+             << "  \"kv_vram_mib\": " << std::fixed << std::setprecision(1) << (eng.kv_vram_bytes / (1024.0 * 1024.0)) << ",\n"
+             << "  \"kv_gtt_mib\": " << (eng.kv_gtt_bytes / (1024.0 * 1024.0)) << ",\n"
+             << "  \"dflash_enabled\": " << (dflash_active ? "true" : "false") << ",\n"
+             << "  \"dflash_rounds\": " << df_rounds << ",\n"
+             << "  \"dflash_mean_accept\": " << std::setprecision(2) << df_mean_acc << ",\n"
+             << "  \"dflash_accept_rate\": " << df_acc_rate << ",\n"
+             << "  \"dflash_draft_ms\": " << df_draft_ms << ",\n"
+             << "  \"dflash_verify_ms\": " << df_verify_ms << ",\n"
+             << "  \"dflash_inject_ms\": " << df_inject_ms << ",\n"
              << "  \"oracle_top5\": [";
           for (size_t i = 0; i < dt_top5.size(); ++i) {
             if (i > 0) jf << ", ";
@@ -4905,6 +5148,10 @@ int main(int argc, char** argv) {
   bool profile_pf = false;
   bool profile_pf_ops = false;
   std::string offload_policy = "auto";
+  std::string kv_type_str = "f16";
+  std::string kv_offload_str = "auto";
+  std::string dflash_path;
+  int dflash_block = 0;
   float temperature = 0.0f;
   float top_p = 1.0f;
   int top_k = 0;
@@ -4939,6 +5186,18 @@ int main(int argc, char** argv) {
   }
   if (const char* env_of = std::getenv("STRATA_HRX_OFFLOAD")) {
     if (env_of[0] != '\0') offload_policy = env_of;
+  }
+  if (const char* env_kvt = std::getenv("STRATA_HRX_KV_TYPE")) {
+    if (env_kvt[0] != '\0') kv_type_str = env_kvt;
+  }
+  if (const char* env_kvo = std::getenv("STRATA_HRX_KV_OFFLOAD")) {
+    if (env_kvo[0] != '\0') kv_offload_str = env_kvo;
+  }
+  if (const char* env_df = std::getenv("STRATA_HRX_DFLASH")) {
+    if (env_df[0] != '\0') dflash_path = env_df;
+  }
+  if (const char* env_dfb = std::getenv("STRATA_HRX_DFLASH_BLOCK")) {
+    if (env_dfb[0] != '\0') dflash_block = std::atoi(env_dfb);
   }
   if (const char* env_pc = std::getenv("STRATA_HRX_PREFILL_CHUNK")) {
     if (env_pc[0] != '\0') prefill_chunk = std::atoi(env_pc);
@@ -4994,6 +5253,10 @@ int main(int argc, char** argv) {
           "  --bench-pp-iters <N>    Warm median iterations for --bench-pp (default: 5, env: STRATA_HRX_BENCH_PP_ITERS)\n"
           "  --vram-budget-mb <N>    VRAM budget in MiB (0 = auto from HAL free VRAM - 1536 MiB, env: STRATA_HRX_VRAM_BUDGET_MB)\n"
           "  --offload <mode>        Weight offload policy: auto|gtt|staging|none (default: auto, env: STRATA_HRX_OFFLOAD)\n"
+          "  --kv-type <type>        Dense KV cache type: f32|f16|q8_0 (env: STRATA_HRX_KV_TYPE)\n"
+          "  --kv-offload <mode>     Dense KV cache placement: auto|vram|gtt (default: auto, env: STRATA_HRX_KV_OFFLOAD)\n"
+          "  --dflash <path.gguf>    DFlash-2 block-diffusion drafter GGUF (env: STRATA_HRX_DFLASH)\n"
+          "  --dflash-block <N>      Override DFlash-2 block size (default: GGUF dflash.block_size, env: STRATA_HRX_DFLASH_BLOCK)\n"
           "  --temp <F>              Sampling temperature (<=0: greedy GPU argmax/MTP; >0: T=1 nucleus sampling)\n"
           "  --temperature <F>       Alias for --temp\n"
           "  --top-p <F>             Nucleus sampling cumulative probability (default: 1.0)\n"
@@ -5025,6 +5288,10 @@ int main(int argc, char** argv) {
     else if (a == "--bench-pp-iters" && i + 1 < args.size()) bench_pp_iters = std::max(0, std::atoi(args[++i].c_str()));
     else if (a == "--vram-budget-mb" && i + 1 < args.size()) vram_budget_mb = std::atoi(args[++i].c_str());
     else if (a == "--offload" && i + 1 < args.size()) offload_policy = args[++i];
+    else if (a == "--kv-type" && i + 1 < args.size()) kv_type_str = args[++i];
+    else if (a == "--kv-offload" && i + 1 < args.size()) kv_offload_str = args[++i];
+    else if (a == "--dflash" && i + 1 < args.size()) dflash_path = args[++i];
+    else if (a == "--dflash-block" && i + 1 < args.size()) dflash_block = std::atoi(args[++i].c_str());
     else if ((a == "--temp" || a == "--temperature") && i + 1 < args.size()) temperature = (float)std::atof(args[++i].c_str());
     else if (a == "--top-p" && i + 1 < args.size()) top_p = (float)std::atof(args[++i].c_str());
     else if (a == "--top-k" && i + 1 < args.size()) top_k = std::atoi(args[++i].c_str());
@@ -5130,7 +5397,8 @@ int main(int argc, char** argv) {
                                    vram_budget_mb, offload_policy, prefill_chunk, prefill_wmma_mode, bench_pp, bench_pp_iters, profile_pf, profile_pf_ops,
                                    serve_stdio, json_fp, log_fp,
                                    prompt_text, prompt_ids, has_prompt_ids, max_tokens,
-                                   temperature, top_p, top_k, seed, json_out);
+                                   temperature, top_p, top_k, seed, json_out,
+                                   kv_type_str, kv_offload_str, dflash_path, dflash_block);
     if (serve_stdio && json_fp && json_fp != stdout) std::fclose(json_fp);
     return rc;
   }

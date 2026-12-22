@@ -3,6 +3,7 @@
 
 #include "../speculative_gate.hpp"
 #include "../dense_transformer.hpp"
+#include "../dflash_drafter.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -462,6 +463,113 @@ static void test_prefill_chunk_policy() {
   std::printf("[PASS] test_prefill_chunk_policy\n");
 }
 
+static void test_kv_cache_helpers() {
+  using namespace strata::dt;
+  KvType kvt = KV_F32;
+  assert(parse_kv_type("f32", kvt) && kvt == KV_F32);
+  assert(parse_kv_type("F16", kvt) && kvt == KV_F16);
+  assert(parse_kv_type("q8_0", kvt) && kvt == KV_Q8_0);
+  assert(!parse_kv_type("fp8", kvt));
+
+  KvOffloadMode kvm = KV_OFFLOAD_AUTO;
+  assert(parse_kv_offload_mode("auto", kvm) && kvm == KV_OFFLOAD_AUTO);
+  assert(parse_kv_offload_mode("VRAM", kvm) && kvm == KV_OFFLOAD_VRAM);
+  assert(parse_kv_offload_mode("gtt", kvm) && kvm == KV_OFFLOAD_GTT);
+  assert(!parse_kv_offload_mode("cpu", kvm));
+
+  assert(kv_row_bytes(KV_F32, 1024) == 4096);
+  assert(kv_row_bytes(KV_F16, 1024) == 2048);
+  assert(kv_row_bytes(KV_Q8_0, 1024) == 32 * 34);
+  assert(kv_row_bytes(KV_Q8_0, 100) == 0); // non-multiple of 32
+
+  assert(next_pow2_u32(1) == 1);
+  assert(next_pow2_u32(2560) == 4096);
+  assert(next_pow2_u32(4096) == 4096);
+  assert(compute_kv_cap(32768, 0, 512) == 32768);    // global layer
+  assert(compute_kv_cap(32768, 2048, 512) == 4096);  // SWA ring: 2048+512 -> 4096
+  assert(compute_kv_cap(32768, 2048, 128) == 4096);  // margin floor 256 -> 2304 -> 4096
+  assert(compute_kv_cap(2048, 2048, 512) == 2048);   // clamped to max_seq
+  assert(compute_kv_cap(4096, 1024, 512) == 2048);   // 1024+512=1536 -> 2048
+  std::printf("[PASS] test_kv_cache_helpers\n");
+}
+
+static void test_dflash2_selector_and_accept() {
+  using namespace strata::dflash;
+  // Helper: float -> bf16 (round-to-nearest-even simplified truncation for exact small ints)
+  auto f32_to_bf16 = [](float v) -> uint16_t {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    return (uint16_t)(u >> 16);
+  };
+  constexpr uint32_t B = 4, K = 3, R = 2, V = 6;
+  // prev[tok] = [tok+1, 1], next[tok] = [1, tok==3 ? 10 : 0]
+  std::vector<uint16_t> prev_bf16(V * R, 0), next_bf16(V * R, 0);
+  for (uint32_t t = 0; t < V; ++t) {
+    prev_bf16[t * R + 0] = f32_to_bf16((float)(t + 1));
+    prev_bf16[t * R + 1] = f32_to_bf16(1.0f);
+    next_bf16[t * R + 0] = f32_to_bf16(1.0f);
+    next_bf16[t * R + 1] = f32_to_bf16(t == 3 ? 10.0f : 0.0f);
+  }
+  // pos 0 unused; pos 1..3 candidates
+  int32_t cand_ids[B * K] = {
+    0, 0, 0,
+    1, 2, 3,
+    4, 3, 5,
+    0, 1, 2
+  };
+  float unary_vals[B * K] = {
+    0.0f, 0.0f, 0.0f,
+    5.0f, 6.0f, 0.0f,   // at pos=1: tok=3 gets pairwise +10*gate[1][1] -> beats tok=2
+    2.0f, 1.0f, 2.0f,   // at pos=2: tok=3 gets pairwise +10*gate[2][1] -> beats tok=4/5
+    0.5f, 0.5f, 0.5f    // at pos=3: exact tie -> first-index (0) wins!
+  };
+  float gates[B * R] = {
+    0.0f, 0.0f,
+    1.0f, 1.0f,
+    1.0f, 1.0f,
+    1.0f, 0.0f
+  };
+  std::vector<int32_t> draft;
+  select_dflash2_path_greedy(/*anchor=*/0, cand_ids, unary_vals, gates,
+                             prev_bf16.data(), next_bf16.data(),
+                             B, K, R, V, /*softcap_post=*/false, 20.0f, draft);
+  assert(draft.size() == 3);
+  assert(draft[0] == 3);
+  assert(draft[1] == 3);
+  assert(draft[2] == 0);
+
+  // Verify accept logic
+  int32_t verify_preds[4] = {3, 3, 4, 5}; // matches first 2 drafts, diverges at index 2 -> bonus=4
+  int32_t bonus = -1;
+  int n_acc = compute_dflash_accept(draft.data(), (int)draft.size(), verify_preds, bonus);
+  assert(n_acc == 2 && bonus == 4);
+
+  // All accepted case
+  int32_t verify_all[4] = {3, 3, 0, 5};
+  n_acc = compute_dflash_accept(draft.data(), (int)draft.size(), verify_all, bonus);
+  assert(n_acc == 3 && bonus == 5);
+
+  // Zero accepted case
+  int32_t verify_none[4] = {1, 3, 0, 5};
+  n_acc = compute_dflash_accept(draft.data(), (int)draft.size(), verify_none, bonus);
+  assert(n_acc == 0 && bonus == 1);
+
+  // WMMA 16xN fallback boundary guards (type 12=Q4_K k-quant, type 30=BF16, type 1=F16, type 8=Q8_0)
+  using strata::dt::DenseTransformerEngine;
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 12, 6656, 19968, 16)) == "_16x16");
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 30, 6656, 256, 16)) == "_16x16");
+  // Non-multiple of 256 cols on BF16 -> falls back from 16x16 to 16x32
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 30, 640, 256, 16)) == "_16x32");
+  // Non-multiple of 128 cols on F16 -> falls back to 16x64
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 1, 576, 256, 16)) == "_16x64");
+  // Non-multiple of 16 max_m -> falls back from 16x16 to 16x32
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 12, 6656, 256, 12)) == "_16x32");
+  // Explicit 32 / 64 overrides
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(32, 12, 6656, 256, 16)) == "_16x32");
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(64, 12, 6656, 256, 16)) == "_16x64");
+  std::printf("[PASS] test_dflash2_selector_and_accept\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -472,6 +580,8 @@ int main() {
   test_sentencepiece_and_dense_cfg();
   test_decode_quant_row_f32();
   test_prefill_chunk_policy();
+  test_kv_cache_helpers();
+  test_dflash2_selector_and_accept();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
