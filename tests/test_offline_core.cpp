@@ -665,6 +665,41 @@ static void test_dflash_suffix_and_repack_r4() {
   assert(strata::dt::DenseTransformerEngine::select_w1_split_k(512, 6656, 16) == 8);
   assert(strata::dt::DenseTransformerEngine::select_w1_split_k(512, 1024, 16) == 2); // bpr=4 caps sk to 2
   assert(strata::dt::DenseTransformerEngine::select_w1_split_k(2048, 6656, 512) == 1);
+  // Round 7: 16x64_opt / fused gate-up selectors (pure static, env-independent)
+  {
+    using E = strata::dt::DenseTransformerEngine;
+    assert(std::string(E::select_wmma_16x64_opt(12, 6656, 19968, 16, true)) == "_16x64_opt");
+    assert(std::string(E::select_wmma_16x64_opt(21, 6656, 6656, 16, true)) == "_16x64_opt");
+    assert(E::select_wmma_16x64_opt(21, 6656, 6656, 16, false) == nullptr);   // toggle off
+    assert(E::select_wmma_16x64_opt(21, 6656, 6656, 32, true) == nullptr);    // M != 16
+    assert(E::select_wmma_16x64_opt(21, 6656, 2600, 16, true) == nullptr);    // rows % 64 != 0
+    assert(E::select_wmma_16x64_opt(30, 6656, 6656, 16, true) == nullptr);    // bf16 not covered
+    assert(E::select_wmma_16x64_opt(14, 6656, 6656, 16, true) == nullptr);    // q6_k not covered
+    assert(std::string(E::select_wmma_16x64_opt(21, 6656, 6656, 16, true, true)) == "_16x64_opt"); // rp_iq3s
+    assert(E::select_wmma_16x64_opt(12, 6656, 6656, 16, true, true) == nullptr);
+    // Decode fused gate+up
+    assert(std::string(E::select_ffn_gu_sym(12, 12, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_q4_k_dp4a");
+    assert(std::string(E::select_ffn_gu_sym(21, 21, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_iq3_s_dp4a");
+    assert(std::string(E::select_ffn_gu_sym(18, 18, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_iq3_xxs_dp4a");
+    assert(std::string(E::select_ffn_gu_sym(22, 22, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_iq2_s_dp4a");
+    assert(std::string(E::select_ffn_gu_sym(21, 21, true, true, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_rp_iq3s_dp4a");
+    assert(E::select_ffn_gu_sym(21, 21, true, false, 6656, 6656, 19968, 19968, true) == nullptr);   // mixed rp
+    assert(E::select_ffn_gu_sym(12, 21, false, false, 6656, 6656, 19968, 19968, true) == nullptr);  // type mismatch
+    assert(E::select_ffn_gu_sym(14, 14, false, false, 6656, 6656, 19968, 19968, true) == nullptr);  // q6_k
+    assert(E::select_ffn_gu_sym(12, 12, false, false, 6656, 6656, 19968, 19968, false) == nullptr); // toggle off
+    // Verify fused gate+up (M=16 only)
+    assert(std::string(E::select_vf_gu_sym(12, 12, false, false, 6656, 6656, 19968, 19968, 16, true)) == "wmma_gemm_gu_q4_k_16x16_opt_act");
+    assert(std::string(E::select_vf_gu_sym(21, 21, false, false, 6656, 6656, 19968, 19968, 16, true)) == "wmma_gemm_gu_iq3_s_16x16_opt_act");
+    assert(std::string(E::select_vf_gu_sym(21, 21, true, true, 6656, 6656, 19968, 19968, 16, true)) == "wmma_gemm_gu_rp_iq3s_16x16_opt_act");
+    assert(E::select_vf_gu_sym(18, 18, false, false, 6656, 6656, 19968, 19968, 16, true) == nullptr);
+    assert(E::select_vf_gu_sym(12, 12, false, false, 6656, 6656, 19968, 19968, 512, true) == nullptr);
+    assert(E::select_vf_gu_sym(12, 12, false, false, 6656, 6656, 19968, 19968, 16, false) == nullptr);
+    // Auto-disable VF_GU_FUSED when GTT/staging offload is active (unless explicitly forced)
+    assert(E::resolve_vf_gu_fused(/*has_offload=*/false, -1) == true);
+    assert(E::resolve_vf_gu_fused(/*has_offload=*/true, -1) == false);
+    assert(E::resolve_vf_gu_fused(/*has_offload=*/true, 1) == true);
+    assert(E::resolve_vf_gu_fused(/*has_offload=*/false, 0) == false);
+  }
   std::printf("[PASS] test_dflash_suffix_and_repack_r4\n");
 }
 
