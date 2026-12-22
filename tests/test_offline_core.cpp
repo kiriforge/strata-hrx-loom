@@ -11,6 +11,16 @@
 #include <string>
 #include <vector>
 
+// Offline stub for compilers (e.g. GCC) that keep out-of-line references from
+// resolve_prefill_chunk(nullptr, ...) when hrx_hal_runtime.c is not linked.
+extern "C" int hrx_hal_query_vram_info(hrx_hal_runtime_t* /*rt*/,
+                                       uint64_t* out_total, uint64_t* out_avail,
+                                       char* /*err_buf*/, size_t /*err_cap*/) {
+  if (out_total) *out_total = 0;
+  if (out_avail) *out_avail = 0;
+  return -1;
+}
+
 namespace {
 
 static std::string ref_json_unescape(const std::string& src, size_t& i) {

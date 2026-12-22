@@ -493,7 +493,7 @@ def run_self_test() -> int:
 
     # 3. Manifest resolution (dict/list, relative paths, ngram auto/AUTO, models_dir fallback)
     with tempfile.TemporaryDirectory() as tmp:
-        td = Path(tmp)
+        td = Path(tmp).resolve()
         models_dir = td / "models"
         models_dir.mkdir()
         m1 = td / "alpha-00001-of-00002.gguf"
@@ -509,7 +509,7 @@ def run_self_test() -> int:
         loaded_dict = load_manifest(str(mf_dict), str(models_dir))
         assert len(loaded_dict) == 1
         assert loaded_dict[0]["name"] == "alpha"
-        assert Path(loaded_dict[0]["model"]) == m1
+        assert Path(loaded_dict[0]["model"]).resolve() == m1
         assert loaded_dict[0]["ngram"] == "auto"
         assert loaded_dict[0]["rs_t1"] is None and loaded_dict[0]["rs_mtp3"] is None
 
@@ -521,7 +521,7 @@ def run_self_test() -> int:
         loaded_list = load_manifest(str(mf_list), str(models_dir))
         assert len(loaded_list) == 1
         assert loaded_list[0]["name"] == "beta"
-        assert Path(loaded_list[0]["model"]) == m2
+        assert Path(loaded_list[0]["model"]).resolve() == m2
         assert loaded_list[0]["ngram"] == "auto"
         assert loaded_list[0]["rs_t1"] == 120.5
         assert loaded_list[0]["expected_argmax"] == 7
