@@ -588,6 +588,19 @@ static void test_dflash2_selector_and_accept() {
     assert(std::string(DenseTransformerEngine::select_pf_wmma_i8_suffix(t, 2048, 10240, 16, true)) == "_16x16");
   }
   assert(std::string(DenseTransformerEngine::select_pf_wmma_i8_suffix(8, 2016, 10240, 512, true)) == "_128x64"); // odd bpr32=63
+  // Fine-grained per-tensor VRAM/GTT planner (attention first, smallest FFN tail packing)
+  {
+    std::vector<uint64_t> sz = {32, 8, 8, 24, 16, 100, 100, 60};
+    std::vector<uint8_t> is_attn = {1, 1, 1, 1, 1, 0, 0, 0};
+    auto p_all = strata::dt::plan_tensor_vram_gtt(sz, is_attn, 1000);
+    for (bool b : p_all) assert(b);
+    auto p_zero = strata::dt::plan_tensor_vram_gtt(sz, is_attn, 0);
+    for (bool b : p_zero) assert(!b);
+    // avail=160: all 5 attn (88) fit, plus smallest FFN (60 -> total 148); two 100s spill to GTT
+    auto p_mid = strata::dt::plan_tensor_vram_gtt(sz, is_attn, 160);
+    assert(p_mid[0] && p_mid[1] && p_mid[2] && p_mid[3] && p_mid[4]);
+    assert(!p_mid[5] && !p_mid[6] && p_mid[7]);
+  }
   std::printf("[PASS] test_dflash2_selector_and_accept\n");
 }
 

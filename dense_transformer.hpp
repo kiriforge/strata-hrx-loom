@@ -127,6 +127,31 @@ inline uint64_t estimate_pf_workspace_bytes(const uint32_t n_embd, const uint32_
   return est;
 }
 
+// Plan per-tensor VRAM vs GTT placement for a layer that does not fit completely in VRAM.
+// Priority: attention matrices first (smaller, latency-sensitive), then remaining matrices
+// in ascending byte size to pack leftover VRAM with minimal tail waste.
+inline std::vector<bool> plan_tensor_vram_gtt(const std::vector<uint64_t>& sizes,
+                                              const std::vector<uint8_t>& is_attn,
+                                              uint64_t avail_vram_bytes) {
+  std::vector<bool> put_vram(sizes.size(), false);
+  std::vector<size_t> order(sizes.size());
+  for (size_t i = 0; i < sizes.size(); ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    bool aa = (a < is_attn.size() && is_attn[a] != 0);
+    bool ab = (b < is_attn.size() && is_attn[b] != 0);
+    if (aa != ab) return aa;
+    return sizes[a] < sizes[b];
+  });
+  uint64_t rem = avail_vram_bytes;
+  for (size_t idx : order) {
+    if (sizes[idx] <= rem) {
+      put_vram[idx] = true;
+      rem -= sizes[idx];
+    }
+  }
+  return put_vram;
+}
+
 inline int dt_fseek64(FILE* fp, int64_t off, int origin) {
 #ifdef _WIN32
   return _fseeki64(fp, off, origin);
@@ -891,7 +916,10 @@ struct DenseTransformerEngine {
   uint64_t offloaded_staging_bytes = 0;
   int n_layers_vram = 0;
   int n_layers_gtt = 0;
+  int n_layers_partial_gtt = 0;
   int n_layers_staging = 0;
+  int n_tensors_vram = 0;
+  int n_tensors_gtt = 0;
   double total_jit_ms = 0.0;
   double total_upload_ms = 0.0;
   int jit_count = 0;
@@ -1684,6 +1712,7 @@ struct DenseTransformerEngine {
           upload_tensor_to_buf(tu, lw.wu, chunk);
           upload_tensor_to_buf(td, lw.wd, chunk);
           n_layers_vram++;
+          n_tensors_vram += tgate ? 8 : 7;
           continue;
         }
         drop_layer_mats(lw, l, true);
@@ -1692,29 +1721,73 @@ struct DenseTransformerEngine {
 
       bool try_gtt = (offload_policy == "auto" || offload_policy == "gtt");
       if (try_gtt) {
-        lw.wq = alloc_gtt((size_t)tq.nbytes);
-        lw.wk = lw.wq ? alloc_gtt((size_t)tk.nbytes) : nullptr;
-        lw.wv = lw.wk ? alloc_gtt((size_t)tv.nbytes) : nullptr;
-        lw.wo = lw.wv ? alloc_gtt((size_t)to.nbytes) : nullptr;
-        lw.wgate = (lw.wo && tgate) ? alloc_gtt((size_t)tgate->nbytes) : nullptr;
-        bool gate_ok = !tgate || (lw.wgate != nullptr);
-        lw.wg = (lw.wo && gate_ok) ? alloc_gtt((size_t)tg.nbytes) : nullptr;
-        lw.wu = lw.wg ? alloc_gtt((size_t)tu.nbytes) : nullptr;
-        lw.wd = lw.wu ? alloc_gtt((size_t)td.nbytes) : nullptr;
-        if (lw.wq && lw.wk && lw.wv && lw.wo && gate_ok && lw.wg && lw.wu && lw.wd) {
-          lw.loc = LOC_GTT;
-          upload_tensor_to_buf(tq, lw.wq, chunk);
-          upload_tensor_to_buf(tk, lw.wk, chunk);
-          upload_tensor_to_buf(tv, lw.wv, chunk);
-          upload_tensor_to_buf(to, lw.wo, chunk);
-          if (tgate) upload_tensor_to_buf(*tgate, lw.wgate, chunk);
-          upload_tensor_to_buf(tg, lw.wg, chunk);
-          upload_tensor_to_buf(tu, lw.wu, chunk);
-          upload_tensor_to_buf(td, lw.wd, chunk);
-          n_layers_gtt++;
+        // Fine-grained per-tensor VRAM/GTT placement to eliminate tail VRAM waste.
+        struct MatSlot {
+          const DenseTensorDesc* desc;
+          hrx_hal_buffer_t** dst;
+          uint8_t is_attn;
+        };
+        std::vector<MatSlot> slots = {
+            {&tq, &lw.wq, 1}, {&tk, &lw.wk, 1}, {&tv, &lw.wv, 1}, {&to, &lw.wo, 1},
+        };
+        if (tgate) slots.push_back({tgate, &lw.wgate, 1});
+        slots.push_back({&tg, &lw.wg, 0});
+        slots.push_back({&tu, &lw.wu, 0});
+        slots.push_back({&td, &lw.wd, 0});
+
+        std::vector<uint64_t> m_sizes(slots.size());
+        std::vector<uint8_t> m_attn(slots.size());
+        for (size_t i = 0; i < slots.size(); ++i) {
+          m_sizes[i] = slots[i].desc->nbytes;
+          m_attn[i] = slots[i].is_attn;
+        }
+        uint64_t used = resident_vram_bytes + stg_reserve_bytes;
+        uint64_t avail_for_layer = (offload_policy == "auto" && vram_budget_bytes > used)
+                                       ? (vram_budget_bytes - used)
+                                       : 0ULL;
+        std::vector<bool> want_vram = plan_tensor_vram_gtt(m_sizes, m_attn, avail_for_layer);
+        std::vector<bool> got_vram(slots.size(), false);
+        bool all_ok = true;
+        int l_vram = 0, l_gtt = 0;
+        for (size_t i = 0; i < slots.size(); ++i) {
+          hrx_hal_buffer_t* b = nullptr;
+          if (want_vram[i]) {
+            b = alloc_vram((size_t)m_sizes[i], false, /*allow_fail=*/true);
+            if (b) {
+              got_vram[i] = true;
+              l_vram++;
+            }
+          }
+          if (!b) {
+            b = alloc_gtt((size_t)m_sizes[i]);
+            if (b) {
+              got_vram[i] = false;
+              l_gtt++;
+            } else {
+              all_ok = false;
+              break;
+            }
+          }
+          *(slots[i].dst) = b;
+        }
+        if (all_ok) {
+          lw.loc = (l_gtt == 0) ? LOC_VRAM : LOC_GTT;
+          for (size_t i = 0; i < slots.size(); ++i) {
+            upload_tensor_to_buf(*slots[i].desc, *(slots[i].dst), chunk);
+          }
+          if (l_gtt == 0) {
+            n_layers_vram++;
+          } else {
+            n_layers_gtt++;
+            if (l_vram > 0) n_layers_partial_gtt++;
+          }
+          n_tensors_vram += l_vram;
+          n_tensors_gtt += l_gtt;
           continue;
         }
-        drop_layer_mats(lw, l, false);
+        for (size_t i = 0; i < slots.size(); ++i) {
+          drop_buf(*(slots[i].dst), (size_t)m_sizes[i], got_vram[i]);
+        }
       }
 
       // Fallback: host RAM + 1-layer reusable DMA staging
@@ -1779,14 +1852,17 @@ struct DenseTransformerEngine {
     total_upload_ms = now_ms() - t0;
     std::fprintf(log_fp,
                  "[VRAM] arch=%s budget=%.3f GiB, vram_resident=%.3f GiB, offloaded=%.3f GiB "
-                 "(gtt=%.3f GiB [%d layers], staging=%.3f GiB [%d layers], vram_layers=%d/%u, tied=%s)\n",
+                 "(gtt=%.3f GiB [%d layers, partial=%d], staging=%.3f GiB [%d layers], "
+                 "vram_layers=%d/%u, tensors=%d/%d vram, tied=%s)\n",
                  cfg.arch.c_str(),
                  vram_budget_bytes / (1024.0 * 1024.0 * 1024.0),
                  resident_vram_bytes / (1024.0 * 1024.0 * 1024.0),
                  (offloaded_gtt_bytes + offloaded_staging_bytes) / (1024.0 * 1024.0 * 1024.0),
-                 offloaded_gtt_bytes / (1024.0 * 1024.0 * 1024.0), n_layers_gtt,
+                 offloaded_gtt_bytes / (1024.0 * 1024.0 * 1024.0), n_layers_gtt, n_layers_partial_gtt,
                  offloaded_staging_bytes / (1024.0 * 1024.0 * 1024.0), n_layers_staging,
-                 n_layers_vram, cfg.n_layer, tied_output ? "YES" : "NO");
+                 n_layers_vram, cfg.n_layer,
+                 n_tensors_vram, n_tensors_vram + n_tensors_gtt,
+                 tied_output ? "YES" : "NO");
   }
 
   static double now_ms() {

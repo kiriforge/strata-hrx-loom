@@ -1287,8 +1287,26 @@ struct Engine {
   // Per-layer recurrent states
   hrx_hal_buffer_t* b_gdn_state[40] = {};      // [32, 128, 128] f32
   hrx_hal_buffer_t* b_gdn_conv_st[40] = {};    // [8192, 3] f32
-  hrx_hal_buffer_t* b_qsa_kcache[40] = {};     // [2048, 2, 256] f32
-  hrx_hal_buffer_t* b_qsa_vcache[40] = {};     // [2048, 2, 256] f32
+  hrx_hal_buffer_t* b_qsa_kcache[40] = {};     // [max_seq, 2, 256] (kv_type)
+  hrx_hal_buffer_t* b_qsa_vcache[40] = {};     // [max_seq, 2, 256] (kv_type)
+  strata::dt::KvType kv_type = strata::dt::KV_F32;
+  strata::dt::KvOffloadMode kv_offload_mode = strata::dt::KV_OFFLOAD_AUTO;
+  size_t qsa_kv_half_bytes = 0;
+  uint64_t qsa_kv_vram_bytes = 0;
+  uint64_t qsa_kv_gtt_bytes = 0;
+  int qsa_kv_layers_vram = 0;
+  int qsa_kv_layers_gtt = 0;
+
+  const char* qsa_kv_suf() const {
+    if (kv_type == strata::dt::KV_F16) return "_f16kv";
+    if (kv_type == strata::dt::KV_Q8_0) return "_q8kv";
+    return "";
+  }
+  const char* qsa_kv_suf_f32() const {
+    if (kv_type == strata::dt::KV_F16) return "_f16kv";
+    if (kv_type == strata::dt::KV_Q8_0) return "_q8kv";
+    return "_f32";
+  }
 
   std::unordered_map<hrx_hal_kernel_t*, std::string> kernel_sym;
   // Dispatch list storage (buffers arrays must stay alive)
@@ -1754,10 +1772,7 @@ struct Engine {
     b_out_id = alloc_buf(4, false);
 
     for (int l = 0; l < 40; ++l) {
-      if (l % 4 == 3) {
-        b_qsa_kcache[l] = alloc_buf((size_t)max_seq * 2 * 256 * 4, false);
-        b_qsa_vcache[l] = alloc_buf((size_t)max_seq * 2 * 256 * 4, false);
-      } else {
+      if (l % 4 != 3) {
         b_gdn_state[l] = alloc_buf((size_t)32 * 128 * 128 * 4, true);
         b_gdn_conv_st[l] = alloc_buf((size_t)8192 * 3 * 4, true);
       }
@@ -1766,8 +1781,9 @@ struct Engine {
 
   void reset_states() {
     zero_buf(b_ple_hist, 8192 * 9 * 4);
-    if (b_qsa_kcache_40) zero_buf(b_qsa_kcache_40, (size_t)max_seq * 2 * 256 * 4);
-    if (b_qsa_vcache_40) zero_buf(b_qsa_vcache_40, (size_t)max_seq * 2 * 256 * 4);
+    size_t kv_zbytes = (qsa_kv_half_bytes > 0) ? qsa_kv_half_bytes : ((size_t)max_seq * 2 * 256 * 4);
+    if (b_qsa_kcache_40) zero_buf(b_qsa_kcache_40, kv_zbytes);
+    if (b_qsa_vcache_40) zero_buf(b_qsa_vcache_40, kv_zbytes);
     for (int l = 0; l < 40; ++l) {
       if (l % 4 != 3) {
         zero_buf(b_gdn_state[l], (size_t)32 * 128 * 128 * 4);
@@ -1874,10 +1890,86 @@ struct Engine {
       loaded_bytes += ti.nbytes;
     }
 
-    // Pass 2: Place routed MoE experts per layer (VRAM -> GTT spill -> 8-expert DMA staging).
-    uint64_t mtp_kv_reserve = (load_mtp && use_mtp3) ? ((uint64_t)max_seq * 2ULL * 256ULL * 4ULL * 2ULL) : 0ULL;
-    uint64_t max_stg_gu = 0, max_stg_dn = 0;
+    // Pass 1.5: Allocate Full-Attention (QSA) KV caches (10 main layers + optional blk.40 MTP)
+    // BEFORE routed MoE experts so --kv-offload auto evicts KV to GTT before any MoE weights.
+    qsa_kv_half_bytes = (size_t)max_seq * 2ULL * strata::dt::kv_row_bytes(kv_type, 256);
+    std::vector<int> qsa_layers;
+    for (int l = 0; l < 40; ++l) {
+      if (l % 4 == 3) qsa_layers.push_back(l);
+    }
+    bool need_mtp_kv = (load_mtp && use_mtp3);
+    if (need_mtp_kv) qsa_layers.push_back(40);
+    uint64_t all_moe_bytes = 0;
     int max_l = load_mtp ? 41 : 40;
+    for (int l = 0; l < max_l; ++l) {
+      std::string pfx = "blk." + std::to_string(l) + ".";
+      auto ig = wmeta.find(pfx + "ffn_gate_exps.weight");
+      auto iu = wmeta.find(pfx + "ffn_up_exps.weight");
+      auto id = wmeta.find(pfx + "ffn_down_exps.weight");
+      if (ig != wmeta.end() && iu != wmeta.end() && id != wmeta.end()) {
+        all_moe_bytes += ig->second.nbytes + iu->second.nbytes + id->second.nbytes;
+      }
+    }
+    uint64_t total_kv_bytes = (uint64_t)qsa_layers.size() * (uint64_t)qsa_kv_half_bytes * 2ULL;
+    std::unordered_map<int, bool> qsa_to_gtt;
+    for (int ql : qsa_layers) qsa_to_gtt[ql] = (kv_offload_mode == strata::dt::KV_OFFLOAD_GTT);
+    if (kv_offload_mode == strata::dt::KV_OFFLOAD_AUTO && offload_policy != "none" && vram_budget_bytes > 0) {
+      uint64_t needed = (uint64_t)total_vram_bytes + all_moe_bytes + total_kv_bytes;
+      if (needed > vram_budget_bytes) {
+        uint64_t deficit = needed - vram_budget_bytes;
+        uint64_t saved = 0;
+        for (int i = (int)qsa_layers.size() - 1; i >= 0 && saved < deficit; --i) {
+          qsa_to_gtt[qsa_layers[(size_t)i]] = true;
+          saved += (uint64_t)qsa_kv_half_bytes * 2ULL;
+        }
+      }
+    }
+    qsa_kv_vram_bytes = 0;
+    qsa_kv_gtt_bytes = 0;
+    qsa_kv_layers_vram = 0;
+    qsa_kv_layers_gtt = 0;
+    for (int ql : qsa_layers) {
+      hrx_hal_buffer_t* bk = nullptr;
+      hrx_hal_buffer_t* bv = nullptr;
+      bool placed_gtt = false;
+      if (qsa_to_gtt[ql]) {
+        bk = alloc_gtt_try(qsa_kv_half_bytes);
+        bv = bk ? alloc_gtt_try(qsa_kv_half_bytes) : nullptr;
+        if (bk && bv) {
+          placed_gtt = true;
+        } else {
+          drop_buf(bk, qsa_kv_half_bytes, false);
+          drop_buf(bv, qsa_kv_half_bytes, false);
+        }
+      }
+      if (!bk || !bv) {
+        bk = alloc_buf(qsa_kv_half_bytes, ql == 40);
+        bv = alloc_buf(qsa_kv_half_bytes, ql == 40);
+      }
+      if (ql == 40) {
+        b_qsa_kcache_40 = bk;
+        b_qsa_vcache_40 = bv;
+      } else {
+        b_qsa_kcache[ql] = bk;
+        b_qsa_vcache[ql] = bv;
+      }
+      if (placed_gtt) {
+        qsa_kv_gtt_bytes += (uint64_t)qsa_kv_half_bytes * 2ULL;
+        qsa_kv_layers_gtt++;
+      } else {
+        qsa_kv_vram_bytes += (uint64_t)qsa_kv_half_bytes * 2ULL;
+        qsa_kv_layers_vram++;
+      }
+    }
+    std::printf("[KV-Q4] type=%s offload=%s max_seq=%d vram_mib=%.1f gtt_mib=%.1f (vram_layers=%d gtt_layers=%d)\n",
+                strata::dt::kv_type_name(kv_type), strata::dt::kv_offload_name(kv_offload_mode), max_seq,
+                qsa_kv_vram_bytes / (1024.0 * 1024.0), qsa_kv_gtt_bytes / (1024.0 * 1024.0),
+                qsa_kv_layers_vram, qsa_kv_layers_gtt);
+
+    // Pass 2: Place routed MoE experts per layer (VRAM -> GTT spill -> 8-expert DMA staging).
+    // Note: blk.40 MTP KV is already allocated (VRAM or GTT) in Pass 1.5, so no double-reserve needed.
+    uint64_t mtp_kv_reserve = 0ULL;
+    uint64_t max_stg_gu = 0, max_stg_dn = 0;
     for (int l = 0; l < max_l; ++l) {
       std::string pfx = "blk." + std::to_string(l) + ".";
       auto ig = wmeta.find(pfx + "ffn_gate_exps.weight");
@@ -2057,17 +2149,17 @@ struct Engine {
         emit_dense_gemv(list, pfx + "attn_q.weight", b_mixed, b_q_full, b_q8_mixed, true);
         emit_dense_gemv(list, pfx + "attn_k.weight", b_mixed, b_k_raw, b_q8_mixed, true);
         emit_dense_gemv(list, pfx + "attn_v.weight", b_mixed, b_v_raw, b_q8_mixed, true);
-        auto* k_qsa_prep = get_kernel("qwen4_layer_ops.loom", "", "qsa_prep_rope_kv_f32");
+        auto* k_qsa_prep = get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32());
         push(list, k_qsa_prep, {b_q_full, b_k_raw, b_v_raw,
                                 weights.at(pfx + "attn_q_norm.weight"),
                                 weights.at(pfx + "attn_k_norm.weight"),
                                 b_cos_sin, b_pos, b_q_rot, b_qsa_kcache[l], b_qsa_vcache[l]});
         if (use_fuse_v2) {
-          auto* k_qsa_attn_q8 = get_kernel("qwen4_layer_ops_fast.loom", "", "qsa_decode_attn_gate_q8_1_f32");
+          auto* k_qsa_attn_q8 = get_kernel("qwen4_layer_ops_fast.loom", "", std::string("qsa_decode_attn_gate_q8_1") + qsa_kv_suf_f32());
           push(list, k_qsa_attn_q8, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y, b_q8_4096});
           emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, true);
         } else {
-          auto* k_qsa_attn = get_kernel("qwen4_layer_ops.loom", "", "qsa_decode_attn_gate_f32");
+          auto* k_qsa_attn = get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32());
           push(list, k_qsa_attn, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y});
           emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, false);
         }
@@ -2203,12 +2295,12 @@ struct Engine {
       emit_dense_gemv(list, pfx + "attn_q.weight", b_mixed, b_q_full, b_q8_mixed);
       emit_dense_gemv(list, pfx + "attn_k.weight", b_mixed, b_k_raw);
       emit_dense_gemv(list, pfx + "attn_v.weight", b_mixed, b_v_raw);
-      auto* k_qsa_prep = get_kernel("qwen4_layer_ops.loom", "", "qsa_prep_rope_kv_f32");
+      auto* k_qsa_prep = get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32());
       push(list, k_qsa_prep, {b_q_full, b_k_raw, b_v_raw,
                               weights.at(pfx + "attn_q_norm.weight"),
                               weights.at(pfx + "attn_k_norm.weight"),
                               b_cos_sin, b_pos, b_q_rot, b_qsa_kcache[l], b_qsa_vcache[l]});
-      auto* k_qsa_attn = get_kernel("qwen4_layer_ops.loom", "", "qsa_decode_attn_gate_f32");
+      auto* k_qsa_attn = get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32());
       push(list, k_qsa_attn, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y});
       emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096);
     } else {
@@ -2391,8 +2483,8 @@ struct Engine {
       if (sym == "gdn_delta_tile4_f32" || sym == "gdn_delta_tile8_reg_f32") return {it.bufs[0], it.bufs[5]};
       if (sym == "gdn_out_norm_gate_f32") return {it.bufs[2]};
       if (sym == "gdn_out_norm_gate_q8_1_f32") return {it.bufs[2], it.bufs[3]};
-      if (sym == "qsa_prep_rope_kv_f32") return {it.bufs[7], it.bufs[8], it.bufs[9]};
-      if (sym == "qsa_decode_attn_gate_q8_1_f32") return {it.bufs[5], it.bufs[6]};
+      if (sym.rfind("qsa_prep_rope_kv", 0) == 0) return {it.bufs[7], it.bufs[8], it.bufs[9]};
+      if (sym.rfind("qsa_decode_attn_gate_q8_1", 0) == 0) return {it.bufs[5], it.bufs[6]};
       if (sym == "router_topk8_shexp_f32" || sym == "router_topk8_shexp_warp_f32") return {it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym == "argmax_stage1_f32") return {it.bufs[1], it.bufs[2]};
       if (sym == "hc_write_f32") return {it.bufs[0]};
@@ -2467,8 +2559,8 @@ struct Engine {
     b_draft_id = alloc_buf(4, false);
     b_emb_1 = alloc_buf(2048 * 4, false);
     b_R_mtp_h = alloc_buf(8192 * 4, true);
-    b_qsa_kcache_40 = alloc_buf((size_t)max_seq * 2 * 256 * 4, true);
-    b_qsa_vcache_40 = alloc_buf((size_t)max_seq * 2 * 256 * 4, true);
+    if (!b_qsa_kcache_40) b_qsa_kcache_40 = alloc_buf((qsa_kv_half_bytes > 0) ? qsa_kv_half_bytes : (size_t)max_seq * 2 * 256 * 4, true);
+    if (!b_qsa_vcache_40) b_qsa_vcache_40 = alloc_buf((qsa_kv_half_bytes > 0) ? qsa_kv_half_bytes : (size_t)max_seq * 2 * 256 * 4, true);
     b_R_t4 = alloc_buf(4 * 8192 * 4, true);
     b_xn_t4 = alloc_buf(4 * 8192 * 4, false);
     b_hc_v_t4 = alloc_buf(4 * 260 * 4, false);
@@ -2663,8 +2755,8 @@ struct Engine {
     auto* k_gdn_cl2_v = get_kernel("qwen4_layer_ops_t4.loom", "", "fused_gdn_conv_l2norm_verify_t4");
     auto* k_gdn_dv_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "gdn_delta_verify_t4_f32");
     auto* k_gdn_on_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "gdn_out_norm_gate_q8_1_t4");
-    auto* k_qsa_prep_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "qsa_prep_rope_kv_t4");
-    auto* k_qsa_attn_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "qsa_decode_attn_gate_q8_1_t4");
+    auto* k_qsa_prep_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", std::string("qsa_prep_rope_kv_t4") + qsa_kv_suf());
+    auto* k_qsa_attn_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", std::string("qsa_decode_attn_gate_q8_1_t4") + qsa_kv_suf());
     auto* k_swiglu512_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "swiglu_t4_512");
     auto* k_scale2048_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "scale_vec2048_t4");
     auto* k_copy_r = get_kernel("qwen4_layer_ops_t4.loom", "", "copy_R_f32");
@@ -2826,10 +2918,10 @@ struct Engine {
     emit_dense_gemv(draft_items, p40 + "attn_q.weight", b_mixed, b_q_full, b_q8_mixed, false);
     emit_dense_gemv(draft_items, p40 + "attn_k.weight", b_mixed, b_k_raw, b_q8_mixed, true);
     emit_dense_gemv(draft_items, p40 + "attn_v.weight", b_mixed, b_v_raw, b_q8_mixed, true);
-    push(draft_items, get_kernel("qwen4_layer_ops.loom", "", "qsa_prep_rope_kv_f32"),
+    push(draft_items, get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32()),
          {b_q_full, b_k_raw, b_v_raw, weights.at(p40 + "attn_q_norm.weight"), weights.at(p40 + "attn_k_norm.weight"),
           b_cos_sin, b_pos, b_q_rot, b_qsa_kcache_40, b_qsa_vcache_40});
-    push(draft_items, get_kernel("qwen4_layer_ops.loom", "", "qsa_decode_attn_gate_f32"),
+    push(draft_items, get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32()),
          {b_q_rot, b_q_full, b_qsa_kcache_40, b_qsa_vcache_40, b_pos, b_qsa_y});
     emit_dense_gemv(draft_items, p40 + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, false);
     push(draft_items, k_hcw, {b_R, b_block_out, b_hc_inj});
@@ -3191,8 +3283,8 @@ struct Engine {
       if (sym == "pq_gdn_qk_l2norm") return {it.bufs[0]};
       if (sym == "pq_gdn_chunk_scan" || sym == "wmma_gdn_chunk_scan_gfx12") return {it.bufs[0], it.bufs[5]};
       if (sym == "pq_gdn_out_norm_gate_q8_1") return {it.bufs[2], it.bufs[3]};
-      if (sym == "pq_qsa_prep_rope_kv") return {it.bufs[6], it.bufs[7], it.bufs[8]};
-      if (sym == "pq_qsa_prefill_causal_q8_1") return {it.bufs[4], it.bufs[5]};
+      if (sym.rfind("pq_qsa_prep_rope_kv", 0) == 0) return {it.bufs[6], it.bufs[7], it.bufs[8]};
+      if (sym.rfind("pq_qsa_prefill_causal_q8_1", 0) == 0) return {it.bufs[4], it.bufs[5]};
       if (sym == "pq_router_topk8_shexp") return {it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym == "pq_moe_group_tokens") return {it.bufs[2], it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym == "pq_moe_group_hist") return {it.bufs[1]};
@@ -3202,7 +3294,7 @@ struct Engine {
       if (sym == "pq_shared_down_q8_f32_direct_batch") return {it.bufs[2]};
       if (sym == "pq_f32_to_f16_batch" || sym == "wmma_f32_to_f16_batch") return {it.bufs[1]};
       if (sym == "pq_gdn_out_norm_gate_f16") return {it.bufs[2], it.bufs[3]};
-      if (sym == "pq_qsa_prefill_causal_f16" || sym == "wmma_fa2_qsa_causal_f16") return {it.bufs[4]};
+      if (sym.rfind("pq_qsa_prefill_causal_f16", 0) == 0 || sym == "wmma_fa2_qsa_causal_f16") return {it.bufs[4]};
       if (sym == "pq_hc_rmsnorm_f16") return {it.bufs[2], it.bufs[3]};
       if (sym == "pq_fused_hc_write_rmsnorm_f16") return {it.bufs[0], it.bufs[4], it.bufs[5]};
       if (sym == "pq_hc_down_silu_split_f16") return {it.bufs[1], it.bufs[2]};
@@ -3214,7 +3306,7 @@ struct Engine {
       }
       if (sym == "pq_mtp_eh_norm_per_hc") return {it.bufs[5], it.bufs[6]};
       if (sym == "pq_mtp_eh_proj_per_hc_q4_k") return {it.bufs[3]};
-      if (sym == "pq_qsa_kv_only_rope_write") return {it.bufs[4], it.bufs[5]};
+      if (sym.rfind("pq_qsa_kv_only_rope_write", 0) == 0) return {it.bufs[4], it.bufs[5]};
       if (sym == "pq_moe_reduce_add_shared") return {it.bufs[5]};
       if (sym == "pq_moe_add_shared") return {it.bufs[0]};
       if (sym == "pf_quantize_f32_to_q8_1_batch") return {it.bufs[1]};
@@ -3345,11 +3437,11 @@ struct Engine {
     auto* k_gdn_scan = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_chunk_scan");
     auto* k_gdn_on_q8 = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_out_norm_gate_q8_1");
     auto* k_gdn_on_f16 = use_pf_wmma ? get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_out_norm_gate_f16") : nullptr;
-    auto* k_qsa_prep = get_kernel("prefill_qwen4_ops.loom", pq, "pq_qsa_prep_rope_kv");
-    auto* k_qsa_attn = get_kernel("prefill_qwen4_ops.loom", pq, "pq_qsa_prefill_causal_q8_1");
+    auto* k_qsa_prep = get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_prep_rope_kv") + qsa_kv_suf());
+    auto* k_qsa_attn = get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_prefill_causal_q8_1") + qsa_kv_suf());
     hrx_hal_kernel_t* k_qsa_attn_f16 = nullptr;
     if (use_pf_wmma) {
-      if (hrx_hal_runtime_is_gfx12(rt) != 0) {
+      if (kv_type == strata::dt::KV_F32 && hrx_hal_runtime_is_gfx12(rt) != 0) {
         std::ostringstream wa_qsa;
         wa_qsa << "config.def @wa.n_head = 16 : index\n"
                << "config.def @wa.n_kv = 2 : index\n"
@@ -3358,7 +3450,7 @@ struct Engine {
                << "config.def @wa.max_m = " << pf_max_m << " : index\n";
         k_qsa_attn_f16 = get_kernel("prefill_wmma_attn_gfx12.loom", wa_qsa.str(), "wmma_fa2_qsa_causal_f16");
       } else {
-        k_qsa_attn_f16 = get_kernel("prefill_qwen4_ops.loom", pq, "pq_qsa_prefill_causal_f16");
+        k_qsa_attn_f16 = get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_prefill_causal_f16") + qsa_kv_suf());
       }
     }
     auto* k_f2h_2048 = use_pf_wmma ? get_kernel("prefill_qwen4_ops.loom", pq_f2048, "pq_f32_to_f16_batch") : nullptr;
@@ -3546,7 +3638,7 @@ struct Engine {
       }
       emit_pf_q4_gemm(pf_mtp_kv_items, p40 + "attn_k.weight", pf_mixed, pf_k_raw, pf_q8_mixed, true, pf_mixed_f16, use_pf_wmma);
       emit_pf_q4_gemm(pf_mtp_kv_items, p40 + "attn_v.weight", pf_mixed, pf_v_raw, pf_q8_mixed, true, pf_mixed_f16, use_pf_wmma);
-      push(pf_mtp_kv_items, get_kernel("prefill_qwen4_ops.loom", pq, "pq_qsa_kv_only_rope_write"),
+      push(pf_mtp_kv_items, get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_kv_only_rope_write") + qsa_kv_suf()),
            {pf_k_raw, pf_v_raw, weights.at(p40 + "attn_k_norm.weight"), b_cos_sin,
             b_qsa_kcache_40, b_qsa_vcache_40, pf_meta});
       push(pf_mtp_kv_items, get_kernel("prefill_qwen4_ops.loom", pq, "pq_extract_last_R"),
@@ -4447,13 +4539,19 @@ static int run_dense_transformer(GgufFile& model,
     eng.use_pf_wmma = resolve_use_pf_wmma(rt, prefill_wmma_mode, log_fp);
     int def_dt_chunk = (eng.use_pf_wmma && !is_dt_offloaded) ? 512 : 128;
     eng.prefill_chunk = strata::dt::resolve_prefill_chunk(rt, prefill_chunk_req, def_dt_chunk, is_dt_offloaded);
-    if (prefill_wmma_mode == "auto" && eng.use_pf_wmma && dt_offloaded >= 8 && eng.prefill_chunk <= 64) {
+    bool keep_wmma_for_dflash = (want_dflash && bench_pp == 0 && hrx_hal_runtime_is_gfx12(rt) != 0);
+    if (!keep_wmma_for_dflash &&
+        prefill_wmma_mode == "auto" && eng.use_pf_wmma && dt_offloaded >= 8 && eng.prefill_chunk <= 64) {
       if (log_fp) {
         std::fprintf(log_fp,
                      "[PREFILL] GTT/staging offload %d layers (>=8) with chunk=%d (<=64); selecting DP4A batch over WMMA for higher throughput.\n",
                      dt_offloaded, eng.prefill_chunk);
       }
       eng.use_pf_wmma = false;
+    } else if (keep_wmma_for_dflash && eng.use_pf_wmma && dt_offloaded >= 8 && log_fp) {
+      std::fprintf(log_fp,
+                   "[DFLASH2] keeping gfx12 WMMA prefill ON despite %d offloaded layers (chunk=%d) to amortize GTT reads across M=16 verify.\n",
+                   dt_offloaded, eng.prefill_chunk);
     }
     if (eng.kv_type == strata::dt::KV_F32 && !eng.use_pf_wmma && eng.kv_swa_ring_cap > 0) {
       std::fprintf(stderr,
@@ -5248,7 +5346,7 @@ int main(int argc, char** argv) {
           "  --prompt-ids <i,j,...>  Comma-separated input token IDs\n"
           "  --serve-stdio           Keep model resident in VRAM and serve JSON-lines requests on stdin/stdout\n"
           "  --max-tokens <N>        Maximum generated tokens (default: 32)\n"
-          "  --max-seq <N>           KV cache / RoPE capacity (default: 4096, range: 256..32768, env: STRATA_HRX_MAX_SEQ)\n"
+          "  --max-seq <N>           KV cache / RoPE capacity (default: 4096, range: 256..65536, env: STRATA_HRX_MAX_SEQ)\n"
           "  --prefill-chunk <N>     Batch prefill chunk size (0=auto, 1=legacy T=1 seq, env: STRATA_HRX_PREFILL_CHUNK)\n"
           "  --prefill-wmma <mode>   RDNA4 WMMA prefill mode: auto|on|off (default: auto, env: STRATA_HRX_PREFILL_WMMA)\n"
           "  --bench-pp <N>          Run pure prefill benchmark on N tokens (1 cold + warm median) and print [BENCH-PP]\n"
@@ -5333,8 +5431,8 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (max_seq < 256 || max_seq > 32768) {
-    std::fprintf(stderr, "FATAL --max-seq must be in range 256..32768 (got %d)\n", max_seq);
+  if (max_seq < 256 || max_seq > 65536) {
+    std::fprintf(stderr, "FATAL --max-seq must be in range 256..65536 (got %d)\n", max_seq);
     return 1;
   }
   if (model_path.empty()) {
@@ -5567,6 +5665,22 @@ int main(int argc, char** argv) {
   }
 
   // Query free VRAM BEFORE allocating LUTs, GDN states, and KV caches so total_vram_bytes isn't double-subtracted.
+  if (!kv_type_str.empty()) {
+    strata::dt::KvType kvt = strata::dt::KV_F32;
+    if (!strata::dt::parse_kv_type(kv_type_str, kvt)) {
+      std::fprintf(stderr, "FATAL invalid --kv-type '%s' (expected f32|f16|q8_0)\n", kv_type_str.c_str());
+      return 1;
+    }
+    eng.kv_type = kvt;
+  }
+  if (!kv_offload_str.empty()) {
+    strata::dt::KvOffloadMode kvm = strata::dt::KV_OFFLOAD_AUTO;
+    if (!strata::dt::parse_kv_offload_mode(kv_offload_str, kvm)) {
+      std::fprintf(stderr, "FATAL invalid --kv-offload '%s' (expected auto|vram|gtt)\n", kv_offload_str.c_str());
+      return 1;
+    }
+    eng.kv_offload_mode = kvm;
+  }
   eng.offload_policy = offload_policy;
   if (offload_policy != "none") {
     eng.vram_budget_bytes = resolve_vram_budget_bytes(eng.rt, vram_budget_mb, log_fp);
