@@ -1566,6 +1566,66 @@ static void test_qwen3moe_config_and_router_topk() {
   std::printf("[PASS] test_qwen3moe_config_and_router_topk\n");
 }
 
+static void test_gpt_oss_config_router_and_swiglu_oai() {
+  assert(strata::dt::is_dense_arch("gpt-oss"));
+  strata::dt::DenseConfig cfg;
+  cfg.arch = "gpt-oss";
+  cfg.n_layer = 4;
+  cfg.n_embd = 256;
+  cfg.n_head = 4;
+  cfg.n_head_kv = 2;
+  cfg.head_dim = 64;
+  cfg.swa_window = 128;
+  cfg.n_expert = 8;
+  cfg.n_expert_used = 2;
+  cfg.n_ff_exp = 128;
+  assert(cfg.is_gpt_oss());
+  assert(cfg.is_moe());
+  assert(cfg.use_rope_neox());
+  assert(cfg.layer_rope_mode(0) == 1);
+  assert(cfg.softmax_after_topk());
+  assert(cfg.use_swiglu_oai());
+  // Alternating SWA: even layers SWA (window=128), odd layers global (window=0)
+  assert(!cfg.layer_is_global(0) && cfg.layer_swa_window(0) == 128);
+  assert(cfg.layer_is_global(1) && cfg.layer_swa_window(1) == 0);
+  assert(!cfg.layer_is_global(2) && cfg.layer_swa_window(2) == 128);
+  assert(cfg.layer_is_global(3) && cfg.layer_swa_window(3) == 0);
+
+  // Router with bias + softmax-after-top-k (dim=4, n_exp=4, k_used=2)
+  const float x[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+  const float w[4 * 4] = {
+      0.5f, 0.0f, 0.0f, 0.0f,  // e0 dot=0.5
+      1.0f, 0.0f, 0.0f, 0.0f,  // e1 dot=1.0
+     -0.5f, 0.0f, 0.0f, 0.0f,  // e2 dot=-0.5
+      0.0f, 0.0f, 0.0f, 0.0f   // e3 dot=0.0
+  };
+  // Bias shifts e3 to 2.5 (rank 0) and e0 to 1.5 (rank 1)
+  const float b[4] = {1.0f, 0.0f, 0.0f, 2.5f};
+  std::vector<int32_t> ids;
+  std::vector<float> wts;
+  strata::dt::DenseConfig::compute_moe_router_topk_bias_ref(x, w, b, 4, 4, 2, true, true, ids, wts);
+  assert(ids.size() == 2 && wts.size() == 2);
+  assert(ids[0] == 3 && ids[1] == 0);
+  float wsum = wts[0] + wts[1];
+  assert(std::fabs(wsum - 1.0f) < 1e-5f);
+  // Softmax over top-k logits (2.5, 1.5) -> w0/w1 = exp(1.0)
+  assert(std::fabs((wts[0] / wts[1]) - std::exp(1.0f)) < 1e-5f);
+
+  // swiglu_oai reference math & clamping check
+  float y_mid = strata::dt::DenseConfig::swiglu_oai_ref(1.0f, 0.5f);
+  float exp_mid = (1.0f / (1.0f + std::exp(-1.702f))) * 1.5f;
+  assert(std::fabs(y_mid - exp_mid) < 1e-5f);
+  // Clamp g > 7.0 -> 7.0, u > 7.0 -> 7.0 (u+1 = 8.0), u < -7.0 -> -7.0 (u+1 = -6.0)
+  float y_hi = strata::dt::DenseConfig::swiglu_oai_ref(12.0f, 15.0f);
+  float exp_hi = 7.0f * (1.0f / (1.0f + std::exp(-1.702f * 7.0f))) * 8.0f;
+  assert(std::fabs(y_hi - exp_hi) < 1e-4f);
+  float y_lo = strata::dt::DenseConfig::swiglu_oai_ref(2.0f, -20.0f);
+  float exp_lo = 2.0f * (1.0f / (1.0f + std::exp(-1.702f * 2.0f))) * (-6.0f);
+  assert(std::fabs(y_lo - exp_lo) < 1e-4f);
+
+  std::printf("[PASS] test_gpt_oss_config_router_and_swiglu_oai\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1588,6 +1648,7 @@ int main() {
   test_gemma4_ple_math_and_config();
   test_dflash_zero_vram_steal_planner();
   test_qwen3moe_config_and_router_topk();
+  test_gpt_oss_config_router_and_swiglu_oai();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

@@ -313,7 +313,7 @@ def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
     n_head = cfg["n_head"]
     rms_eps = cfg["rms_eps"]
     is_gemma = arch == "gemma4"
-    neox = arch in ("gemma4", "phi3", "qwen2", "qwen3", "qwen3moe")
+    neox = arch in ("gemma4", "phi3", "qwen2", "qwen3", "qwen3moe", "gpt-oss")
     res_scale = cfg.get("residual_scale", 1.0)
     ple_dim = cfg.get("ple_dim", 0)
     swa_window = cfg.get("swa_window", 0)
@@ -323,6 +323,8 @@ def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
     def layer_is_global(l: int) -> bool:
         if l < len(swa_pattern):
             return swa_pattern[l] == 0
+        if arch == "gpt-oss" and swa_window > 0:
+            return (l % 2) == 1
         return True
 
     def layer_head_dim(l: int) -> int:
@@ -418,16 +420,28 @@ def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
             # Pre-attention norm (omitted on OLMo-2 Post-Norm-only)
             h = rms_norm(x, weights[pfx + "attn_norm.weight"], rms_eps) if (pfx + "attn_norm.weight") in weights else x
 
-            # Q projection
-            q = (weights[pfx + "attn_q.weight"] @ h).reshape(n_head, hd)
+            # Q projection (+ optional bias)
+            q_flat = weights[pfx + "attn_q.weight"] @ h
+            if (pfx + "attn_q.bias") in weights:
+                q_flat = q_flat + weights[pfx + "attn_q.bias"]
+            q = q_flat.reshape(n_head, hd)
 
             if donor >= 0:
                 k_hist = k_cache[donor]
                 v_hist = v_cache[donor]
             else:
-                k_raw = (weights[pfx + "attn_k.weight"] @ h).reshape(n_kv, hd)
+                k_flat = weights[pfx + "attn_k.weight"] @ h
+                if (pfx + "attn_k.bias") in weights:
+                    k_flat = k_flat + weights[pfx + "attn_k.bias"]
+                k_raw = k_flat.reshape(n_kv, hd)
                 k_eq_v = (pfx + "attn_v.weight") not in weights
-                v_raw = k_raw.copy() if k_eq_v else (weights[pfx + "attn_v.weight"] @ h).reshape(n_kv, hd)
+                if k_eq_v:
+                    v_raw = k_raw.copy()
+                else:
+                    v_flat = weights[pfx + "attn_v.weight"] @ h
+                    if (pfx + "attn_v.bias") in weights:
+                        v_flat = v_flat + weights[pfx + "attn_v.bias"]
+                    v_raw = v_flat.reshape(n_kv, hd)
                 if is_gemma:
                     v_raw = rms_norm(v_raw, None, rms_eps)  # parameter-free V-Norm
 
@@ -462,18 +476,28 @@ def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
             if not is_g and swa_window > 0:
                 start_t = max(0, pos - swa_window + 1)
             scale_a = attn_scale_global if (is_gemma or cfg.get("attention_scale", 0.0) > 0.0) else (1.0 / math.sqrt(float(hd)))
+            attn_sinks = weights.get(pfx + "attn_sinks.weight", None)
             attn_out = np.zeros((n_head, hd), dtype=np.float32)
             for h_i in range(n_head):
                 kv_i = h_i // group
                 ks = np.stack([k_hist[t][kv_i] for t in range(start_t, pos + 1)], axis=0)  # (T, hd)
                 vs = np.stack([v_hist[t][kv_i] for t in range(start_t, pos + 1)], axis=0)  # (T, hd)
                 scores = (ks @ q[h_i]) * np.float32(scale_a)
-                scores = scores - np.max(scores)
-                probs = np.exp(scores)
-                probs = probs / np.sum(probs)
+                if attn_sinks is not None:
+                    s_val = np.float32(attn_sinks[h_i])
+                    mx_s = max(float(np.max(scores)), float(s_val))
+                    exps = np.exp(scores - np.float32(mx_s))
+                    denom = float(np.sum(exps)) + math.exp(float(s_val) - mx_s)
+                    probs = exps / np.float32(denom)
+                else:
+                    scores = scores - np.max(scores)
+                    probs = np.exp(scores)
+                    probs = probs / np.sum(probs)
                 attn_out[h_i] = probs @ vs
 
             o_proj = weights[pfx + "attn_output.weight"] @ attn_out.reshape(-1)
+            if (pfx + "attn_output.bias") in weights:
+                o_proj = o_proj + weights[pfx + "attn_output.bias"]
             if (pfx + "post_attention_norm.weight") in weights:
                 o_proj = rms_norm(o_proj, weights[pfx + "post_attention_norm.weight"], rms_eps)
             x = x + np.float32(res_scale) * o_proj
@@ -483,31 +507,60 @@ def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
             if (pfx + "ffn_gate_exps.weight") in weights:
                 w_router = weights[pfx + "ffn_gate_inp.weight"]
                 r_logits = (w_router @ h_ff).astype(np.float32)
-                r_logits = r_logits - np.max(r_logits)
-                r_probs = np.exp(r_logits)
-                r_probs = (r_probs / np.sum(r_probs)).astype(np.float32)
+                if (pfx + "ffn_gate_inp.bias") in weights:
+                    r_logits = r_logits + weights[pfx + "ffn_gate_inp.bias"]
                 k_used = int(cfg["n_expert_used"])
-                # Deterministic greedy top-k with lower-index tie-break (matches @dm_router_topk_f32)
-                tmp = r_probs.copy()
-                top_ids = []
-                top_wts = []
-                for _ in range(k_used):
-                    bi = int(np.argmax(tmp))
-                    top_ids.append(bi)
-                    top_wts.append(float(tmp[bi]))
-                    tmp[bi] = -1.0e30
-                top_wts_arr = np.array(top_wts, dtype=np.float32)
-                if cfg.get("norm_top_k_prob", True) and float(np.sum(top_wts_arr)) > 0.0:
-                    top_wts_arr = top_wts_arr / np.sum(top_wts_arr)
+                if arch == "gpt-oss":
+                    tmp = r_logits.copy()
+                    top_ids = []
+                    top_vals = []
+                    for _ in range(k_used):
+                        bi = int(np.argmax(tmp))
+                        top_ids.append(bi)
+                        top_vals.append(float(tmp[bi]))
+                        tmp[bi] = -1.0e30
+                    tv = np.array(top_vals, dtype=np.float32)
+                    tv = np.exp(tv - np.max(tv))
+                    top_wts_arr = (tv / np.sum(tv)).astype(np.float32)
+                else:
+                    r_logits = r_logits - np.max(r_logits)
+                    r_probs = np.exp(r_logits)
+                    r_probs = (r_probs / np.sum(r_probs)).astype(np.float32)
+                    tmp = r_probs.copy()
+                    top_ids = []
+                    top_wts = []
+                    for _ in range(k_used):
+                        bi = int(np.argmax(tmp))
+                        top_ids.append(bi)
+                        top_wts.append(float(tmp[bi]))
+                        tmp[bi] = -1.0e30
+                    top_wts_arr = np.array(top_wts, dtype=np.float32)
+                    if cfg.get("norm_top_k_prob", True) and float(np.sum(top_wts_arr)) > 0.0:
+                        top_wts_arr = top_wts_arr / np.sum(top_wts_arr)
                 wg_exps = weights[pfx + "ffn_gate_exps.weight"]
                 wu_exps = weights[pfx + "ffn_up_exps.weight"]
                 wd_exps = weights[pfx + "ffn_down_exps.weight"]
+                bg_exps = weights.get(pfx + "ffn_gate_exps.bias", None)
+                bu_exps = weights.get(pfx + "ffn_up_exps.bias", None)
+                bd_exps = weights.get(pfx + "ffn_down_exps.bias", None)
                 ff_out = np.zeros(n_embd, dtype=np.float32)
                 for slot_k, eid in enumerate(top_ids):
                     g_e = wg_exps[eid] @ h_ff
                     u_e = wu_exps[eid] @ h_ff
-                    a_e = silu(g_e) * u_e
+                    if bg_exps is not None:
+                        g_e = g_e + bg_exps[eid]
+                    if bu_exps is not None:
+                        u_e = u_e + bu_exps[eid]
+                    if arch == "gpt-oss":
+                        gc = np.minimum(g_e, np.float32(7.0))
+                        uc = np.clip(u_e, np.float32(-7.0), np.float32(7.0))
+                        sig = np.float32(1.0) / (np.float32(1.0) + np.exp(np.float32(-1.702) * gc))
+                        a_e = gc * sig * (uc + np.float32(1.0))
+                    else:
+                        a_e = silu(g_e) * u_e
                     d_e = wd_exps[eid] @ a_e
+                    if bd_exps is not None:
+                        d_e = d_e + bd_exps[eid]
                     ff_out = ff_out + top_wts_arr[slot_k] * d_e
             else:
                 gate = weights[pfx + "ffn_gate.weight"] @ h_ff
@@ -843,6 +896,45 @@ def build_synth_model(name: str, seed: int) -> Tuple[dict, List[Tuple[str, int, 
         add_1d("output_norm.weight", n_embd)
         add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
 
+    elif name == "synth_gpt_oss":
+        arch, n_layer = "gpt-oss", 2
+        n_expert, n_expert_used, n_ff_exp = 8, 2, 128
+        swa_w = 2  # small SWA window so 4-token prompt + 1 decode exercises SWA eviction on even layer 0!
+        kv = _base_kv(arch, n_layer, n_embd, n_ff_exp, n_head, n_head_kv, head_dim, vocab, rms_eps, rope_base=150000.0)
+        kv.extend([
+            (f"{arch}.attention.sliding_window", GGUF_TYPE_UINT32, swa_w),
+            (f"{arch}.expert_count", GGUF_TYPE_UINT32, n_expert),
+            (f"{arch}.expert_used_count", GGUF_TYPE_UINT32, n_expert_used),
+            (f"{arch}.expert_feed_forward_length", GGUF_TYPE_UINT32, n_ff_exp),
+        ])
+        cfg = dict(arch=arch, n_layer=n_layer, n_embd=n_embd, n_ff=n_ff_exp, n_head=n_head,
+                   n_head_kv=n_head_kv, head_dim=head_dim, rms_eps=rms_eps, rope_freq_base=150000.0,
+                   swa_window=swa_w, n_expert=n_expert, n_expert_used=n_expert_used, n_ff_exp=n_ff_exp)
+        add_2d("token_embd.weight", GGML_Q8_0, vocab, n_embd, scale=0.2)
+        for l in range(n_layer):
+            p = f"blk.{l}."
+            add_1d(p + "attn_norm.weight", n_embd)
+            add_2d(p + "attn_q.weight", GGML_Q8_0, n_head * head_dim, n_embd)
+            add_1d(p + "attn_q.bias", n_head * head_dim, scale=0.05, bias=0.0)
+            add_2d(p + "attn_k.weight", GGML_Q8_0, n_head_kv * head_dim, n_embd)
+            add_1d(p + "attn_k.bias", n_head_kv * head_dim, scale=0.05, bias=0.0)
+            add_2d(p + "attn_v.weight", GGML_Q8_0, n_head_kv * head_dim, n_embd)
+            add_1d(p + "attn_v.bias", n_head_kv * head_dim, scale=0.05, bias=0.0)
+            add_1d(p + "attn_sinks.weight", n_head, scale=0.5, bias=0.2)
+            add_2d(p + "attn_output.weight", GGML_Q8_0, n_embd, n_head * head_dim)
+            add_1d(p + "attn_output.bias", n_embd, scale=0.05, bias=0.0)
+            add_1d(p + "ffn_norm.weight", n_embd)
+            add_2d(p + "ffn_gate_inp.weight", GGML_F32, n_expert, n_embd, scale=0.2)
+            add_1d(p + "ffn_gate_inp.bias", n_expert, scale=0.1, bias=0.0)
+            add_3d_exps(p + "ffn_gate_exps.weight", GGML_Q8_0, n_expert, n_ff_exp, n_embd)
+            add_2d(p + "ffn_gate_exps.bias", GGML_F32, n_expert, n_ff_exp, scale=0.05)
+            add_3d_exps(p + "ffn_up_exps.weight", GGML_Q8_0, n_expert, n_ff_exp, n_embd)
+            add_2d(p + "ffn_up_exps.bias", GGML_F32, n_expert, n_ff_exp, scale=0.05)
+            add_3d_exps(p + "ffn_down_exps.weight", GGML_Q4_0, n_expert, n_embd, n_ff_exp)
+            add_2d(p + "ffn_down_exps.bias", GGML_F32, n_expert, n_embd, scale=0.05)
+        add_1d("output_norm.weight", n_embd)
+        add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
+
     else:
         raise ValueError(f"Unknown synthetic model: {name}")
 
@@ -879,6 +971,7 @@ ALL_MODELS = [
     ("synth_olmo2", 106),
     ("synth_gemma4_ple", 109),
     ("synth_qwen3moe", 137),
+    ("synth_gpt_oss", 149),
 ]
 
 
