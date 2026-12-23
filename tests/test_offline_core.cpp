@@ -710,6 +710,84 @@ static void test_dflash_suffix_and_repack_r4() {
     assert(E::select_ffn_gu_q8_sym(12, 21, false, false, 6656, 6656, 19968, 19968, true) == nullptr); // type mismatch
     assert(E::select_ffn_gu_q8_sym(12, 12, false, false, 6656, 6656, 19968, 19968, false) == nullptr);
   }
+  // Round 9: RP_Q3_IQ2S (108 B) and RP_Q4_IQ3XXS (136 B) bit-exact round-trip + priority + selectors
+  {
+    // 1) RP_Q3_IQ2S (108 B / 256w)
+    constexpr size_t nblk = 8;
+    constexpr size_t cols = nblk * 256;
+    std::vector<uint8_t> raw(nblk * strata::repack::kIq2sSrcBlockBytes);
+    uint32_t rng = 0x51A2B3C4u;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      raw[i] = (uint8_t)(rng >> 24);
+    }
+    const uint16_t d_f16s[nblk] = {0x3C00u, 0x3800u, 0x3400u, 0x3E00u, 0x3000u, 0x3A00u, 0x3600u, 0x4000u};
+    for (size_t b = 0; b < nblk; ++b) {
+      std::memcpy(raw.data() + b * strata::repack::kIq2sSrcBlockBytes, &d_f16s[b], 2);
+    }
+    std::vector<uint8_t> rp;
+    assert(strata::repack::repack_iq2s_to_rp108_parallel(raw.data(), nblk, rp, 2));
+    assert(rp.size() == nblk * sizeof(strata::repack::RepackIq2sBlock));
+    assert(sizeof(strata::repack::RepackIq2sBlock) == 108);
+    std::vector<float> ref(cols, 0.0f), got(cols, 0.0f);
+    assert(strata::dt::decode_quant_row_f32(22u, raw.data(), raw.size(), (uint32_t)cols, ref.data()));
+    assert(strata::repack::dequant_rp_iq2s_row_f32(rp.data(), cols, got.data()));
+    for (size_t i = 0; i < cols; ++i) {
+      assert(ref[i] == got[i]);
+    }
+  }
+  {
+    // 2) RP_Q4_IQ3XXS (136 B / 256w)
+    constexpr size_t nblk = 8;
+    constexpr size_t cols = nblk * 256;
+    std::vector<uint8_t> raw(nblk * strata::repack::kIq3xxsSrcBlockBytes);
+    uint32_t rng = 0x7F3D19E5u;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      raw[i] = (uint8_t)(rng >> 24);
+    }
+    const uint16_t d_f16s[nblk] = {0x3C00u, 0x3800u, 0x3400u, 0x3E00u, 0x3000u, 0x3A00u, 0x3600u, 0x4000u};
+    for (size_t b = 0; b < nblk; ++b) {
+      std::memcpy(raw.data() + b * strata::repack::kIq3xxsSrcBlockBytes, &d_f16s[b], 2);
+    }
+    std::vector<uint8_t> rp;
+    assert(strata::repack::repack_iq3xxs_to_rp136_parallel(raw.data(), nblk, rp, 2));
+    assert(rp.size() == nblk * sizeof(strata::repack::RepackIq3xxsBlock));
+    assert(sizeof(strata::repack::RepackIq3xxsBlock) == 136);
+    std::vector<float> ref(cols, 0.0f), got(cols, 0.0f);
+    assert(strata::dt::decode_quant_row_f32(18u, raw.data(), raw.size(), (uint32_t)cols, ref.data()));
+    assert(strata::repack::dequant_rp_iq3xxs_row_f32(rp.data(), cols, got.data()));
+    for (size_t i = 0; i < cols; ++i) {
+      assert(ref[i] == got[i]);
+    }
+  }
+  {
+    // 3) Priority order (IQ2_S -> IQ3_XXS -> IQ3_S) + STRATA_HRX_REPACK_TYPES parser
+    assert(strata::repack::repack_type_priority(22u) < strata::repack::repack_type_priority(18u));
+    assert(strata::repack::repack_type_priority(18u) < strata::repack::repack_type_priority(21u));
+    assert(strata::repack::parse_repack_type_mask(nullptr) == 0x7u);
+    assert(strata::repack::parse_repack_type_mask("all") == 0x7u);
+    assert(strata::repack::parse_repack_type_mask("0") == 0x0u);
+    assert(strata::repack::parse_repack_type_mask("21") == 0x4u);
+    assert(strata::repack::parse_repack_type_mask("22") == 0x1u);
+    assert(strata::repack::parse_repack_type_mask("22,18") == 0x3u);
+    assert(strata::repack::is_repack_type_allowed(0x3u, 22u));
+    assert(strata::repack::is_repack_type_allowed(0x3u, 18u));
+    assert(!strata::repack::is_repack_type_allowed(0x3u, 21u));
+
+    // 4) Selectors for rp_iq2s and rp_iq3xxs
+    using E = strata::dt::DenseTransformerEngine;
+    assert(std::string(E::select_ffn_gu_sym(22, 22, true, true, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_rp_iq2s_dp4a");
+    assert(std::string(E::select_ffn_gu_sym(18, 18, true, true, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_rp_iq3xxs_dp4a");
+    assert(std::string(E::select_ffn_gu_q8_sym(22, 22, true, true, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_rp_iq2s_q8_1");
+    assert(std::string(E::select_ffn_gu_q8_sym(18, 18, true, true, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_rp_iq3xxs_q8_1");
+    assert(E::select_ffn_gu_q8_sym(22, 22, true, false, 6656, 6656, 19968, 19968, true) == nullptr);
+    assert(std::string(E::select_vf_gu_sym(22, 22, true, true, 6656, 6656, 19968, 19968, 16, true)) == "wmma_gemm_gu_rp_iq2s_16x16_opt_act");
+    assert(std::string(E::select_vf_gu_sym(18, 18, true, true, 6656, 6656, 19968, 19968, 16, true)) == "wmma_gemm_gu_rp_iq3xxs_16x16_opt_act");
+    assert(E::select_vf_gu_sym(22, 22, true, true, 6656, 6656, 19968, 19968, 512, true) == nullptr);
+    assert(E::select_wmma_16x64_opt(22, 6656, 6656, 16, true, true) == nullptr);
+    assert(E::select_wmma_16x64_opt(18, 6656, 6656, 16, true, true) == nullptr);
+  }
   std::printf("[PASS] test_dflash_suffix_and_repack_r4\n");
 }
 

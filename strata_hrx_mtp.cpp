@@ -5315,7 +5315,7 @@ int main(int argc, char** argv) {
   std::string dflash_path;
   int dflash_block = 0;
   std::string suffix_mode = "auto";
-  std::string iq_repack_mode = "auto";
+  std::string iq_repack_mode = "0";
   float temperature = 0.0f;
   float top_p = 1.0f;
   int top_k = 0;
