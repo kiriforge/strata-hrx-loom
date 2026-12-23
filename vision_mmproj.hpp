@@ -1059,6 +1059,89 @@ inline void jpeg_idct_8x8(const int32_t coeff[64], uint8_t out[64]) {
 } // namespace detail
 
 // Zero-dependency Baseline DCT JPEG (SOF0/SOF1) decoder (YCbCr 4:4:4/4:2:2/4:2:0 & Grayscale)
+// Parse EXIF Orientation tag (0x0112) from a JPEG APP1 segment payload ("Exif\0\0" + TIFF header).
+// Returns 1..8 (1 = normal / absent).
+inline uint16_t parse_exif_orientation(const uint8_t* app1, size_t len) {
+  if (!app1 || len < 14) return 1;
+  if (app1[0] != 'E' || app1[1] != 'x' || app1[2] != 'i' || app1[3] != 'f' || app1[4] != 0 || app1[5] != 0) {
+    return 1;
+  }
+  const uint8_t* tiff = app1 + 6;
+  const size_t tlen = len - 6;
+  bool le = false;
+  if (tiff[0] == 'I' && tiff[1] == 'I') le = true;
+  else if (tiff[0] == 'M' && tiff[1] == 'M') le = false;
+  else return 1;
+  auto rd16 = [&](size_t off) -> uint16_t {
+    if (off + 2 > tlen) return 0;
+    return le ? static_cast<uint16_t>(tiff[off] | (static_cast<uint16_t>(tiff[off + 1]) << 8))
+              : static_cast<uint16_t>((static_cast<uint16_t>(tiff[off]) << 8) | tiff[off + 1]);
+  };
+  auto rd32 = [&](size_t off) -> uint32_t {
+    if (off + 4 > tlen) return 0;
+    return le ? (static_cast<uint32_t>(tiff[off]) |
+                 (static_cast<uint32_t>(tiff[off + 1]) << 8) |
+                 (static_cast<uint32_t>(tiff[off + 2]) << 16) |
+                 (static_cast<uint32_t>(tiff[off + 3]) << 24))
+              : ((static_cast<uint32_t>(tiff[off]) << 24) |
+                 (static_cast<uint32_t>(tiff[off + 1]) << 16) |
+                 (static_cast<uint32_t>(tiff[off + 2]) << 8) |
+                 static_cast<uint32_t>(tiff[off + 3]));
+  };
+  if (rd16(2) != 42) return 1;
+  uint32_t ifd0 = rd32(4);
+  if (ifd0 + 2 > tlen) return 1;
+  uint16_t n_entries = rd16(ifd0);
+  size_t pos = static_cast<size_t>(ifd0) + 2;
+  for (uint16_t i = 0; i < n_entries; ++i) {
+    if (pos + 12 > tlen) break;
+    uint16_t tag = rd16(pos);
+    uint16_t typ = rd16(pos + 2);
+    uint32_t cnt = rd32(pos + 4);
+    if (tag == 0x0112 && typ == 3 && cnt >= 1) {
+      uint16_t val = rd16(pos + 8);
+      return (val >= 1 && val <= 8) ? val : 1;
+    }
+    pos += 12;
+  }
+  return 1;
+}
+
+// Apply EXIF orientation (1..8) in-place to an RGB image so smartphone portrait photos are upright.
+inline void apply_exif_orientation(ImageRGB& img, uint16_t orient) {
+  if (orient <= 1 || orient > 8 || img.width == 0 || img.height == 0) return;
+  const uint32_t W = img.width;
+  const uint32_t H = img.height;
+  if (img.rgb.size() < static_cast<size_t>(W) * H * 3) return;
+  const bool swap_wh = (orient >= 5 && orient <= 8);
+  const uint32_t nW = swap_wh ? H : W;
+  const uint32_t nH = swap_wh ? W : H;
+  std::vector<uint8_t> dst(static_cast<size_t>(nW) * nH * 3);
+  for (uint32_t y = 0; y < H; ++y) {
+    for (uint32_t x = 0; x < W; ++x) {
+      uint32_t nx = x, ny = y;
+      switch (orient) {
+        case 2: nx = W - 1 - x; ny = y; break;
+        case 3: nx = W - 1 - x; ny = H - 1 - y; break;
+        case 4: nx = x;         ny = H - 1 - y; break;
+        case 5: nx = y;         ny = x; break;
+        case 6: nx = H - 1 - y; ny = x; break;
+        case 7: nx = H - 1 - y; ny = W - 1 - x; break;
+        case 8: nx = y;         ny = W - 1 - x; break;
+        default: break;
+      }
+      const size_t si = (static_cast<size_t>(y) * W + x) * 3;
+      const size_t di = (static_cast<size_t>(ny) * nW + nx) * 3;
+      dst[di + 0] = img.rgb[si + 0];
+      dst[di + 1] = img.rgb[si + 1];
+      dst[di + 2] = img.rgb[si + 2];
+    }
+  }
+  img.width = nW;
+  img.height = nH;
+  img.rgb.swap(dst);
+}
+
 inline bool parse_jpeg_bytes(const uint8_t* data, size_t len, ImageRGB& out, std::string& err) {
   if (len < 4 || data[0] != 0xFF || data[1] != 0xD8) {
     err = "Invalid JPEG magic";
@@ -1087,6 +1170,7 @@ inline bool parse_jpeg_bytes(const uint8_t* data, size_t len, ImageRGB& out, std
   uint32_t width = 0, height = 0;
   uint8_t max_h = 1, max_v = 1;
   bool has_sof = false;
+  uint16_t exif_orient = 1;
 
   size_t pos = 2;
   while (pos + 1 < len) {
@@ -1103,7 +1187,10 @@ inline bool parse_jpeg_bytes(const uint8_t* data, size_t len, ImageRGB& out, std
     size_t dlen = mlen - 2;
     pos += mlen;
 
-    if (marker == 0xDB) { // DQT
+    if (marker == 0xE1) { // APP1 (EXIF orientation)
+      uint16_t o = parse_exif_orientation(mdata, dlen);
+      if (o > 1 && o <= 8) exif_orient = o;
+    } else if (marker == 0xDB) { // DQT
       size_t p = 0;
       while (p < dlen) {
         uint8_t pq = (mdata[p] >> 4) & 0xF;
@@ -1301,6 +1388,7 @@ inline bool parse_jpeg_bytes(const uint8_t* data, size_t len, ImageRGB& out, std
           ++mcu_count;
         }
       }
+      if (exif_orient > 1) apply_exif_orientation(out, exif_orient);
       return true;
     }
   }
@@ -1363,33 +1451,43 @@ inline bool load_image_from_memory(const uint8_t* data, size_t len, ImageRGB& ou
       return true;
     }
   }
-  err = "Unsupported image format (use 8-bit PNG, PPM P6, uncompressed 24/32-bit BMP, or square raw .rgb)";
+  err = "Unsupported image format (use JPEG, 8/16-bit PNG, PPM P6, uncompressed 24/32-bit BMP, or square raw .rgb)";
   return false;
 }
 
 inline std::string normalize_image_file_uri(const std::string& path) {
   if (path.rfind("file://", 0) != 0) return path;
-  std::string p;
-  if (path.rfind("file:///", 0) == 0) {
-    if (path.size() >= 10 &&
-        ((path[8] >= 'A' && path[8] <= 'Z') || (path[8] >= 'a' && path[8] <= 'z')) &&
-        path[9] == ':') {
-      p = path.substr(8);
-    } else {
-      p = path.substr(7);
-    }
-  } else {
-    p = path.substr(7);
+  std::string rest = path.substr(7);
+  if (rest.rfind("localhost/", 0) == 0) {
+    rest = rest.substr(9); // keep leading '/'
   }
+  std::string p;
+  if (rest.size() >= 3 && rest[0] == '/' &&
+      ((rest[1] >= 'A' && rest[1] <= 'Z') || (rest[1] >= 'a' && rest[1] <= 'z')) &&
+      rest[2] == ':') {
+    p = rest.substr(1);
+  } else {
+    p = rest;
+  }
+  auto hex_val = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+  };
   std::string out;
   out.reserve(p.size());
   for (size_t i = 0; i < p.size(); ++i) {
-    if (p[i] == '%' && i + 2 < p.size() && p[i + 1] == '2' && p[i + 2] == '0') {
-      out.push_back(' ');
-      i += 2;
-    } else {
-      out.push_back(p[i]);
+    if (p[i] == '%' && i + 2 < p.size()) {
+      int hi = hex_val(p[i + 1]);
+      int lo = hex_val(p[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
     }
+    out.push_back(p[i]);
   }
   return out;
 }

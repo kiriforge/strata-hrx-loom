@@ -6,11 +6,13 @@ Zero-VRAM-Steal AMD streaming ViT + host-RAM VisionEmbedCache) and exposes:
   - GET  /health
   - GET  /v1/models
   - GET  /v1/models/<id>
-  - POST /v1/chat/completions  (text + OpenAI multimodal content[] with image_url, auto chat templates, stream=false|true)
+  - POST /v1/chat/completions  (text + OpenAI multimodal content[] with image_url, auto chat templates, auto stop sequences, optional Bearer auth & remote http(s) image fetch, stream=false|true)
   - POST /v1/completions       (legacy text completions, stream=false|true)
 """
 
 import argparse
+import base64
+import hmac
 import json
 import os
 import subprocess
@@ -18,10 +20,12 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SUPPORTED_CHAT_FORMATS = ("auto", "chatml", "gemma", "mistral", "llama3", "generic")
+MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024
 
 
 def detect_chat_format(arch):
@@ -36,6 +40,58 @@ def detect_chat_format(arch):
     if "llama" in a:
         return "llama3"
     return "generic"
+
+
+def default_stop_sequences(chat_format):
+    """Return native stop sequences for a chat template when the client omits `stop`."""
+    fmt = (chat_format or "generic").strip().lower()
+    if fmt == "chatml":
+        return ["<|im_end|>", "<|endoftext|>"]
+    if fmt == "gemma":
+        return ["<end_of_turn>"]
+    if fmt == "mistral":
+        return ["</s>"]
+    if fmt == "llama3":
+        return ["<|eot_id|>"]
+    return []
+
+
+def fetch_remote_image_as_data_uri(url, timeout=15, max_bytes=MAX_REMOTE_IMAGE_BYTES):
+    """Fetch an http(s):// image URL using stdlib urllib and return a base64 data URI."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported remote image scheme: {parsed.scheme}")
+    req = urllib.request.Request(url, headers={"User-Agent": "Strata-HRX-Loom/0.3"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"Remote image exceeds {max_bytes} bytes limit")
+        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if not ctype.startswith("image/"):
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            ctype = "image/png"
+        elif data[:3] == b"\xff\xd8\xff":
+            ctype = "image/jpeg"
+        elif data[:2] == b"BM":
+            ctype = "image/bmp"
+        else:
+            ctype = "application/octet-stream"
+    b64 = base64.b64encode(data).decode("ascii")
+    return f"data:{ctype};base64,{b64}"
+
+
+def resolve_image_urls(images, allow_remote_images=False):
+    """Resolve remote http(s):// image URLs to data URIs if enabled; leave local paths/file:///data: untouched."""
+    resolved = []
+    for url in images or []:
+        low = url.strip().lower()
+        if low.startswith("http://") or low.startswith("https://"):
+            if not allow_remote_images:
+                raise ValueError("Remote http(s) image_url disabled (start server with --allow-remote-images)")
+            resolved.append(fetch_remote_image_as_data_uri(url))
+        else:
+            resolved.append(url)
+    return resolved
 
 
 def _extract_content_and_images(content, image_marker, images_out):
@@ -88,7 +144,6 @@ def flatten_openai_messages(messages, chat_format="generic"):
         return "".join(parts), images
 
     if fmt == "gemma":
-        # Gemma folds leading system instructions into the first user turn
         parts = []
         sys_buf = []
         for role, text in turns:
@@ -104,7 +159,7 @@ def flatten_openai_messages(messages, chat_format="generic"):
                     sys_buf.clear()
                 parts.append(f"<start_of_turn>user\n{text}<end_of_turn>\n")
         if sys_buf:
-            parts.append(f"<start_of_turn>user\n" + "\n\n".join(sys_buf) + "<end_of_turn>\n")
+            parts.append("<start_of_turn>user\n" + "\n\n".join(sys_buf) + "<end_of_turn>\n")
         parts.append("<start_of_turn>model\n")
         return "".join(parts), images
 
@@ -124,7 +179,7 @@ def flatten_openai_messages(messages, chat_format="generic"):
                     sys_buf.clear()
                 parts.append(f"[INST]{text}[/INST]")
         if sys_buf:
-            parts.append(f"[INST]" + "\n\n".join(sys_buf) + "[/INST]")
+            parts.append("[INST]" + "\n\n".join(sys_buf) + "[/INST]")
         return "".join(parts), images
 
     if fmt == "llama3":
@@ -135,7 +190,6 @@ def flatten_openai_messages(messages, chat_format="generic"):
         parts.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
         return "".join(parts), images
 
-    # Default "generic"
     parts = []
     for role, text in turns:
         if role == "system":
@@ -236,7 +290,7 @@ def _model_descriptor(backend):
     }
 
 
-def make_handler(backend):
+def make_handler(backend, api_key="", allow_remote_images=False):
     class OpenAIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -257,6 +311,19 @@ def make_handler(backend):
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_error_json(self, code, message, err_type="invalid_request_error", err_code=None):
+            self._send_json(code, {"error": {"message": message, "type": err_type, "code": err_code}})
+
+        def _check_auth(self):
+            if not api_key:
+                return True
+            hdr = self.headers.get("Authorization", "")
+            token = hdr[7:].strip() if hdr.startswith("Bearer ") else ""
+            if not token or not hmac.compare_digest(token, api_key):
+                self._send_error_json(401, "Invalid or missing Bearer API key", "authentication_error", "invalid_api_key")
+                return False
+            return True
+
         def do_OPTIONS(self):
             self.send_response(204)
             self._send_cors()
@@ -275,7 +342,9 @@ def make_handler(backend):
                         "chat_format": getattr(backend, "chat_format", "generic"),
                     })
                 except Exception as exc:
-                    self._send_json(500, {"error": str(exc)})
+                    self._send_error_json(500, str(exc), "server_error")
+                return
+            if not self._check_auth():
                 return
             if path in ("/v1/models", "/models"):
                 self._send_json(200, {
@@ -289,11 +358,11 @@ def make_handler(backend):
                     if req_model == backend.model_id:
                         self._send_json(200, _model_descriptor(backend))
                     else:
-                        self._send_json(404, {"error": {"message": f"Model not found: {req_model}"}})
+                        self._send_error_json(404, f"Model not found: {req_model}", "invalid_request_error", "model_not_found")
                     return
-            self._send_json(404, {"error": f"Unknown path: {self.path}"})
+            self._send_error_json(404, f"Unknown path: {self.path}")
 
-        def _build_gen_req(self, body, prompt, images):
+        def _build_gen_req(self, body, prompt, images, default_stops=None):
             req = {
                 "cmd": "generate",
                 "prompt": prompt,
@@ -311,6 +380,8 @@ def make_handler(backend):
             if "stop" in body and body["stop"] is not None:
                 st = body["stop"]
                 req["stop"] = [st] if isinstance(st, str) else list(st)
+            elif default_stops:
+                req["stop"] = list(default_stops)
             if "image_max_pixels" in body:
                 req["image_max_pixels"] = int(body["image_max_pixels"])
             return req
@@ -321,7 +392,11 @@ def make_handler(backend):
                 prompt = str(raw_prompt[0]) if raw_prompt else ""
             else:
                 prompt = str(raw_prompt)
-            images = list(body.get("images", []))
+            try:
+                images = resolve_image_urls(list(body.get("images", [])), allow_remote_images=allow_remote_images)
+            except Exception as exc:
+                self._send_error_json(400, f"Image fetch error: {exc}")
+                return
             req = self._build_gen_req(body, prompt, images)
             req_id = "cmpl-" + uuid.uuid4().hex[:12]
             created = int(time.time())
@@ -365,7 +440,7 @@ def make_handler(backend):
                             self.wfile.write(b"data: [DONE]\n\n")
                             self.wfile.flush()
                         elif etype == "error":
-                            err_chunk = {"error": {"message": ev.get("message", "backend error")}}
+                            err_chunk = {"error": {"message": ev.get("message", "backend error"), "type": "server_error"}}
                             self.wfile.write(("data: " + json.dumps(err_chunk) + "\n\n").encode("utf-8"))
                             self.wfile.flush()
                 except Exception as exc:
@@ -381,10 +456,10 @@ def make_handler(backend):
                     elif ev.get("event") == "done":
                         done_ev = ev
                     elif ev.get("event") == "error":
-                        self._send_json(500, {"error": {"message": ev.get("message", "backend error")}})
+                        self._send_error_json(500, ev.get("message", "backend error"), "server_error")
                         return
             except Exception as exc:
-                self._send_json(500, {"error": {"message": str(exc)}})
+                self._send_error_json(500, str(exc), "server_error")
                 return
 
             done_ev = done_ev or {}
@@ -408,16 +483,18 @@ def make_handler(backend):
             })
 
         def do_POST(self):
+            if not self._check_auth():
+                return
             path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
             if path not in ("/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions"):
-                self._send_json(404, {"error": f"Unknown path: {self.path}"})
+                self._send_error_json(404, f"Unknown path: {self.path}")
                 return
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(clen) if clen > 0 else b"{}"
                 body = json.loads(raw.decode("utf-8"))
             except Exception as exc:
-                self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                self._send_error_json(400, f"Invalid JSON: {exc}")
                 return
 
             if path in ("/v1/completions", "/completions"):
@@ -426,12 +503,17 @@ def make_handler(backend):
 
             messages = body.get("messages", [])
             req_chat_fmt = str(body.get("chat_format", getattr(backend, "chat_format", "generic")))
-            prompt, images = flatten_openai_messages(messages, chat_format=req_chat_fmt)
+            prompt, raw_images = flatten_openai_messages(messages, chat_format=req_chat_fmt)
             if not messages and "prompt" in body:
                 prompt = str(body["prompt"])
-                images = list(body.get("images", []))
+                raw_images = list(body.get("images", []))
+            try:
+                images = resolve_image_urls(raw_images, allow_remote_images=allow_remote_images)
+            except Exception as exc:
+                self._send_error_json(400, f"Image fetch error: {exc}")
+                return
 
-            req = self._build_gen_req(body, prompt, images)
+            req = self._build_gen_req(body, prompt, images, default_stops=default_stop_sequences(req_chat_fmt))
             req_id = "chatcmpl-" + uuid.uuid4().hex[:12]
             created = int(time.time())
             model_name = str(body.get("model", backend.model_id))
@@ -445,6 +527,16 @@ def make_handler(backend):
                 self.send_header("Connection", "close")
                 self.end_headers()
                 try:
+                    # OpenAI SDK spec: initial delta announces assistant role
+                    init_chunk = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                    }
+                    self.wfile.write(("data: " + json.dumps(init_chunk) + "\n\n").encode("utf-8"))
+                    self.wfile.flush()
                     for ev in backend.generate_stream(req):
                         etype = ev.get("event")
                         if etype == "token":
@@ -480,7 +572,7 @@ def make_handler(backend):
                             self.wfile.write(b"data: [DONE]\n\n")
                             self.wfile.flush()
                         elif etype == "error":
-                            err_chunk = {"error": {"message": ev.get("message", "backend error")}}
+                            err_chunk = {"error": {"message": ev.get("message", "backend error"), "type": "server_error"}}
                             self.wfile.write(("data: " + json.dumps(err_chunk) + "\n\n").encode("utf-8"))
                             self.wfile.flush()
                 except Exception as exc:
@@ -497,10 +589,10 @@ def make_handler(backend):
                     elif ev.get("event") == "done":
                         done_ev = ev
                     elif ev.get("event") == "error":
-                        self._send_json(500, {"error": {"message": ev.get("message", "backend error")}})
+                        self._send_error_json(500, ev.get("message", "backend error"), "server_error")
                         return
             except Exception as exc:
-                self._send_json(500, {"error": {"message": str(exc)}})
+                self._send_error_json(500, str(exc), "server_error")
                 return
 
             done_ev = done_ev or {}
@@ -532,8 +624,8 @@ def make_handler(backend):
     return OpenAIHandler
 
 
-def build_server(backend, host="127.0.0.1", port=8080):
-    return ThreadingHTTPServer((host, port), make_handler(backend))
+def build_server(backend, host="127.0.0.1", port=8080, api_key="", allow_remote_images=False):
+    return ThreadingHTTPServer((host, port), make_handler(backend, api_key=api_key, allow_remote_images=allow_remote_images))
 
 
 def main():
@@ -550,6 +642,9 @@ def main():
     ap.add_argument("--model-id", default="", help="Public model ID returned by /v1/models")
     ap.add_argument("--chat-format", default="auto", choices=SUPPORTED_CHAT_FORMATS,
                     help="Chat template format (auto detects from GGUF arch)")
+    ap.add_argument("--api-key", default="", help="Optional Bearer API key required for /v1/* endpoints")
+    ap.add_argument("--allow-remote-images", action="store_true",
+                    help="Allow fetching http(s):// image_url entries into data URIs")
     args = ap.parse_args()
 
     cmd = [
@@ -568,9 +663,10 @@ def main():
 
     model_id = args.model_id or os.path.splitext(os.path.basename(args.model))[0]
     backend = StrataStdioBackend(cmd, model_id=model_id, chat_format=args.chat_format)
-    srv = build_server(backend, host=args.host, port=args.port)
+    srv = build_server(backend, host=args.host, port=args.port,
+                       api_key=args.api_key, allow_remote_images=args.allow_remote_images)
     actual_port = srv.server_address[1]
-    print(f"[STRATA-HTTP] Ready on http://{args.host}:{actual_port}/v1 (model={model_id}, chat_format={backend.chat_format})", flush=True)
+    print(f"[STRATA-HTTP] Ready on http://{args.host}:{actual_port}/v1 (model={model_id}, chat_format={backend.chat_format}, auth={'on' if args.api_key else 'off'}, remote_img={'on' if args.allow_remote_images else 'off'})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

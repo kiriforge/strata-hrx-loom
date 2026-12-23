@@ -1762,29 +1762,45 @@ def main() -> int:
             httpd = None
             try:
                 backend = srv_mod.StrataStdioBackend(scmd, model_id="synth-gemma-siglip2")
-                httpd = srv_mod.build_server(backend, host="127.0.0.1", port=0)
+                httpd = srv_mod.build_server(backend, host="127.0.0.1", port=0, api_key="strata-test-key", allow_remote_images=True)
                 port = httpd.server_address[1]
                 th = _threading.Thread(target=httpd.serve_forever, daemon=True)
                 th.start()
                 base_url = f"http://127.0.0.1:{port}"
+                import urllib.error as _urlerr
+                from http.server import BaseHTTPRequestHandler as _BHRH, ThreadingHTTPServer as _THS
+                auth_hdrs = {"Authorization": "Bearer strata-test-key"}
+                auth_json_hdrs = {"Content-Type": "application/json", "Authorization": "Bearer strata-test-key"}
                 with _urlreq.urlopen(base_url + "/health", timeout=15) as r:
                     hj = _json.loads(r.read().decode("utf-8"))
-                with _urlreq.urlopen(base_url + "/v1/models", timeout=15) as r:
+                auth_rejected = False
+                try:
+                    _urlreq.urlopen(base_url + "/v1/models", timeout=15)
+                except _urlerr.HTTPError as he:
+                    auth_rejected = (he.code == 401)
+                with _urlreq.urlopen(_urlreq.Request(base_url + "/v1/models", headers=auth_hdrs), timeout=15) as r:
                     mj = _json.loads(r.read().decode("utf-8"))
-                with _urlreq.urlopen(base_url + "/v1/models/synth-gemma-siglip2", timeout=15) as r:
+                with _urlreq.urlopen(_urlreq.Request(base_url + "/v1/models/synth-gemma-siglip2", headers=auth_hdrs), timeout=15) as r:
                     m1 = _json.loads(r.read().decode("utf-8"))
-                # Phase 16: verify POST /v1/completions + 16-bit PNG via file:/// URI + chat templates
                 cmpl_req = _urlreq.Request(
                     base_url + "/v1/completions",
                     data=_json.dumps({"model": "synth-gemma-siglip2", "prompt": "Hello", "max_tokens": 2, "temperature": 0}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers=auth_json_hdrs,
                 )
                 with _urlreq.urlopen(cmpl_req, timeout=30) as r:
                     cmpl_res = _json.loads(r.read().decode("utf-8"))
-                png16_path = os.path.join(work_dir, f"{mname}_img0_16bit.png")
-                with open(png16_path, "wb") as pf16:
-                    pf16.write(_ppm_to_png16_rgba(ppm_list[0]))
-                png16_uri = "file:///" + os.path.abspath(png16_path).replace("\\", "/").lstrip("/")
+                png16_bytes = _ppm_to_png16_rgba(ppm_list[0])
+                class _ImgH(_BHRH):
+                    def log_message(self, fmt, *a): pass
+                    def do_GET(self):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/png")
+                        self.send_header("Content-Length", str(len(png16_bytes)))
+                        self.end_headers()
+                        self.wfile.write(png16_bytes)
+                img_srv = _THS(("127.0.0.1", 0), _ImgH)
+                _threading.Thread(target=img_srv.serve_forever, daemon=True).start()
+                png16_uri = f"http://127.0.0.1:{img_srv.server_address[1]}/img0_16bit.png"
                 payload = {
                     "model": "synth-gemma-siglip2",
                     "messages": [{
@@ -1802,16 +1818,17 @@ def main() -> int:
                 }
                 req_a = _urlreq.Request(base_url + "/v1/chat/completions",
                                         data=_json.dumps(payload).encode("utf-8"),
-                                        headers={"Content-Type": "application/json"})
+                                        headers=auth_json_hdrs)
                 with _urlreq.urlopen(req_a, timeout=30) as r:
                     res_a = _json.loads(r.read().decode("utf-8"))
                 # Second call: stream=True SSE reusing exact same 2 images -> vision_cache_hits == 2
                 payload["stream"] = True
                 req_b = _urlreq.Request(base_url + "/v1/chat/completions",
                                         data=_json.dumps(payload).encode("utf-8"),
-                                        headers={"Content-Type": "application/json"})
+                                        headers=auth_json_hdrs)
                 sse_done_chunk = None
                 saw_done_sentinel = False
+                saw_role_chunk = False
                 with _urlreq.urlopen(req_b, timeout=30) as r:
                     for raw_ln in r:
                         ln = raw_ln.decode("utf-8", errors="replace").strip()
@@ -1819,8 +1836,12 @@ def main() -> int:
                             saw_done_sentinel = True
                         elif ln.startswith("data: "):
                             ch = _json.loads(ln[6:])
+                            if ch.get("choices") and ch["choices"][0].get("delta", {}).get("role") == "assistant":
+                                saw_role_chunk = True
                             if "strata_vision" in ch:
                                 sse_done_chunk = ch
+                img_srv.shutdown()
+                img_srv.server_close()
                 va = res_a.get("strata_vision", {})
                 vb = (sse_done_chunk or {}).get("strata_vision", {})
                 tpl_qwen, _ = srv_mod.flatten_openai_messages(payload["messages"], chat_format="chatml")
@@ -1833,6 +1854,8 @@ def main() -> int:
                         hj.get("chat_format") in ("gemma", "llama3") and
                         len(mj.get("data", [])) == 1 and
                         m1.get("id") == "synth-gemma-siglip2" and
+                        auth_rejected and saw_role_chunk and
+                        srv_mod.default_stop_sequences("chatml") == ["<|im_end|>", "<|endoftext|>"] and
                         cmpl_res.get("object") == "text_completion" and
                         tpl_ok and
                         va.get("vision_images") == 2 and va.get("vision_tokens") == 8 and va.get("vision_cache_hits") == 0 and

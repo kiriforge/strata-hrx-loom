@@ -2094,6 +2094,55 @@ static void test_vision_png16_and_file_uri() {
   std::printf("[PASS] test_vision_png16_and_file_uri\n");
 }
 
+static void test_vision_exif_orientation_and_pct_uri() {
+  // Little-Endian TIFF EXIF APP1 payload with Orientation = 6 (90 deg CW)
+  const uint8_t app1_le[] = {
+    'E','x','i','f',0,0,
+    'I','I', 0x2A,0x00, 0x08,0x00,0x00,0x00,
+    0x01,0x00,
+    0x12,0x01, 0x03,0x00, 0x01,0x00,0x00,0x00, 0x06,0x00,0x00,0x00
+  };
+  assert(strata::vision::parse_exif_orientation(app1_le, sizeof(app1_le)) == 6);
+
+  // Big-Endian TIFF EXIF APP1 payload with Orientation = 8 (270 deg CW)
+  const uint8_t app1_be[] = {
+    'E','x','i','f',0,0,
+    'M','M', 0x00,0x2A, 0x00,0x00,0x00,0x08,
+    0x00,0x01,
+    0x01,0x12, 0x00,0x03, 0x00,0x00,0x00,0x01, 0x00,0x08,0x00,0x00
+  };
+  assert(strata::vision::parse_exif_orientation(app1_be, sizeof(app1_be)) == 8);
+
+  // Non-EXIF payload defaults to 1
+  const uint8_t not_exif[] = {'J','F','I','F',0,1,1,0,0,1,0,1,0,0};
+  assert(strata::vision::parse_exif_orientation(not_exif, sizeof(not_exif)) == 1);
+
+  // Apply Orientation 6 (90 deg CW) to a 3x2 RGB image -> becomes 2x3
+  // Row 0: [1,2,3] [4,5,6] [7,8,9]
+  // Row 1: [10,11,12] [13,14,15] [16,17,18]
+  // After 90 deg CW: top-left (0,0) gets old (0,1)=[10,11,12], top-right (1,0) gets old (0,0)=[1,2,3]
+  strata::vision::ImageRGB img6;
+  img6.width = 3; img6.height = 2;
+  img6.rgb = {1,2,3, 4,5,6, 7,8,9, 10,11,12, 13,14,15, 16,17,18};
+  strata::vision::apply_exif_orientation(img6, 6);
+  assert(img6.width == 2 && img6.height == 3);
+  assert(img6.rgb[0] == 10 && img6.rgb[3] == 1 && img6.rgb[15] == 7);
+
+  // Apply Orientation 8 (270 deg CW) to img6 (now 2x3) -> restores exact original 3x2!
+  strata::vision::apply_exif_orientation(img6, 8);
+  assert(img6.width == 3 && img6.height == 2);
+  assert(img6.rgb[0] == 1 && img6.rgb[6] == 7 && img6.rgb[15] == 16);
+
+  // Apply Orientation 3 (180 deg)
+  strata::vision::apply_exif_orientation(img6, 3);
+  assert(img6.width == 3 && img6.height == 2 && img6.rgb[0] == 16 && img6.rgb[15] == 1);
+
+  // General %XX percent-decoding + file://localhost/
+  assert(strata::vision::normalize_image_file_uri("file://localhost/C:/dir%201/img%232.png") == "C:/dir 1/img#2.png");
+  assert(strata::vision::normalize_image_file_uri("file:///tmp/%E6%97%A5.png") == "/tmp/\xE6\x97\xA5.png");
+  std::printf("[PASS] test_vision_exif_orientation_and_pct_uri\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -2129,6 +2178,7 @@ int main() {
   test_vision_pos_embd_interp_2d();
   test_vision_mmproj_bf16_q40_q4k_q6k_dequant();
   test_vision_png16_and_file_uri();
+  test_vision_exif_orientation_and_pct_uri();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
