@@ -1173,6 +1173,71 @@ static void test_quant_ext_q4_0_q3_k_iq4_nl() {
   std::printf("[PASS] test_quant_ext_q4_0_q3_k_iq4_nl\n");
 }
 
+static void test_mistral3_granite_arch_and_yarn_rope() {
+  using strata::dt::DenseConfig;
+  using strata::dt::is_dense_arch;
+
+  assert(is_dense_arch("mistral3"));
+  assert(is_dense_arch("granite"));
+
+  {
+    DenseConfig g;
+    g.arch = "granite";
+    g.n_embd = 4096;
+    g.head_dim = 128;
+    g.embedding_scale = 12.0f;
+    g.residual_scale = 0.22f;
+    g.attention_scale = 0.0078125f;
+    g.logit_scale = 1.0f / 16.0f;
+    assert(g.is_granite());
+    assert(!g.use_rope_neox());
+    assert(!g.is_geglu());
+    assert(std::abs(g.embed_scale() - 12.0f) < 1e-6f);
+    assert(std::abs(g.attn_scale() - 0.0078125f) < 1e-7f);
+    assert(std::abs(g.residual_scale - 0.22f) < 1e-6f);
+    assert(std::abs(g.logit_scale - 0.0625f) < 1e-6f);
+  }
+
+  {
+    DenseConfig m;
+    m.arch = "mistral3";
+    m.head_dim = 128;
+    m.rope_freq_base = 1000000.0f;
+    m.rope_scaling_type = "yarn";
+    m.rope_scaling_factor = 16.0f;
+    m.rope_orig_ctx_len = 16384;
+    assert(m.is_mistral3());
+    assert(!m.use_rope_neox());
+    assert(std::abs(m.effective_rope_scale() - 16.0f) < 1e-6f);
+
+    std::vector<float> cs;
+    DenseConfig::compute_rope_cos_sin(cs, 8, 128, 1000000.0f, 16.0f, "yarn", 16384);
+    assert(cs.size() == 8ULL * 64ULL * 2ULL);
+    const double mscale = 0.1 * std::log(16.0) + 1.0;
+    const int pos = 5;
+    float c0 = cs[((size_t)pos * 64 + 0) * 2 + 0];
+    float s0 = cs[((size_t)pos * 64 + 0) * 2 + 1];
+    assert(std::abs((double)c0 - std::cos((double)pos) * mscale) < 1e-5);
+    assert(std::abs((double)s0 - std::sin((double)pos) * mscale) < 1e-5);
+    assert(std::abs((double)c0 * c0 + (double)s0 * s0 - mscale * mscale) < 1e-4);
+
+    double freq_lo = std::pow(1000000.0, -126.0 / 128.0);
+    double ang_lo = ((double)pos / 16.0) * freq_lo;
+    float c63 = cs[((size_t)pos * 64 + 63) * 2 + 0];
+    float s63 = cs[((size_t)pos * 64 + 63) * 2 + 1];
+    assert(std::abs((double)c63 - std::cos(ang_lo) * mscale) < 1e-5);
+    assert(std::abs((double)s63 - std::sin(ang_lo) * mscale) < 1e-5);
+
+    std::vector<float> cs_lin;
+    DenseConfig::compute_rope_cos_sin(cs_lin, 4, 128, 10000.0f, 2.0f, "linear", 0);
+    float cl = cs_lin[(3ULL * 64 + 0) * 2 + 0];
+    float sl = cs_lin[(3ULL * 64 + 0) * 2 + 1];
+    assert(std::abs((double)cl * cl + (double)sl * sl - 1.0) < 1e-5);
+  }
+
+  std::printf("[PASS] test_mistral3_granite_arch_and_yarn_rope\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1189,6 +1254,7 @@ int main() {
   test_kv_prefix_cache_and_fp8();
   test_repack_gu_atomic_pairing_and_priority();
   test_quant_ext_q4_0_q3_k_iq4_nl();
+  test_mistral3_granite_arch_and_yarn_rope();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

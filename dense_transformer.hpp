@@ -35,7 +35,8 @@ namespace strata::dt {
 inline bool is_dense_arch(const std::string& arch) {
   return arch == "gemma3" || arch == "gemma2" || arch == "gemma" ||
          arch == "llama" || arch == "qwen2" || arch == "qwen3" ||
-         arch == "mistral" || arch == "muse-glimmer";
+         arch == "mistral" || arch == "mistral3" || arch == "granite" ||
+         arch == "muse-glimmer";
 }
 
 enum KvType : int {
@@ -873,9 +874,13 @@ struct DenseConfig {
   float rms_eps = 1e-5f;
   float post_norm_eps = 0.0f; // 0 = use rms_eps (muse-glimmer sets 1e-8)
   float logit_scale = 1.0f;
+  float embedding_scale = 0.0f;  // 0 = arch default (gemma: sqrt(n_embd), others: 1.0); granite sets explicit >0
+  float residual_scale = 1.0f;   // granite scales residual additions: x += residual_scale * delta
+  float attention_scale = 0.0f;  // explicit direct attention scale (granite.attention.scale)
   float rope_freq_base = 10000.0f;
   std::string rope_scaling_type;
   float rope_scaling_factor = 1.0f;
+  uint32_t rope_orig_ctx_len = 0;
   int swa_window = 0;
   std::vector<uint8_t> swa_pattern; // optional per-layer bool (1 = SWA, 0 = global)
   float attn_softcap = 0.0f;
@@ -885,6 +890,8 @@ struct DenseConfig {
   bool is_gemma3() const { return arch == "gemma3"; }
   bool is_gemma2() const { return arch == "gemma2"; }
   bool is_gemma() const { return arch == "gemma" || arch == "gemma2" || arch == "gemma3"; }
+  bool is_mistral3() const { return arch == "mistral3"; }
+  bool is_granite() const { return arch == "granite"; }
   bool is_muse_glimmer() const { return arch == "muse-glimmer"; }
   bool is_geglu() const { return is_gemma(); }
   bool use_unit_embed_norm() const { return is_muse_glimmer(); }
@@ -895,19 +902,64 @@ struct DenseConfig {
     if (is_muse_glimmer()) return layer_is_global(l) ? 2 : 0;
     return use_rope_neox() ? 1 : 0;
   }
-  float embed_scale() const { return is_gemma() ? std::sqrt((float)n_embd) : 1.0f; }
+  float embed_scale() const {
+    if (embedding_scale > 0.0f) return embedding_scale;
+    return is_gemma() ? std::sqrt((float)n_embd) : 1.0f;
+  }
 
   float effective_rope_scale() const {
     if (rope_scaling_factor <= 0.0f) return 1.0f;
-    if (rope_scaling_type == "linear") return rope_scaling_factor;
+    if (rope_scaling_type == "linear" || rope_scaling_type == "yarn") return rope_scaling_factor;
     if (rope_scaling_type.empty() && is_gemma3() && rope_scaling_factor > 1.0f) return rope_scaling_factor;
     return 1.0f;
   }
 
   float attn_scale() const {
+    if (attention_scale > 0.0f) return attention_scale;
     if (query_pre_attn_scalar > 0.0f) return 1.0f / std::sqrt(query_pre_attn_scalar);
     if (is_gemma3() && n_embd == 5376) return 1.0f / std::sqrt(168.0f);
     return 1.0f / std::sqrt((float)(head_dim > 0 ? head_dim : 1));
+  }
+
+  static void compute_rope_cos_sin(std::vector<float>& out, int max_seq_len, uint32_t head_dim_val,
+                                   float base, float scale, const std::string& scaling_type = "",
+                                   uint32_t orig_ctx_len = 0) {
+    uint32_t hd2 = head_dim_val / 2;
+    out.resize((size_t)max_seq_len * hd2 * 2);
+    const bool is_yarn = (scaling_type == "yarn" && scale > 1.0f);
+    double yarn_low = 0.0;
+    double yarn_high = (double)(hd2 > 0 ? hd2 - 1 : 0);
+    double mscale = 1.0;
+    if (is_yarn) {
+      constexpr double kTwoPi = 6.28318530717958647692;
+      double n_ctx_orig = (orig_ctx_len > 0) ? (double)orig_ctx_len : (double)max_seq_len;
+      double log_base = std::log((double)base);
+      auto corr_dim = [&](double n_rot) -> double {
+        return (double)head_dim_val * std::log(n_ctx_orig / (n_rot * kTwoPi)) / (2.0 * log_base);
+      };
+      yarn_low = std::max(0.0, std::floor(corr_dim(32.0)));
+      yarn_high = std::min((double)(hd2 > 0 ? hd2 - 1 : 0), std::ceil(corr_dim(1.0)));
+      mscale = 0.1 * std::log((double)scale) + 1.0;
+    }
+    for (int pos = 0; pos < max_seq_len; ++pos) {
+      for (uint32_t i = 0; i < hd2; ++i) {
+        double freq = std::pow((double)base, -2.0 * (double)i / (double)head_dim_val);
+        double ang = 0.0;
+        if (is_yarn) {
+          double denom = std::max(0.001, yarn_high - yarn_low);
+          double y = ((double)i - yarn_low) / denom;
+          double ramp = y < 0.0 ? 0.0 : (y > 1.0 ? 1.0 : y);
+          double extrap_mix = 1.0 - ramp;
+          double eff_freq = freq * ((1.0 - extrap_mix) / (double)scale + extrap_mix);
+          ang = (double)pos * eff_freq;
+        } else {
+          double p = (double)pos / (double)(scale > 0.0f ? scale : 1.0f);
+          ang = p * freq;
+        }
+        out[((size_t)pos * hd2 + i) * 2 + 0] = (float)(std::cos(ang) * mscale);
+        out[((size_t)pos * hd2 + i) * 2 + 1] = (float)(std::sin(ang) * mscale);
+      }
+    }
   }
 
   bool layer_is_global(int l) const {
@@ -1058,6 +1110,7 @@ struct DenseTransformerEngine {
   std::vector<hrx_hal_buffer_t*> layer_attn_params4;
   hrx_hal_buffer_t* b_params_softcap_final = nullptr;
   hrx_hal_buffer_t* b_params_logit_scale_softcap = nullptr;
+  hrx_hal_buffer_t* b_params_res_scale = nullptr;
 
   // Quant LUT (IQ4_XS always allocated; IQ3/IQ2 grids lazily allocated when needed)
   hrx_hal_buffer_t* b_iq4xs_pair = nullptr;
@@ -1449,18 +1502,9 @@ struct DenseTransformerEngine {
     }
   }
 
-  void build_rope_table(std::vector<float>& out, float base, float scale) const {
-    uint32_t hd2 = cfg.head_dim / 2;
-    out.resize((size_t)cfg.max_seq * hd2 * 2);
-    for (int pos = 0; pos < cfg.max_seq; ++pos) {
-      double p = (double)pos / (double)(scale > 0.0f ? scale : 1.0f);
-      for (uint32_t i = 0; i < hd2; ++i) {
-        double freq = std::pow((double)base, -2.0 * (double)i / (double)cfg.head_dim);
-        double ang = p * freq;
-        out[((size_t)pos * hd2 + i) * 2 + 0] = (float)std::cos(ang);
-        out[((size_t)pos * hd2 + i) * 2 + 1] = (float)std::sin(ang);
-      }
-    }
+  void build_rope_table(std::vector<float>& out, float base, float scale,
+                        const std::string& scaling_type = "", uint32_t orig_ctx_len = 0) const {
+    DenseConfig::compute_rope_cos_sin(out, cfg.max_seq, cfg.head_dim, base, scale, scaling_type, orig_ctx_len);
   }
 
   void init(hrx_hal_runtime_t* runtime,
@@ -1543,7 +1587,7 @@ struct DenseTransformerEngine {
                    cfg.rope_scaling_type.c_str(), cfg.rope_scaling_factor);
     }
     std::vector<float> cs_g, cs_s;
-    build_rope_table(cs_g, cfg.rope_freq_base, eff_rope_scale);
+    build_rope_table(cs_g, cfg.rope_freq_base, eff_rope_scale, cfg.rope_scaling_type, cfg.rope_orig_ctx_len);
     b_cos_sin_global = upload_new_vram(cs_g.data(), cs_g.size() * sizeof(float));
     if (cfg.is_gemma3() || cfg.is_gemma2()) {
       build_rope_table(cs_s, 10000.0f, 1.0f);
@@ -1592,6 +1636,8 @@ struct DenseTransformerEngine {
     b_params_softcap_final = upload_new_vram(psf, sizeof(psf));
     float pls[4] = {cfg.logit_scale, cfg.final_softcap, 0.0f, 0.0f};
     b_params_logit_scale_softcap = upload_new_vram(pls, sizeof(pls));
+    float prs[4] = {cfg.residual_scale, 0.0f, 0.0f, 0.0f};
+    b_params_res_scale = upload_new_vram(prs, sizeof(prs));
 
     // Load always-resident small weights (output_norm, per-layer norms, KV caches, LM head)
     double t0 = now_ms();
@@ -2501,6 +2547,11 @@ struct DenseTransformerEngine {
     auto* k_gqa = get_kernel("dense_transformer_ops.loom", dc, gqa_sym);
     auto* k_q_qdim = get_kernel("dense_gemvs.loom", "config.def @dg.cols = " + std::to_string(cfg.q_dim) + " : index\n", "quantize_f32_to_q8_1");
     auto* k_res_add = get_kernel("dense_transformer_ops.loom", dc, "dt_residual_add_f32");
+    hrx_hal_kernel_t* k_res_add_scaled = nullptr;
+    if (cfg.residual_scale != 1.0f) {
+      std::string ac = "config.def @ae.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @ae.wg = 256 : index\n";
+      k_res_add_scaled = get_kernel("dense_arch_ext.loom", ac, "dt_residual_scaled_add_f32");
+    }
     auto* k_res_rn = get_kernel("dense_transformer_ops.loom", dc, "dt_residual_rmsnorm_add_f32");
     auto* k_act_q8 = get_kernel("dense_transformer_ops.loom", dc, cfg.is_geglu() ? "dt_geglu_q8_1" : "dt_swiglu_q8_1");
     bool prev_fused_prenorm = (l > 0 && can_fuse_post_pre_decode_ffn(l - 1));
@@ -2575,6 +2626,8 @@ struct DenseTransformerEngine {
     } else {
       if (lw.post_attn_norm) {
         push(list, k_res_rn, {b_x, b_proj_out, lw.post_attn_norm, b_params_post_norm});
+      } else if (k_res_add_scaled) {
+        push(list, k_res_add_scaled, {b_x, b_proj_out, b_params_res_scale});
       } else {
         push(list, k_res_add, {b_x, b_proj_out});
       }
@@ -2633,6 +2686,8 @@ struct DenseTransformerEngine {
            {b_x, b_proj_out, lw.post_ffn_norm, layers[l + 1].attn_norm, b_q8_embd, b_params_post_pre_norm});
     } else if (lw.post_ffn_norm) {
       push(list, k_res_rn, {b_x, b_proj_out, lw.post_ffn_norm, b_params_post_norm});
+    } else if (k_res_add_scaled) {
+      push(list, k_res_add_scaled, {b_x, b_proj_out, b_params_res_scale});
     } else {
       push(list, k_res_add, {b_x, b_proj_out});
     }
@@ -2685,7 +2740,7 @@ struct DenseTransformerEngine {
       if (sym == "dt_gqa_split_combine_gated_q8_1") return {it.bufs[2]};
       if (sym == "dt_gated_attn_to_q8_1") return {it.bufs[0], it.bufs[2]};
       if (sym == "quantize_f32_to_q8_1") return {it.bufs[1]};
-      if (sym == "dt_residual_add_f32" || sym == "dt_residual_rmsnorm_add_f32") return {it.bufs[0]};
+      if (sym == "dt_residual_add_f32" || sym == "dt_residual_scaled_add_f32" || sym == "dt_residual_rmsnorm_add_f32") return {it.bufs[0]};
       if (sym == "dt_fused_postnorm_res_prenorm_q8_1") return {it.bufs[0], it.bufs[4]};
       if (sym == "dt_geglu_q8_1" || sym == "dt_swiglu_q8_1") return {it.bufs[0], it.bufs[2]};
       if (sym == "dt_softcap_f32" || sym == "dt_logit_scale_softcap") return {it.bufs[0]};
@@ -3768,6 +3823,18 @@ struct DenseTransformerEngine {
       }
     };
     auto* k_res_add = get_kernel("prefill_dense_ops.loom", pc, "pd_residual_add_batch");
+    hrx_hal_kernel_t* k_res_add_scaled = nullptr;
+    if (cfg.residual_scale != 1.0f) {
+      std::ostringstream ac;
+      ac << "config.def @ae.dim = " << cfg.n_embd << " : index\n"
+         << "config.def @ae.max_m = " << s.max_m << " : index\n"
+         << "config.def @ae.wg = 256 : index\n";
+      k_res_add_scaled = get_kernel("dense_arch_ext.loom", ac.str(), "pf_residual_scaled_add_batch");
+    }
+    auto emit_pf_res_add = [&]() {
+      if (k_res_add_scaled) push(list, k_res_add_scaled, {s.x, s.proj_out, b_params_res_scale, s.meta});
+      else push(list, k_res_add, {s.x, s.proj_out, s.meta});
+    };
     auto* k_res_rn = get_kernel("prefill_dense_ops.loom", pc, "pd_residual_rmsnorm_add_batch");
 
     if (wmma_layer) {
@@ -3878,7 +3945,7 @@ struct DenseTransformerEngine {
             push(list, k_post_res_pre_f16, {s.x, s.proj_out, lw.post_attn_norm, lw.ffn_norm, s.x_f16, b_params_post_pre_norm, s.meta});
           }
         } else {
-          push(list, k_res_add, {s.x, s.proj_out, s.meta});
+          emit_pf_res_add();
           if (cur_fq8) push(list, k_norm_q8, {s.x, lw.ffn_norm, s.xn, s.q8_embd, b_params_norm, s.meta});
           if (cur_ff16) push(list, k_norm_f16, {s.x, lw.ffn_norm, s.x_f16, b_params_norm, s.meta});
         }
@@ -3904,7 +3971,7 @@ struct DenseTransformerEngine {
         } else if (lw.post_ffn_norm) {
           push(list, k_res_rn, {s.x, s.proj_out, lw.post_ffn_norm, b_params_post_norm, s.meta});
         } else {
-          push(list, k_res_add, {s.x, s.proj_out, s.meta});
+          emit_pf_res_add();
         }
         return;
       }
@@ -3967,7 +4034,7 @@ struct DenseTransformerEngine {
       if (lw.post_attn_norm) {
         push(list, k_post_res_pre_f16, {s.x, s.proj_out, lw.post_attn_norm, lw.ffn_norm, s.x_f16, b_params_post_pre_norm, s.meta});
       } else {
-        push(list, k_res_add, {s.x, s.proj_out, s.meta});
+        emit_pf_res_add();
         push(list, k_norm_f16, {s.x, lw.ffn_norm, s.x_f16, b_params_norm, s.meta});
       }
       bool rp_g16 = (wg == lw.wg) && ((lw.rp_mask & (1u << 5)) != 0);
@@ -3994,7 +4061,7 @@ struct DenseTransformerEngine {
       } else if (lw.post_ffn_norm) {
         push(list, k_res_rn, {s.x, s.proj_out, lw.post_ffn_norm, b_params_post_norm, s.meta});
       } else {
-        push(list, k_res_add, {s.x, s.proj_out, s.meta});
+        emit_pf_res_add();
       }
       return;
     }
@@ -4095,7 +4162,7 @@ struct DenseTransformerEngine {
       if (lw.post_attn_norm) {
         push(list, k_res_rn, {s.x, s.proj_out, lw.post_attn_norm, b_params_post_norm, s.meta});
       } else {
-        push(list, k_res_add, {s.x, s.proj_out, s.meta});
+        emit_pf_res_add();
       }
       push(list, k_norm_q8, {s.x, lw.ffn_norm, s.xn, s.q8_embd, b_params_norm, s.meta});
     }
@@ -4111,7 +4178,7 @@ struct DenseTransformerEngine {
     } else if (lw.post_ffn_norm) {
       push(list, k_res_rn, {s.x, s.proj_out, lw.post_ffn_norm, b_params_post_norm, s.meta});
     } else {
-      push(list, k_res_add, {s.x, s.proj_out, s.meta});
+      emit_pf_res_add();
     }
   }
 
@@ -4180,7 +4247,7 @@ struct DenseTransformerEngine {
       if (sym == "pd_f16_to_q8_1_batch") return {it.bufs[1]};
       if (sym == "pd_geglu_f16_batch" || sym == "pd_swiglu_f16_batch") return {it.bufs[2]};
       if (sym == "pd_geglu_q8_1_batch" || sym == "pd_swiglu_q8_1_batch") return {it.bufs[0], it.bufs[2]};
-      if (sym == "pd_residual_add_batch" || sym == "pd_residual_rmsnorm_add_batch") return {it.bufs[0]};
+      if (sym == "pd_residual_add_batch" || sym == "pf_residual_scaled_add_batch" || sym == "pd_residual_rmsnorm_add_batch") return {it.bufs[0]};
       if (sym == "pd_fused_postnorm_res_prenorm_f16" || sym == "pd_fused_postnorm_res_prenorm_q8_1_batch")
         return {it.bufs[0], it.bufs[4]};
       if (sym == "pd_extract_last_row") return {it.bufs[1]};

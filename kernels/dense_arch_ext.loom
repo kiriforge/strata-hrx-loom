@@ -1,0 +1,85 @@
+// v0.3.0 Phase 2: Extended Architecture Ops (Granite scaled residual, etc.)
+// Portability: All shapes externalized via config.def (@ae.*).
+// Safe for Wave32 (amdgpu:gfx1201, amdgpu:gfx11-generic) AND Wave64 (amdgpu:gfx942).
+//
+// Kernels (2 entries):
+//   1. @dt_residual_scaled_add_f32(%x, %delta, %params)        // x[i] += params[0] * delta[i]
+//   2. @pf_residual_scaled_add_batch(%x, %delta, %params, %meta) // x[t,i] += params[0] * delta[t,i]
+
+config.def @ae.dim = 4096 : index
+config.def @ae.max_m = 64 : index
+config.def @ae.wg = 256 : index
+
+kernel.def @dt_residual_scaled_add_f32() {
+  %u = index.constant 1 : index
+  %dim = config.get @ae.dim : index
+  %wg = config.get @ae.wg : index
+  %wgm1 = index.sub %wg, %u : index
+  %dp = index.add %dim, %wgm1 : index
+  %gx = index.div %dp, %wg : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%x: buffer, %delta: buffer, %params: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %dim = config.get @ae.dim : index
+  %wg = config.get @ae.wg : index
+  %bx = kernel.workgroup.id<x> : index
+  %tid = kernel.workitem.id<x> : index
+  %i0 = index.mul %bx, %wg : index
+  %i = index.add %i0, %tid : index
+  %ok = index.cmp ult, %i, %dim : index
+  %x_na, %d_na, %p_na = buffer.assume.noalias %x, %delta, %params : buffer, buffer, buffer
+  %xv = buffer.view %x_na[%base] : buffer -> view<[%dim]xf32>
+  %dv = buffer.view %d_na[%base] : buffer -> view<[%dim]xf32>
+  %pv = buffer.view %p_na[%base] : buffer -> view<4xf32>
+  %sc = view.load %pv[%c0] : view<4xf32> -> f32
+  scf.if %ok {
+    %a = view.load %xv[%i] : view<[%dim]xf32> -> f32
+    %b = view.load %dv[%i] : view<[%dim]xf32> -> f32
+    %bs = scalar.mulf %b, %sc : f32
+    %s = scalar.addf %a, %bs : f32
+    view.store %s, %xv[%i] : f32, view<[%dim]xf32>
+  }
+  kernel.return
+}
+
+kernel.def @pf_residual_scaled_add_batch() {
+  %u = index.constant 1 : index
+  %dim = config.get @ae.dim : index
+  %max_m = config.get @ae.max_m : index
+  %wg = config.get @ae.wg : index
+  %wgm1 = index.sub %wg, %u : index
+  %dp = index.add %dim, %wgm1 : index
+  %gx = index.div %dp, %wg : index
+  kernel.launch.config workgroups(%gx, %max_m, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%x: buffer, %delta: buffer, %params: buffer, %meta: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %dim = config.get @ae.dim : index
+  %max_m = config.get @ae.max_m : index
+  %wg = config.get @ae.wg : index
+  %bx = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %i0 = index.mul %bx, %wg : index
+  %i = index.add %i0, %tid : index
+  %x_na, %d_na, %p_na, %m_na = buffer.assume.noalias %x, %delta, %params, %meta : buffer, buffer, buffer, buffer
+  %mv = buffer.view %m_na[%base] : buffer -> view<4xi32>
+  %m_i = view.load %mv[%c0] : view<4xi32> -> i32
+  %m_actual = index.cast %m_i : i32 to index
+  %t_ok = index.cmp ult, %t, %m_actual : index
+  %i_ok = index.cmp ult, %i, %dim : index
+  %ok = scalar.andi %t_ok, %i_ok : i1
+  %xv = buffer.view %x_na[%base] : buffer -> view<[%max_m]x[%dim]xf32>
+  %dv = buffer.view %d_na[%base] : buffer -> view<[%max_m]x[%dim]xf32>
+  %pv = buffer.view %p_na[%base] : buffer -> view<4xf32>
+  %sc = view.load %pv[%c0] : view<4xf32> -> f32
+  scf.if %ok {
+    %a = view.load %xv[%t, %i] : view<[%max_m]x[%dim]xf32> -> f32
+    %b = view.load %dv[%t, %i] : view<[%max_m]x[%dim]xf32> -> f32
+    %bs = scalar.mulf %b, %sc : f32
+    %s = scalar.addf %a, %bs : f32
+    view.store %s, %xv[%t, %i] : f32, view<[%max_m]x[%dim]xf32>
+  }
+  kernel.return
+}

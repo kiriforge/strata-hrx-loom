@@ -392,6 +392,10 @@ struct GgufFile {
   float meta_final_softcap = 0.0f;
   float meta_query_pre_attn_scalar = 0.0f;
   float meta_logit_scale = 0.0f;
+  float meta_embedding_scale = 0.0f;
+  float meta_residual_scale = 0.0f;
+  float meta_attention_scale = 0.0f;
+  uint32_t meta_rope_orig_ctx_len = 0;
   std::vector<uint8_t> meta_swa_pattern;
   std::string tok_model;
   std::string tok_pre;
@@ -538,6 +542,14 @@ struct GgufFile {
         }
       } else if (k.size() > 12 && k.compare(k.size() - 12, 12, ".logit_scale") == 0 && vt == 6) {
         if (!read_pod(meta_logit_scale)) return false;
+      } else if (k.size() > 16 && k.compare(k.size() - 16, 16, ".embedding_scale") == 0 && vt == 6) {
+        if (!read_pod(meta_embedding_scale)) return false;
+      } else if (k.size() > 15 && k.compare(k.size() - 15, 15, ".residual_scale") == 0 && vt == 6) {
+        if (!read_pod(meta_residual_scale)) return false;
+      } else if (k.size() > 16 && k.compare(k.size() - 16, 16, ".attention.scale") == 0 && vt == 6) {
+        if (!read_pod(meta_attention_scale)) return false;
+      } else if (k.size() > 37 && k.compare(k.size() - 37, 37, ".rope.scaling.original_context_length") == 0 && (vt == 4 || vt == 5)) {
+        if (!read_pod(meta_rope_orig_ctx_len)) return false;
       } else if (k.size() > 35 && k.compare(k.size() - 35, 35, ".attention.layer_norm_rms_epsilon") == 0 && vt == 6) {
         if (!read_pod(meta_rms_eps)) return false;
       } else if (k.size() > 15 && k.compare(k.size() - 15, 15, ".rope.freq_base") == 0 && vt == 6) {
@@ -4457,10 +4469,19 @@ static int run_dense_transformer(GgufFile& model,
   dc.max_seq = max_seq;
   dc.rms_eps = model.meta_rms_eps > 0.0f ? model.meta_rms_eps : 1e-5f;
   dc.post_norm_eps = (model.arch == "muse-glimmer") ? 1e-8f : 0.0f;
-  dc.logit_scale = model.meta_logit_scale > 0.0f ? model.meta_logit_scale : 1.0f;
+  // Granite GGUF stores logit_scale as a divisor (e.g. 16.0 -> multiply logits by 1/16).
+  if (model.arch == "granite" && model.meta_logit_scale > 0.0f) {
+    dc.logit_scale = 1.0f / model.meta_logit_scale;
+  } else {
+    dc.logit_scale = model.meta_logit_scale > 0.0f ? model.meta_logit_scale : 1.0f;
+  }
+  dc.embedding_scale = model.meta_embedding_scale > 0.0f ? model.meta_embedding_scale : 0.0f;
+  dc.residual_scale = model.meta_residual_scale > 0.0f ? model.meta_residual_scale : 1.0f;
+  dc.attention_scale = model.meta_attention_scale > 0.0f ? model.meta_attention_scale : 0.0f;
   dc.rope_freq_base = model.meta_rope_freq_base > 0.0f ? model.meta_rope_freq_base : 10000.0f;
   dc.rope_scaling_type = model.meta_rope_scaling_type;
   dc.rope_scaling_factor = model.meta_rope_scaling_factor > 0.0f ? model.meta_rope_scaling_factor : 1.0f;
+  dc.rope_orig_ctx_len = model.meta_rope_orig_ctx_len > 0 ? model.meta_rope_orig_ctx_len : model.meta_ctx_len;
   dc.swa_window = (int)model.meta_swa_window;
   dc.swa_pattern = model.meta_swa_pattern;
   dc.attn_softcap = model.meta_attn_softcap;
