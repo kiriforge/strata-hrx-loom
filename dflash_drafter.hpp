@@ -169,17 +169,18 @@ inline int compute_dflash_accept(
 // r10d: M=16 Dynamic Tree Speculative Decoding (zero extra GPU drafter compute)
 // ===========================================================================
 // Invariants guaranteed by build_dflash2_tree_m16 & make_dflash_chain_tree:
-//   - count in [1, 16], node 0 is always the anchor token at depth 0 (parent[0] = -1, mask[0] = 1).
+//   - count in [1, kMaxNodes (32)], node 0 is always the anchor token at depth 0 (parent[0] = -1, mask[0] = 1).
 //   - Topological order: parent[i] < i for every i in [1, count-1].
 //   - Any accepted root-to-node path [a_0, a_1, ..., a_{k-1}] therefore satisfies
-//     0 = a_0 < a_1 < ... < a_{k-1} < count <= 16, hence a_i >= i for all i,
+//     0 = a_0 < a_1 < ... < a_{k-1} < count <= 32, hence a_i >= i for all i,
 //     making ascending in-place KV/feature compaction 100% race-free.
 struct DFlashTree {
+  static constexpr int kMaxNodes = 32;
   int count = 0;
-  int32_t tokens[16] = {};
-  int32_t parent[16] = {};
-  int32_t depth[16] = {};
-  uint32_t mask[16] = {};
+  int32_t tokens[kMaxNodes] = {};
+  int32_t parent[kMaxNodes] = {};
+  int32_t depth[kMaxNodes] = {};
+  uint32_t mask[kMaxNodes] = {};
 };
 
 inline void make_dflash_chain_tree(
@@ -187,7 +188,7 @@ inline void make_dflash_chain_tree(
     const int32_t* draft_toks,
     int n_draft,
     DFlashTree& out) {
-  int n = std::min(std::max(0, n_draft), 15);
+  int n = std::min(std::max(0, n_draft), DFlashTree::kMaxNodes - 1);
   out.count = 1 + n;
   out.tokens[0] = anchor_id;
   out.parent[0] = -1;
@@ -229,12 +230,12 @@ inline void build_dflash2_tree_m16(
   out.depth[0] = 0;
   out.mask[0] = 1u;
 
-  int node_cap = std::min(std::max(1, max_nodes), std::min<int>((int)block_size, 16));
+  int node_cap = std::min(std::max(1, max_nodes), DFlashTree::kMaxNodes);
   int depth_cap = std::min(std::max(0, max_depth), std::min<int>((int)block_size - 1, 15));
   if (node_cap <= 1 || depth_cap <= 0 || top_k == 0 || rank == 0 || vocab_size == 0) return;
 
   float inv_temp = (temp > 1e-4f) ? (1.0f / temp) : 1.0f;
-  int branch_cap = std::min<int>(std::max(1, max_branch), (int)top_k);
+  int branch_cap = std::min<int>(std::max(1, max_branch), std::min<int>((int)top_k, 16));
 
   struct FrontierCand {
     float cum_logp;
@@ -244,8 +245,8 @@ inline void build_dflash2_tree_m16(
   };
   std::vector<FrontierCand> frontier;
   frontier.reserve((size_t)(node_cap * branch_cap));
-  float node_cum_logp[16] = {};
-  int node_children[16] = {};
+  float node_cum_logp[DFlashTree::kMaxNodes] = {};
+  int node_children[DFlashTree::kMaxNodes] = {};
   node_cum_logp[0] = 0.0f;
 
   std::vector<float> cond(rank, 0.0f);
@@ -346,7 +347,9 @@ inline void build_dflash2_tree_m16(
     out.mask[idx] = out.mask[best.parent] | (1u << (uint32_t)idx);
     node_cum_logp[idx] = best.cum_logp;
     node_children[best.parent]++;
-    expand_node(idx);
+    if (out.count < node_cap) {
+      expand_node(idx);
+    }
   }
 }
 
@@ -1088,6 +1091,42 @@ struct DFlashDrafter {
     }
   }
 
+  bool emit_df_gu_fused(std::vector<dt::DenseTransformerEngine::DispatchItem>& list,
+                        const dt::DenseTensorDesc& tg,
+                        const dt::DenseTensorDesc& tu,
+                        hrx_hal_buffer_t* wg,
+                        hrx_hal_buffer_t* wu,
+                        hrx_hal_buffer_t* x_f16,
+                        hrx_hal_buffer_t* ff_f16,
+                        hrx_hal_buffer_t* meta_buf,
+                        int m_cap,
+                        bool enable,
+                        dt::DenseTransformerEngine& target_eng) {
+    if (!enable || hrx_hal_runtime_is_gfx12(rt) == 0) return false;
+    const char* sym = dt::DenseTransformerEngine::select_vf_gu_sym(
+        tg.type, tu.type, false, false, tg.dims[0], tu.dims[0], tg.dims[1], tu.dims[1], m_cap, true);
+    if (!sym) return false;
+    uint64_t cols = tg.dims[0];
+    uint64_t rows = tg.dims[1];
+    std::ostringstream c;
+    c << "config.def @wd.rows = " << rows << " : index\n"
+      << "config.def @wd.cols = " << cols << " : index\n"
+      << "config.def @wd.bpr32 = " << std::max<uint64_t>(1, cols / 32) << " : index\n"
+      << "config.def @wd.bpr256 = " << std::max<uint64_t>(1, cols / 256) << " : index\n"
+      << "config.def @wd.max_m = " << m_cap << " : index\n"
+      << "config.def @wd.wg = 256 : index\n"
+      << "config.def @wd.act = 0 : index\n";
+    if (tg.type == 21) {
+      if (!target_eng.b_iq3s_grid) target_eng.b_iq3s_grid = target_eng.upload_new_vram(kIq3sGridU32, sizeof(kIq3sGridU32));
+      push_item(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym),
+                {wg, wu, target_eng.b_iq3s_grid, x_f16, ff_f16, meta_buf});
+    } else {
+      push_item(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym),
+                {wg, wu, x_f16, ff_f16, meta_buf});
+    }
+    return true;
+  }
+
   hrx_hal_cmdbuf_t* compile_minbar(std::vector<dt::DenseTransformerEngine::DispatchItem>& items,
                                    std::vector<hrx_hal_dispatch_desc_t>& descs,
                                    const char* label,
@@ -1122,6 +1161,7 @@ struct DFlashDrafter {
       if (sym == "pd_rmsnorm_f16_batch") return {it.bufs[2]};
       if (sym == "pd_rmsnorm_q8_1_batch") return {it.bufs[2], it.bufs[3]};
       if (sym == "df_rmsnorm_q8_1_f16") return {it.bufs[2], it.bufs[3]};
+      if (sym == "df_rmsnorm_f32_f16_batch") return {it.bufs[2], it.bufs[3]};
       if (sym == "pd_swiglu_f16_batch") return {it.bufs[2]};
       if (sym == "pd_swiglu_q8_1_batch") return {it.bufs[0], it.bufs[2]};
       if (sym == "pf_quantize_f32_to_q8_1_batch") return {it.bufs[1]};
@@ -1306,6 +1346,18 @@ struct DFlashDrafter {
     }
     bool draft_use_i8 = (!draft_use_dp4a && dt::DenseTransformerEngine::use_wmma_i8() && B <= 16 && (B % 16) == 0);
     bool draft_use_q8_pipe = (draft_use_dp4a || draft_use_i8);
+    bool use_df_norm_fused = !draft_use_q8_pipe;
+    if (const char* enf = std::getenv("STRATA_HRX_DF_NORM_FUSED")) {
+      if (std::string(enf) == "0") use_df_norm_fused = false;
+    }
+    bool use_df_gu_fused = !draft_use_q8_pipe;
+    if (const char* egf = std::getenv("STRATA_HRX_DF_GU_FUSED")) {
+      if (std::string(egf) == "0") use_df_gu_fused = false;
+    }
+    hrx_hal_kernel_t* k_norm_f32_f16 = use_df_norm_fused
+        ? get_kernel("dflash_fast_ops.loom", pbc, "df_rmsnorm_f32_f16_batch")
+        : nullptr;
+    int df_gu_fused_layers = 0;
     const char* gqa_sym = (kv_type == dt::KV_F16) ? (draft_use_q8_pipe ? "df_noncausal_gqa_q8_1_f16kv" : "df_noncausal_gqa_f16_f16kv")
                         : (kv_type == dt::KV_Q8_0) ? (draft_use_q8_pipe ? "df_noncausal_gqa_q8_1_q8kv" : "df_noncausal_gqa_f16_q8kv")
                         : (draft_use_q8_pipe ? "df_noncausal_gqa_q8_1_f32kv" : "df_noncausal_gqa_f16_f32kv");
@@ -1323,8 +1375,12 @@ struct DFlashDrafter {
       std::string pfx = "blk." + std::to_string(l) + ".";
       auto& lw = layers[l];
       // Attn sub-layer
-      push_item(draft_items, k_norm_q8, {dr_x, lw.attn_norm, dr_xn, dr_q8_embd, b_params_norm, dr_meta});
-      push_item(draft_items, k_norm_f16, {dr_x, lw.attn_norm, dr_x_f16, b_params_norm, dr_meta});
+      if (k_norm_f32_f16) {
+        push_item(draft_items, k_norm_f32_f16, {dr_x, lw.attn_norm, dr_xn, dr_x_f16, b_params_norm, dr_meta});
+      } else {
+        push_item(draft_items, k_norm_q8, {dr_x, lw.attn_norm, dr_xn, dr_q8_embd, b_params_norm, dr_meta});
+        push_item(draft_items, k_norm_f16, {dr_x, lw.attn_norm, dr_x_f16, b_params_norm, dr_meta});
+      }
       emit_wmma(draft_items, gguf.tensors.at(pfx + "attn_conv_proj.weight"), lw.attn_conv_proj, dr_x_f16, dr_dyn, dr_meta, B, target_eng);
       if (draft_use_q8_pipe) {
         push_item(draft_items, k_conv_q8, {dr_xn, dr_dyn, lw.attn_conv_base, dr_q8_embd, dr_conv_meta_s0});
@@ -1347,8 +1403,12 @@ struct DFlashDrafter {
       push_item(draft_items, k_res_add, {dr_x, dr_conv_f32, dr_meta});
 
       // FFN sub-layer
-      push_item(draft_items, k_norm_q8, {dr_x, lw.ffn_norm, dr_xn, dr_q8_embd, b_params_norm, dr_meta});
-      push_item(draft_items, k_norm_f16, {dr_x, lw.ffn_norm, dr_x_f16, b_params_norm, dr_meta});
+      if (k_norm_f32_f16) {
+        push_item(draft_items, k_norm_f32_f16, {dr_x, lw.ffn_norm, dr_xn, dr_x_f16, b_params_norm, dr_meta});
+      } else {
+        push_item(draft_items, k_norm_q8, {dr_x, lw.ffn_norm, dr_xn, dr_q8_embd, b_params_norm, dr_meta});
+        push_item(draft_items, k_norm_f16, {dr_x, lw.ffn_norm, dr_x_f16, b_params_norm, dr_meta});
+      }
       emit_wmma(draft_items, gguf.tensors.at(pfx + "ffn_conv_proj.weight"), lw.ffn_conv_proj, dr_x_f16, dr_dyn, dr_meta, B, target_eng);
       if (draft_use_q8_pipe) {
         push_item(draft_items, k_conv_q8, {dr_xn, dr_dyn, lw.ffn_conv_base, dr_q8_embd, dr_conv_meta_s0});
@@ -1358,9 +1418,15 @@ struct DFlashDrafter {
         emit_df_q8_gemm(gguf.tensors.at(pfx + "ffn_down.weight"), lw.wd, dr_q8_ff, dr_proj_out, dr_ff_gate);
       } else {
         push_item(draft_items, k_conv_f16, {dr_xn, dr_dyn, lw.ffn_conv_base, dr_conv_f16, dr_conv_meta_s0});
-        emit_wmma(draft_items, gguf.tensors.at(pfx + "ffn_gate.weight"), lw.wg, dr_conv_f16, dr_ff_gate, dr_meta, B, target_eng);
-        emit_wmma(draft_items, gguf.tensors.at(pfx + "ffn_up.weight"), lw.wu, dr_conv_f16, dr_ff_up, dr_meta, B, target_eng);
-        push_item(draft_items, k_swiglu_f16, {dr_ff_gate, dr_ff_up, dr_ff_f16, dr_meta});
+        const auto& tg_df = gguf.tensors.at(pfx + "ffn_gate.weight");
+        const auto& tu_df = gguf.tensors.at(pfx + "ffn_up.weight");
+        if (emit_df_gu_fused(draft_items, tg_df, tu_df, lw.wg, lw.wu, dr_conv_f16, dr_ff_f16, dr_meta, B, use_df_gu_fused, target_eng)) {
+          df_gu_fused_layers++;
+        } else {
+          emit_wmma(draft_items, tg_df, lw.wg, dr_conv_f16, dr_ff_gate, dr_meta, B, target_eng);
+          emit_wmma(draft_items, tu_df, lw.wu, dr_conv_f16, dr_ff_up, dr_meta, B, target_eng);
+          push_item(draft_items, k_swiglu_f16, {dr_ff_gate, dr_ff_up, dr_ff_f16, dr_meta});
+        }
         emit_wmma(draft_items, gguf.tensors.at(pfx + "ffn_down.weight"), lw.wd, dr_ff_f16, dr_proj_out, dr_meta, B, target_eng);
       }
       push_item(draft_items, k_conv_f32, {dr_proj_out, dr_dyn, lw.ffn_conv_base, dr_conv_f32, dr_conv_meta_s1});
@@ -1379,6 +1445,10 @@ struct DFlashDrafter {
     }
     emit_wmma(draft_items, gguf.tensors.at("selector_hidden.weight"), b_selector_hidden, dr_x_f16, dr_gate, dr_meta, B, target_eng);
     push_item(draft_items, get_kernel("dflash_ops.loom", dbc, "df_topk16_rows"), {dr_logits, dr_cand_ids, dr_unary_vals, dr_meta});
+    if (log_fp) {
+      std::fprintf(log_fp, "[DFLASH2] opt: norm_fused=%d gu_fused=%d(%d/%u)\n",
+                   k_norm_f32_f16 ? 1 : 0, use_df_gu_fused ? 1 : 0, df_gu_fused_layers, cfg.n_layer);
+    }
     draft_cmd = compile_minbar(draft_items, draft_descs,
                                draft_use_i8 ? "DF-DRAFT-B16-WMMA-I8" : (draft_use_dp4a ? "DF-DRAFT-B16-DP4A" : "DF-DRAFT-B16"),
                                nullptr, log_fp, &target_eng);

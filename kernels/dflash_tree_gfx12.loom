@@ -12,8 +12,8 @@
 //
 // Buffer layouts:
 //   meta         : view<4xi32>  = [m_actual, base_pos, max_seq, reserved]
-//   tree_info    : view<32xi32> = [depth[0..15], mask[0..15]]
-//   compact_meta : view<20xi32> = [n_commit, base_pos, 0, 0, src_node[0..15]]
+//   tree_info    : view<64xi32> = [depth[0..31], mask[0..31]]
+//   compact_meta : view<36xi32> = [n_commit, base_pos, 0, 0, src_node[0..31]]
 
 amdgpu.target<gfx12-generic> @rdna4_w32 {subgroup_size = 32}
 
@@ -164,8 +164,8 @@ func.def inline @tr_qknorm_rope_kv_write_core(
   scf.if %t_ok {
     %bp_i = view.load %mtv[%c1] : view<4xi32> -> i32
     %bp = index.cast %bp_i : i32 to index
-    %trv = buffer.view %tr_na[%base] : buffer -> view<32xi32>
-    %depth_i = view.load %trv[%t] : view<32xi32> -> i32
+    %trv = buffer.view %tr_na[%base] : buffer -> view<64xi32>
+    %depth_i = view.load %trv[%t] : view<64xi32> -> i32
     %depth = index.cast %depth_i : i32 to index
 
     %rope_pos_raw = index.add %bp, %depth : index
@@ -577,7 +577,7 @@ func.def inline @tr_fa2_gqa_split_core(
       buffer.assume.noalias %q, %k_cache, %v_cache, %part_o, %part_ml, %params4, %meta, %tree_info
       : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
   %mtv = buffer.view %mt_na[%base] : buffer -> view<4xi32>
-  %trv = buffer.view %tr_na[%base] : buffer -> view<32xi32>
+  %trv = buffer.view %tr_na[%base] : buffer -> view<64xi32>
   %ma_i = view.load %mtv[%c0] : view<4xi32> -> i32
   %ma_raw = index.cast %ma_i : i32 to index
   %ma = index.assume %ma_raw [ge(%ma_raw, 0), le(%ma_raw, %max_m)] : index
@@ -708,10 +708,10 @@ func.def inline @tr_fa2_gqa_split_core(
         %gr = index.add %q_base, %r : index
         %r_in_m = index.cmp ult, %gr, %ma : index
         %gr_safe = scf.select %r_in_m, %gr, %c0 : index
-        %depth_i = view.load %trv[%gr_safe] : view<32xi32> -> i32
+        %depth_i = view.load %trv[%gr_safe] : view<64xi32> -> i32
         %depth = index.cast %depth_i : i32 to index
-        %mask_idx = index.add %gr_safe, %c16 : index
-        %mask_i = view.load %trv[%mask_idx] : view<32xi32> -> i32
+        %mask_idx = index.add %gr_safe, %c32 : index
+        %mask_i = view.load %trv[%mask_idx] : view<64xi32> -> i32
         %q_pos = index.add %bp, %depth : index
         %q_end = index.add %q_pos, %c1 : index
         %swa_act = index.cmp ugt, %q_end, %swa_idx : index
@@ -954,7 +954,7 @@ func.def inline @tr_fa2_gqa_direct_core(
       buffer.assume.noalias %q, %k_cache, %v_cache, %out_f16, %params4, %meta, %tree_info
       : buffer, buffer, buffer, buffer, buffer, buffer, buffer
   %mtv = buffer.view %mt_na[%base] : buffer -> view<4xi32>
-  %trv = buffer.view %tr_na[%base] : buffer -> view<32xi32>
+  %trv = buffer.view %tr_na[%base] : buffer -> view<64xi32>
   %ma_i = view.load %mtv[%c0] : view<4xi32> -> i32
   %ma_raw = index.cast %ma_i : i32 to index
   %ma = index.assume %ma_raw [ge(%ma_raw, 0), le(%ma_raw, %max_m)] : index
@@ -1061,10 +1061,10 @@ func.def inline @tr_fa2_gqa_direct_core(
         %gr = index.add %q_base, %r : index
         %r_in_m = index.cmp ult, %gr, %ma : index
         %gr_safe = scf.select %r_in_m, %gr, %c0 : index
-        %depth_i = view.load %trv[%gr_safe] : view<32xi32> -> i32
+        %depth_i = view.load %trv[%gr_safe] : view<64xi32> -> i32
         %depth = index.cast %depth_i : i32 to index
-        %mask_idx = index.add %gr_safe, %c16 : index
-        %mask_i = view.load %trv[%mask_idx] : view<32xi32> -> i32
+        %mask_idx = index.add %gr_safe, %c32 : index
+        %mask_i = view.load %trv[%mask_idx] : view<64xi32> -> i32
         %q_pos = index.add %bp, %depth : index
         %q_end = index.add %q_pos, %c1 : index
         %swa_act = index.cmp ugt, %q_end, %swa_idx : index
@@ -1417,8 +1417,8 @@ kernel.def target(@rdna4_w32) @dt_tree_attn_split_combine_f16() {
 
 // ===========================================================================
 // 3. In-place Tree Compaction: KV Cache (Q8_0 / F16 / F32) & DFlash Target Feats (F16)
-//    compact_meta: view<20xi32> = [n_commit, base_pos, 0, 0, src_node[0..15]]
-//    Invariant: 0 = src_node[0] < src_node[1] < ... < src_node[n_commit-1] < 16,
+//    compact_meta: view<36xi32> = [n_commit, base_pos, 0, 0, src_node[0..31]]
+//    Invariant: 0 = src_node[0] < src_node[1] < ... < src_node[n_commit-1] < 32,
 //               so src_node[i] >= i for all i -> sequential ascending loop is 100% race-free!
 // ===========================================================================
 kernel.def target(@rdna4_w32) @dt_tree_compact_kv_q8_0() {
@@ -1449,22 +1449,22 @@ kernel.def target(@rdna4_w32) @dt_tree_compact_kv_q8_0() {
 
   %kc_na, %vc_na, %fl_na, %cm_na = buffer.assume.noalias %k_cache, %v_cache, %flags5_buf, %compact_meta : buffer, buffer, buffer, buffer
   %flv = buffer.view %fl_na[%base] : buffer -> view<5xi32>
-  %cmv = buffer.view %cm_na[%base] : buffer -> view<20xi32>
+  %cmv = buffer.view %cm_na[%base] : buffer -> view<36xi32>
   %cap_i = view.load %flv[%c4] : view<5xi32> -> i32
   %cap_pos = scalar.cmpi sgt, %cap_i, %c0_i : i32
   %cap_cast = index.cast %cap_i : i32 to index
   %kv_cap_r = scf.select %cap_pos, %cap_cast, %max_seq : index
   %kv_cap = index.assume %kv_cap_r [ge(%kv_cap_r, 1), le(%kv_cap_r, %max_seq)] : index
 
-  %nc_i = view.load %cmv[%c0] : view<20xi32> -> i32
+  %nc_i = view.load %cmv[%c0] : view<36xi32> -> i32
   %nc_raw = index.cast %nc_i : i32 to index
   %nc = index.assume %nc_raw [ge(%nc_raw, 0), le(%nc_raw, %max_m)] : index
-  %bp_i = view.load %cmv[%c1] : view<20xi32> -> i32
+  %bp_i = view.load %cmv[%c1] : view<36xi32> -> i32
   %bp = index.cast %bp_i : i32 to index
 
   scf.for %i = [%c0 to %nc step %c1] {
     %m_idx = index.add %c4, %i : index
-    %src_i = view.load %cmv[%m_idx] : view<20xi32> -> i32
+    %src_i = view.load %cmv[%m_idx] : view<36xi32> -> i32
     %src = index.cast %src_i : i32 to index
     %need = index.cmp ne, %src, %i : index
     scf.if %need {
@@ -1531,7 +1531,7 @@ kernel.def target(@rdna4_w32) @dt_tree_compact_kv_f16() {
 
   %kc_na, %vc_na, %fl_na, %cm_na = buffer.assume.noalias %k_cache, %v_cache, %flags5_buf, %compact_meta : buffer, buffer, buffer, buffer
   %flv = buffer.view %fl_na[%base] : buffer -> view<5xi32>
-  %cmv = buffer.view %cm_na[%base] : buffer -> view<20xi32>
+  %cmv = buffer.view %cm_na[%base] : buffer -> view<36xi32>
   %kcv = buffer.view %kc_na[%base] : buffer -> view<[%max_seq]x[%nkv]x[%hd]xf16>
   %vcv = buffer.view %vc_na[%base] : buffer -> view<[%max_seq]x[%nkv]x[%hd]xf16>
 
@@ -1541,15 +1541,15 @@ kernel.def target(@rdna4_w32) @dt_tree_compact_kv_f16() {
   %kv_cap_r = scf.select %cap_pos, %cap_cast, %max_seq : index
   %kv_cap = index.assume %kv_cap_r [ge(%kv_cap_r, 1), le(%kv_cap_r, %max_seq)] : index
 
-  %nc_i = view.load %cmv[%c0] : view<20xi32> -> i32
+  %nc_i = view.load %cmv[%c0] : view<36xi32> -> i32
   %nc_raw = index.cast %nc_i : i32 to index
   %nc = index.assume %nc_raw [ge(%nc_raw, 0), le(%nc_raw, %max_m)] : index
-  %bp_i = view.load %cmv[%c1] : view<20xi32> -> i32
+  %bp_i = view.load %cmv[%c1] : view<36xi32> -> i32
   %bp = index.cast %bp_i : i32 to index
 
   scf.for %i = [%c0 to %nc step %c1] {
     %m_idx = index.add %c4, %i : index
-    %src_i = view.load %cmv[%m_idx] : view<20xi32> -> i32
+    %src_i = view.load %cmv[%m_idx] : view<36xi32> -> i32
     %src = index.cast %src_i : i32 to index
     %need = index.cmp ne, %src, %i : index
     scf.if %need {
@@ -1590,7 +1590,7 @@ kernel.def target(@rdna4_w32) @dt_tree_compact_kv_f32() {
 
   %kc_na, %vc_na, %fl_na, %cm_na = buffer.assume.noalias %k_cache, %v_cache, %flags5_buf, %compact_meta : buffer, buffer, buffer, buffer
   %flv = buffer.view %fl_na[%base] : buffer -> view<5xi32>
-  %cmv = buffer.view %cm_na[%base] : buffer -> view<20xi32>
+  %cmv = buffer.view %cm_na[%base] : buffer -> view<36xi32>
   %kcv = buffer.view %kc_na[%base] : buffer -> view<[%max_seq]x[%nkv]x[%hd]xf32>
   %vcv = buffer.view %vc_na[%base] : buffer -> view<[%max_seq]x[%nkv]x[%hd]xf32>
 
@@ -1600,15 +1600,15 @@ kernel.def target(@rdna4_w32) @dt_tree_compact_kv_f32() {
   %kv_cap_r = scf.select %cap_pos, %cap_cast, %max_seq : index
   %kv_cap = index.assume %kv_cap_r [ge(%kv_cap_r, 1), le(%kv_cap_r, %max_seq)] : index
 
-  %nc_i = view.load %cmv[%c0] : view<20xi32> -> i32
+  %nc_i = view.load %cmv[%c0] : view<36xi32> -> i32
   %nc_raw = index.cast %nc_i : i32 to index
   %nc = index.assume %nc_raw [ge(%nc_raw, 0), le(%nc_raw, %max_m)] : index
-  %bp_i = view.load %cmv[%c1] : view<20xi32> -> i32
+  %bp_i = view.load %cmv[%c1] : view<36xi32> -> i32
   %bp = index.cast %bp_i : i32 to index
 
   scf.for %i = [%c0 to %nc step %c1] {
     %m_idx = index.add %c4, %i : index
-    %src_i = view.load %cmv[%m_idx] : view<20xi32> -> i32
+    %src_i = view.load %cmv[%m_idx] : view<36xi32> -> i32
     %src = index.cast %src_i : i32 to index
     %need = index.cmp ne, %src, %i : index
     scf.if %need {
@@ -1653,13 +1653,13 @@ kernel.def target(@rdna4_w32) @dt_tree_compact_feats_f16() {
   scf.if %in_b {
     %f_na, %cm_na = buffer.assume.noalias %feats_f16, %compact_meta : buffer, buffer
     %fv = buffer.view %f_na[%base] : buffer -> view<[%max_m]x[%fdim]xf16>
-    %cmv = buffer.view %cm_na[%base] : buffer -> view<20xi32>
-    %nc_i = view.load %cmv[%c0] : view<20xi32> -> i32
+    %cmv = buffer.view %cm_na[%base] : buffer -> view<36xi32>
+    %nc_i = view.load %cmv[%c0] : view<36xi32> -> i32
     %nc_raw = index.cast %nc_i : i32 to index
     %nc = index.assume %nc_raw [ge(%nc_raw, 0), le(%nc_raw, %max_m)] : index
     scf.for %i = [%c0 to %nc step %c1] {
       %m_idx = index.add %c4, %i : index
-      %src_i = view.load %cmv[%m_idx] : view<20xi32> -> i32
+      %src_i = view.load %cmv[%m_idx] : view<36xi32> -> i32
       %src_raw = index.cast %src_i : i32 to index
       %src = index.assume %src_raw [ge(%src_raw, 0), lt(%src_raw, %max_m)] : index
       %need = index.cmp ne, %src, %i : index

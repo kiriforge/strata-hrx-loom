@@ -4594,13 +4594,16 @@ static int run_dense_transformer(GgufFile& model,
           return 1;
         }
         eng.enable_dflash_hooks(drafter->cfg.target_layers, (int)drafter->cfg.block_size, log_fp);
-        drafter->ensure_graphs(eng, log_fp);
         dflash_active = true;
       }
     }
-    // Repack IQ3_S tensors in-place into RP_Q4_IQ3S (136 B) using post-DFlash spare VRAM,
-    // strictly before build_graphs() so decode/verify/prefill all see the repacked buffers.
+    // Round 13b: Repack IQ tensors in-place using post-DFlash spare VRAM strictly BEFORE
+    // drafter->ensure_graphs() and eng.build_graphs() so PF-DENSE-FULL, VF-DFLASH-T16, and
+    // FULL-DENSE all record against the repacked buffers and RP_Q4 kernels (and before pf_ws alloc).
     eng.repack_iq_to_r4(iq_repack_mode, model.fp, model.data_offset, log_fp);
+    if (dflash_active) {
+      drafter->ensure_graphs(eng, log_fp);
+    }
     eng.build_graphs(log_fp);
 
     auto decode_piece = [&](int32_t tok) -> std::string {
@@ -4959,7 +4962,8 @@ static int run_dense_transformer(GgufFile& model,
             if (eng.is_verify_tree_enabled()) {
               strata::dflash::DFlashTree tree;
               if (!used_suffix) {
-                drafter->draft_tree_block(ct, cp, max_v, max_v - 1, eng, tree, nullptr);
+                int max_tree_nodes = std::min(eng.verify_max_m(), (dc.max_seq - 4) - cp);
+                drafter->draft_tree_block(ct, cp, max_tree_nodes, max_v - 1, eng, tree, nullptr);
               } else {
                 drafter->flush_pending_inject(nullptr);
                 int nd = std::min<int>((int)draft_toks.size(), max_v - 1);
@@ -5263,7 +5267,8 @@ static int run_dense_transformer(GgufFile& model,
             if (eng.is_verify_tree_enabled()) {
               strata::dflash::DFlashTree tree;
               if (!used_suffix) {
-                drafter->draft_tree_block(ct, cp, max_v, max_v - 1, eng, tree, &d_us);
+                int max_tree_nodes = std::min(eng.verify_max_m(), (dc.max_seq - 4) - cp);
+                drafter->draft_tree_block(ct, cp, max_tree_nodes, max_v - 1, eng, tree, &d_us);
                 df_draft_ms += (now_ms() - td_s);
                 df_draft_gpu_ms += d_us / 1000.0;
               } else {
@@ -5382,10 +5387,10 @@ static int run_dense_transformer(GgufFile& model,
         if (df_rounds > 0) {
           if (eng.is_verify_tree_enabled()) {
             std::printf("\n[DFLASH2] rounds=%d total_gen=%zu mean_accept=%.2f accept_rate=%.2f%% suffix_hits=%d/%d "
-                        "tree=1 branch_hits=%d/%d compact_ms=%.2f(gpu=%.2f) "
+                        "tree=1(M=%d) branch_hits=%d/%d compact_ms=%.2f(gpu=%.2f) "
                         "draft_ms=%.2f(gpu=%.2f) verify_ms=%.2f(gpu=%.2f) inject_ms=%.2f(gpu=%.2f) e2e_tps=%.2f\n",
                         df_rounds, gen_ids.size(), df_mean_acc, df_acc_rate, df_suffix_hits, df_rounds,
-                        df_tree_branch_hits, df_rounds, df_compact_ms, df_compact_gpu_ms,
+                        eng.verify_max_m(), df_tree_branch_hits, df_rounds, df_compact_ms, df_compact_gpu_ms,
                         df_draft_ms, df_draft_gpu_ms, df_verify_ms, df_verify_gpu_ms,
                         df_inject_ms, df_inject_gpu_ms, e2e_tps);
           } else {
@@ -5493,7 +5498,7 @@ int main(int argc, char** argv) {
   std::string dflash_path;
   int dflash_block = 0;
   std::string suffix_mode = "auto";
-  std::string iq_repack_mode = "0";
+  std::string iq_repack_mode = "auto";
   int prefix_slots = 1;
   std::string prefix_cache_dir;
   float temperature = 0.0f;
