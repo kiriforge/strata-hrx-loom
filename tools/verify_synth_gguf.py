@@ -42,6 +42,7 @@ GGUF_TYPE_ARRAY = 9
 
 GGML_F32 = 0
 GGML_F16 = 1
+GGML_BF16 = 30
 GGML_Q4_0 = 2
 GGML_Q8_0 = 8
 GGML_Q3_K = 11
@@ -1040,9 +1041,17 @@ def _apply_rope_2d_f32(x: np.ndarray, grid: int, n_head: int, hd: int, cls_skip:
     return np.concatenate([y0, y1], axis=-1).reshape(n_tok, n_head * hd).astype(np.float32)
 
 
+
+def _make_bf16_tensor(rng: np.random.Generator, shape: Tuple[int, ...], scale: float = 0.08, bias: float = 0.0) -> Tuple[int, bytes, np.ndarray]:
+    arr = (rng.normal(0.0, scale, size=shape) + bias).astype(np.float32)
+    u32 = arr.view(np.uint32)
+    bf16 = ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+    deq = (bf16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    return GGML_BF16, bf16.tobytes(), deq
+
 def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, use_gelu: bool = True,
                            use_rmsnorm: bool = False, use_swiglu: bool = False, use_2d_rope: bool = False,
-                           has_class_embd: bool = True, siglip2_proj: bool = False, img_seed_offset: int = 0):
+                           has_class_embd: bool = True, siglip2_proj: bool = False, img_seed_offset: int = 0, use_bf16_q40: bool = False):
     rng = np.random.default_rng(seed)
     img_sz = 32
     ps = 8 if spatial_merge == 2 else 16
@@ -1097,6 +1106,11 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
     weights = {}
 
     def add_f32(name: str, shape: Tuple[int, ...], scale: float = 0.08, bias: float = 0.0):
+        if use_bf16_q40 and (name.endswith(".weight") or name == "v.class_embd"):
+            qt, raw_b, deq = _make_bf16_tensor(rng, shape, scale=scale, bias=bias)
+            tensors.append((name, list(reversed(shape)), qt, raw_b))
+            weights[name] = deq
+            return
         arr = (rng.normal(0.0, scale, size=shape) + bias).astype(np.float32)
         tensors.append((name, list(reversed(shape)), GGML_F32, arr.tobytes()))
         weights[name] = arr
@@ -1110,13 +1124,24 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
             qt, raw_b, deq = _make_f16_tensor(rng, (rows, cols), scale=scale)
             tensors.append((name, [cols, rows], qt, raw_b))
             weights[name] = deq
+        elif qtype == GGML_BF16:
+            qt, raw_b, deq = _make_bf16_tensor(rng, (rows, cols), scale=scale)
+            tensors.append((name, [cols, rows], qt, raw_b))
+            weights[name] = deq
+        elif qtype == GGML_Q4_0:
+            qt, raw_b, deq = make_q4_0_tensor(rng, rows, cols, scale=scale)
+            tensors.append((name, [cols, rows], qt, raw_b))
+            weights[name] = deq
         else:
             qt, raw_b, deq = make_q8_0_tensor(rng, rows, cols, scale=scale)
             tensors.append((name, [cols, rows], qt, raw_b))
             weights[name] = deq
 
-    # Patch embedding (F16 weight with 4D GGUF shape [ps, ps, 3, d_vis])
-    qt_p, raw_p, deq_p = _make_f16_tensor(rng, (d_vis, pdim), scale=0.05)
+    # Patch embedding (F16 or BF16 weight with 4D GGUF shape [ps, ps, 3, d_vis])
+    if use_bf16_q40:
+        qt_p, raw_p, deq_p = _make_bf16_tensor(rng, (d_vis, pdim), scale=0.05)
+    else:
+        qt_p, raw_p, deq_p = _make_f16_tensor(rng, (d_vis, pdim), scale=0.05)
     tensors.append(("v.patch_embd.weight", [ps, ps, 3, d_vis], qt_p, raw_p))
     weights["v.patch_embd.weight"] = deq_p
     add_f32("v.patch_embd.bias", (d_vis,), scale=0.02)
@@ -1131,8 +1156,8 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
         add_f32(p + "ln1.weight", (d_vis,), scale=0.05, bias=1.0)
         if not use_rmsnorm:
             add_f32(p + "ln1.bias", (d_vis,), scale=0.02)
-        qt_attn = GGML_F16 if l == 0 else GGML_Q8_0
-        qt_ffn  = GGML_F32 if l == 0 else GGML_Q8_0
+        qt_attn = (GGML_BF16 if l == 0 else GGML_Q4_0) if use_bf16_q40 else (GGML_F16 if l == 0 else GGML_Q8_0)
+        qt_ffn  = (GGML_BF16 if l == 0 else GGML_Q4_0) if use_bf16_q40 else (GGML_F32 if l == 0 else GGML_Q8_0)
         for sfx in ("attn_q", "attn_k", "attn_v", "attn_out"):
             add_mat(p + sfx + ".weight", qt_attn, d_vis, d_vis, scale=0.06)
             add_f32(p + sfx + ".bias", (d_vis,), scale=0.02)
@@ -1159,9 +1184,9 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
         add_f32("mm.input_projection.bias", (llm_n_embd,), scale=0.02)
     else:
         # 2-layer MLP projector (mm.0 F16 + GELU + mm.2 F32 -> llm_n_embd)
-        add_mat("mm.0.weight", GGML_F16, llm_n_embd, proj_in_dim, scale=0.06)
+        add_mat("mm.0.weight", GGML_Q4_0 if use_bf16_q40 else GGML_F16, llm_n_embd, proj_in_dim, scale=0.06)
         add_f32("mm.0.bias", (llm_n_embd,), scale=0.02)
-        add_mat("mm.2.weight", GGML_F32, llm_n_embd, llm_n_embd, scale=0.06)
+        add_mat("mm.2.weight", GGML_BF16 if use_bf16_q40 else GGML_F32, llm_n_embd, llm_n_embd, scale=0.06)
         add_f32("mm.2.bias", (llm_n_embd,), scale=0.02)
 
     # Exact FP32 ViT reference helper (reusable for multi-image)
@@ -1426,6 +1451,7 @@ ALL_MODELS = [
     ("synth_vlm_qwen25vl_swiglu", 208),
     ("synth_vlm_qwen25vl_rope2d", 225),
     ("synth_vlm_gemma_siglip2_multi", 245),
+    ("synth_vlm_bf16_q40_mmproj", 261),
 ]
 
 
@@ -1456,7 +1482,7 @@ def main() -> int:
         mmproj_path = ""
         image_paths = []
         ref_vis_emb = None
-        if mname in ("synth_vlm_mmproj", "synth_vlm_merge2x2_qgelu", "synth_vlm_qwen25vl_swiglu", "synth_vlm_qwen25vl_rope2d", "synth_vlm_gemma_siglip2_multi"):
+        if mname in ("synth_vlm_mmproj", "synth_vlm_merge2x2_qgelu", "synth_vlm_qwen25vl_swiglu", "synth_vlm_qwen25vl_rope2d", "synth_vlm_gemma_siglip2_multi", "synth_vlm_bf16_q40_mmproj"):
             cfg, kv, tensors, weights = build_synth_model("synth_q40_iq4nl_q3k", seed)
             gguf_path = os.path.join(work_dir, f"{mname}_llm.gguf")
             write_gguf(gguf_path, kv, tensors)
@@ -1472,7 +1498,8 @@ def main() -> int:
                 use_swiglu=is_q25,
                 use_2d_rope=is_rope2d,
                 has_class_embd=(not is_siglip2),
-                siglip2_proj=is_siglip2)
+                siglip2_proj=is_siglip2,
+                use_bf16_q40=(mname == "synth_vlm_bf16_q40_mmproj"))
             mmproj_path = os.path.join(work_dir, f"{mname}_mmproj.gguf")
             write_gguf(mmproj_path, v_kv, v_tensors)
             png_b64_uris = []

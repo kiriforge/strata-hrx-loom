@@ -43,8 +43,12 @@ struct GgufTensorInfo {
   uint64_t nbytes() const {
     uint64_t n = nelements();
     if (type == 0) return n * 4;
-    if (type == 1) return n * 2;
+    if (type == 1 || type == 30) return n * 2;
+    if (type == 2) return (n / 32) * 18;
     if (type == 8) return (n / 32) * 34;
+    if (type == 12) return (n / 256) * 144;
+    if (type == 13) return (n / 256) * 176;
+    if (type == 14) return (n / 256) * 210;
     return 0;
   }
 };
@@ -209,6 +213,165 @@ inline float f16_to_f32(uint16_t h) {
   float f = 0.0f;
   std::memcpy(&f, &bits, sizeof(f));
   return f;
+}
+
+inline float bf16_to_f32(uint16_t b) {
+  uint32_t u = static_cast<uint32_t>(b) << 16;
+  float f = 0.0f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+inline void vis_get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+  if (j < 4) {
+    d = q[j] & 63;
+    m = q[j + 4] & 63;
+  } else {
+    d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+    m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
+  }
+}
+
+// Dequantizes GGML vision tensor bytes (F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K) into FP32.
+inline bool dequant_vision_tensor_to_f32(const uint8_t* raw, uint32_t type, size_t n_elems, std::vector<float>& out) {
+  out.resize(n_elems);
+  if (type == 0) {
+    std::memcpy(out.data(), raw, n_elems * sizeof(float));
+    return true;
+  }
+  if (type == 1) {
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(raw);
+    for (size_t i = 0; i < n_elems; ++i) out[i] = f16_to_f32(h[i]);
+    return true;
+  }
+  if (type == 30) { // BF16
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(raw);
+    for (size_t i = 0; i < n_elems; ++i) out[i] = bf16_to_f32(h[i]);
+    return true;
+  }
+  if (type == 2) { // Q4_0 (18 B / 32)
+    if (n_elems % 32 != 0) return false;
+    size_t nblk = n_elems / 32;
+    for (size_t b = 0; b < nblk; ++b) {
+      const uint8_t* blk = raw + b * 18;
+      uint16_t dh = 0;
+      std::memcpy(&dh, blk, 2);
+      float d = f16_to_f32(dh);
+      float* y = out.data() + b * 32;
+      for (int i = 0; i < 16; ++i) {
+        uint8_t q = blk[2 + i];
+        y[i]      = d * static_cast<float>(static_cast<int>(q & 0xF) - 8);
+        y[i + 16] = d * static_cast<float>(static_cast<int>(q >> 4) - 8);
+      }
+    }
+    return true;
+  }
+  if (type == 8) { // Q8_0 (34 B / 32)
+    if (n_elems % 32 != 0) return false;
+    size_t nblk = n_elems / 32;
+    for (size_t b = 0; b < nblk; ++b) {
+      const uint8_t* blk = raw + b * 34;
+      uint16_t dh = 0;
+      std::memcpy(&dh, blk, 2);
+      float d = f16_to_f32(dh);
+      const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+      float* y = out.data() + b * 32;
+      for (int i = 0; i < 32; ++i) y[i] = d * static_cast<float>(qs[i]);
+    }
+    return true;
+  }
+  if (type == 12) { // Q4_K (144 B / 256)
+    if (n_elems % 256 != 0) return false;
+    size_t nblk = n_elems / 256;
+    for (size_t b = 0; b < nblk; ++b) {
+      const uint8_t* blk = raw + b * 144;
+      uint16_t dh = 0, dmh = 0;
+      std::memcpy(&dh, blk, 2);
+      std::memcpy(&dmh, blk + 2, 2);
+      float d = f16_to_f32(dh);
+      float dmin = f16_to_f32(dmh);
+      const uint8_t* sc_ptr = blk + 4;
+      const uint8_t* qs = blk + 16;
+      float* y = out.data() + b * 256;
+      int is = 0;
+      for (int j = 0; j < 256; j += 64) {
+        uint8_t sc1 = 0, m1 = 0, sc2 = 0, m2 = 0;
+        vis_get_scale_min_k4(is + 0, sc_ptr, sc1, m1);
+        vis_get_scale_min_k4(is + 1, sc_ptr, sc2, m2);
+        float d1 = d * static_cast<float>(sc1), mm1 = dmin * static_cast<float>(m1);
+        float d2 = d * static_cast<float>(sc2), mm2 = dmin * static_cast<float>(m2);
+        for (int l = 0; l < 32; ++l) y[j + l]      = d1 * static_cast<float>(qs[l] & 0xF) - mm1;
+        for (int l = 0; l < 32; ++l) y[j + 32 + l] = d2 * static_cast<float>(qs[l] >> 4) - mm2;
+        qs += 32;
+        is += 2;
+      }
+    }
+    return true;
+  }
+  if (type == 13) { // Q5_K (176 B / 256)
+    if (n_elems % 256 != 0) return false;
+    size_t nblk = n_elems / 256;
+    for (size_t b = 0; b < nblk; ++b) {
+      const uint8_t* blk = raw + b * 176;
+      uint16_t dh = 0, dmh = 0;
+      std::memcpy(&dh, blk, 2);
+      std::memcpy(&dmh, blk + 2, 2);
+      float d = f16_to_f32(dh);
+      float dmin = f16_to_f32(dmh);
+      const uint8_t* sc_ptr = blk + 4;
+      const uint8_t* qh = blk + 16;
+      const uint8_t* ql = blk + 48;
+      float* y = out.data() + b * 256;
+      int is = 0;
+      uint8_t u1 = 1, u2 = 2;
+      for (int j = 0; j < 256; j += 64) {
+        uint8_t sc1 = 0, m1 = 0, sc2 = 0, m2 = 0;
+        vis_get_scale_min_k4(is + 0, sc_ptr, sc1, m1);
+        vis_get_scale_min_k4(is + 1, sc_ptr, sc2, m2);
+        float d1 = d * static_cast<float>(sc1), mm1 = dmin * static_cast<float>(m1);
+        float d2 = d * static_cast<float>(sc2), mm2 = dmin * static_cast<float>(m2);
+        for (int l = 0; l < 32; ++l) {
+          y[j + l]      = d1 * static_cast<float>((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - mm1;
+          y[j + 32 + l] = d2 * static_cast<float>((ql[l] >> 4)  + ((qh[l] & u2) ? 16 : 0)) - mm2;
+        }
+        ql += 32;
+        is += 2;
+        u1 <<= 2;
+        u2 <<= 2;
+      }
+    }
+    return true;
+  }
+  if (type == 14) { // Q6_K (210 B / 256)
+    if (n_elems % 256 != 0) return false;
+    size_t nblk = n_elems / 256;
+    for (size_t b = 0; b < nblk; ++b) {
+      const uint8_t* blk = raw + b * 210;
+      const uint8_t* ql = blk;
+      const uint8_t* qh = blk + 128;
+      const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
+      uint16_t dh = 0;
+      std::memcpy(&dh, blk + 208, 2);
+      float d = f16_to_f32(dh);
+      float* y = out.data() + b * 256;
+      for (int n = 0; n < 256; n += 128) {
+        for (int l = 0; l < 32; ++l) {
+          int is = l / 16;
+          int8_t q1 = static_cast<int8_t>((ql[l + 0] & 0xF)  | (((qh[l] >> 0) & 3) << 4)) - 32;
+          int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+          int8_t q3 = static_cast<int8_t>((ql[l + 0] >> 4)   | (((qh[l] >> 4) & 3) << 4)) - 32;
+          int8_t q4 = static_cast<int8_t>((ql[l + 32] >> 4)  | (((qh[l] >> 6) & 3) << 4)) - 32;
+          y[l + 0]  = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+          y[l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+          y[l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+          y[l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+        }
+        y += 128; ql += 64; qh += 32; sc += 8;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 // ============================================================================
@@ -1957,18 +2120,7 @@ struct VisionMmprojEngine {
     std::vector<uint8_t> raw;
     uint32_t t = 0;
     if (!read_tensor_raw(fp, name, raw, t)) return false;
-    size_t n = static_cast<size_t>(ti.nelements());
-    out.resize(n);
-    if (t == 0) {
-      std::memcpy(out.data(), raw.data(), n * sizeof(float));
-      return true;
-    }
-    if (t == 1) {
-      const uint16_t* h = reinterpret_cast<const uint16_t*>(raw.data());
-      for (size_t i = 0; i < n; ++i) out[i] = f16_to_f32(h[i]);
-      return true;
-    }
-    return false;
+    return dequant_vision_tensor_to_f32(raw.data(), t, static_cast<size_t>(ti.nelements()), out);
   }
 
   // True Zero-VRAM-Steal streaming GPU image encoder.
@@ -2152,20 +2304,34 @@ struct VisionMmprojEngine {
       return nullptr;
     };
 
+    auto load_weight_for_gpu = [&](const std::string& w_name, std::vector<uint8_t>& out_raw, const char*& out_sym) -> bool {
+      uint32_t wtype = 0;
+      if (!read_tensor_raw(fp, w_name, out_raw, wtype)) {
+        std::fprintf(stderr, "FATAL [VISION] missing weight tensor: %s\n", w_name.c_str());
+        return false;
+      }
+      out_sym = gemm_sym_for_type(wtype);
+      if (out_sym) return true;
+      // On-the-fly streaming dequantization for BF16 / Q4_0 / Q4_K / Q5_K / Q6_K (0 B permanent VRAM)
+      auto it = tmeta.find(w_name);
+      if (it == tmeta.end()) return false;
+      std::vector<float> f32;
+      if (!dequant_vision_tensor_to_f32(out_raw.data(), wtype, static_cast<size_t>(it->second.nelements()), f32)) {
+        std::fprintf(stderr, "FATAL [VISION] unsupported weight type %u for %s\n", wtype, w_name.c_str());
+        return false;
+      }
+      out_raw.resize(f32.size() * sizeof(float));
+      std::memcpy(out_raw.data(), f32.data(), out_raw.size());
+      out_sym = "vis_gemm_f32";
+      return true;
+    };
+
     auto enqueue_linear = [&](LayerBatch& lb, const std::string& w_name, const std::string& b_name,
                               hrx_hal_buffer_t* b_in, hrx_hal_buffer_t* b_out,
                               uint32_t n_tok, uint32_t rows, uint32_t cols) -> bool {
       std::vector<uint8_t> raw;
-      uint32_t wtype = 0;
-      if (!read_tensor_raw(fp, w_name, raw, wtype)) {
-        std::fprintf(stderr, "FATAL [VISION] missing weight tensor: %s\n", w_name.c_str());
-        return false;
-      }
-      const char* sym = gemm_sym_for_type(wtype);
-      if (!sym) {
-        std::fprintf(stderr, "FATAL [VISION] unsupported weight type %u for %s\n", wtype, w_name.c_str());
-        return false;
-      }
+      const char* sym = nullptr;
+      if (!load_weight_for_gpu(w_name, raw, sym)) return false;
       hrx_hal_buffer_t* bw = upload_raw(raw.data(), raw.size());
       if (!bw) return false;
       lb.track(bw);
@@ -2373,9 +2539,8 @@ struct VisionMmprojEngine {
              enqueue_linear(lb, p + "attn_v.weight", p + "attn_v.bias", b_tmp, b_v, n_tok, d_vis, d_vis);
       } else if (ok && tmeta.find(p + "attn_qkv.weight") != tmeta.end()) {
         std::vector<uint8_t> raw;
-        uint32_t wtype = 0;
-        ok = read_tensor_raw(fp, p + "attn_qkv.weight", raw, wtype);
-        const char* sym = ok ? gemm_sym_for_type(wtype) : nullptr;
+        const char* sym = nullptr;
+        ok = load_weight_for_gpu(p + "attn_qkv.weight", raw, sym);
         if (!ok || !sym || raw.size() % 3 != 0) {
           ok = false;
         } else {

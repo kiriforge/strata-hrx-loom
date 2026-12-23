@@ -2026,6 +2026,54 @@ static void test_vision_pos_embd_interp_2d() {
   std::printf("[PASS] test_vision_pos_embd_interp_2d\n");
 }
 
+static void test_vision_mmproj_bf16_q40_q4k_q6k_dequant() {
+  // 1) TensorInfo::nbytes() for BF16(30), Q4_0(2), Q4_K(12), Q5_K(13), Q6_K(14)
+  auto mk_ti = [](uint32_t t, uint64_t n) {
+    strata::vision::GgufTensorInfo ti;
+    ti.type = t; ti.dims = {n};
+    return ti;
+  };
+  assert(mk_ti(30, 256).nbytes() == 512);
+  assert(mk_ti(2, 256).nbytes() == 8 * 18);
+  assert(mk_ti(12, 256).nbytes() == 144);
+  assert(mk_ti(13, 256).nbytes() == 176);
+  assert(mk_ti(14, 256).nbytes() == 210);
+
+  // 2) BF16 exact conversion: 1.5f (0x3FC0), -2.25f (0xC010), 0.0f (0x0000)
+  uint16_t bf[3] = {0x3FC0u, 0xC010u, 0x0000u};
+  std::vector<float> out;
+  assert(strata::vision::dequant_vision_tensor_to_f32(reinterpret_cast<const uint8_t*>(bf), 30, 3, out));
+  assert(out.size() == 3 && out[0] == 1.5f && out[1] == -2.25f && out[2] == 0.0f);
+
+  // 3) Q4_0 block (d=1.0 in f16 = 0x3C00; byte 0 = 0x9A -> lo=10 -> +2.0, hi=9 -> +1.0)
+  uint8_t q40[18] = {};
+  q40[0] = 0x00; q40[1] = 0x3C; // d = 1.0f
+  q40[2] = 0x9A;                // lo=10 (10-8=+2), hi=9 (9-8=+1)
+  assert(strata::vision::dequant_vision_tensor_to_f32(q40, 2, 32, out));
+  assert(out.size() == 32 && std::fabs(out[0] - 2.0f) < 1e-5f && std::fabs(out[16] - 1.0f) < 1e-5f);
+
+  // 4) Q4_K block (d=1.0, dmin=0.5, sc[0]=2, m[0]=1, qs[0]=0x03 -> elem0 = 1.0*2*3 - 0.5*1 = 5.5)
+  uint8_t q4k[144] = {};
+  q4k[0] = 0x00; q4k[1] = 0x3C; // d = 1.0
+  q4k[2] = 0x00; q4k[3] = 0x38; // dmin = 0.5
+  q4k[4] = 2;                   // sc0 = 2
+  q4k[8] = 1;                   // m0 = 1
+  q4k[16] = 0x03;               // lo nibble = 3
+  assert(strata::vision::dequant_vision_tensor_to_f32(q4k, 12, 256, out));
+  assert(out.size() == 256 && std::fabs(out[0] - 5.5f) < 1e-5f);
+
+  // 5) Q6_K block (d=0.5 in f16=0x3800, sc[0]=2, ql[0]=0x05, qh[0]=0x02 -> q1=(5|(2<<4))-32=5 -> 0.5*2*5=5.0)
+  uint8_t q6k[210] = {};
+  q6k[0] = 0x05;
+  q6k[128] = 0x02;
+  q6k[192] = 2;
+  q6k[208] = 0x00; q6k[209] = 0x38; // d = 0.5
+  assert(strata::vision::dequant_vision_tensor_to_f32(q6k, 14, 256, out));
+  assert(out.size() == 256 && std::fabs(out[0] - 5.0f) < 1e-5f);
+
+  std::printf("[PASS] test_vision_mmproj_bf16_q40_q4k_q6k_dequant\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -2059,6 +2107,7 @@ int main() {
   test_vision_jpeg_decoder_and_smart_resize();
   test_vision_dynamic_res_and_openai_content();
   test_vision_pos_embd_interp_2d();
+  test_vision_mmproj_bf16_q40_q4k_q6k_dequant();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
