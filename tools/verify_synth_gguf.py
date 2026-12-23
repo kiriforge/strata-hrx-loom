@@ -1642,6 +1642,123 @@ def main() -> int:
                 print("STDERR:", sproc.stderr[-600:])
                 all_ok = False
             rows.append(("serve_stdio_vlm_cache", f"{fsize_kb:.1f} KB", "stdio", 1.0 if s_ok else 0.0, 0.0, 1.0 if s_ok else 0.0, 0.0, s_ok, "PASS" if s_ok else "FAIL"))
+            # Phase 14a: live dynamic 2D bilinear pos_embd interpolation on SigLIP-2 (48x32 PNG -> 6x4 -> 6 merged tokens)
+            rect_png_rgb = np.zeros((32, 48, 3), dtype=np.uint8)
+            rect_png_rgb[:, :24] = [50, 180, 90]
+            rect_png_rgb[:, 24:] = [190, 80, 170]
+            rect_png_ppm = b"P6\n48 32\n255\n" + rect_png_rgb.tobytes()
+            rect_png_path = os.path.join(work_dir, f"{mname}_rect_48x32.png")
+            with open(rect_png_path, "wb") as rf:
+                rf.write(_ppm_to_png_rgba(rect_png_ppm))
+            pcmd = [args.exe, "--model", gguf_path, "--mmproj", mmproj_path, "--serve-stdio",
+                    "--kv-type", "f16", "--prefill-chunk", str(args.prefill_chunk), "--image-max-pixels", "2048"]
+            if args.device:
+                pcmd.extend(["--device", args.device])
+            preq1 = _json.dumps({
+                "cmd": "generate",
+                "content": [{"type": "text", "text": "SigLIP2 rect: "}, {"type": "image_url", "image_url": {"url": rect_png_path}}],
+                "max_tokens": 2, "temp": 0,
+            })
+            preq2 = _json.dumps({"cmd": "quit"})
+            pproc = subprocess.run(pcmd, input=preq1 + "\n" + preq2 + "\n", capture_output=True, text=True)
+            pdones = []
+            for ln in pproc.stdout.splitlines():
+                ln = ln.strip()
+                if ln.startswith("{") and '"done"' in ln:
+                    try:
+                        obj = _json.loads(ln)
+                        if obj.get("event") == "done":
+                            pdones.append(obj)
+                    except Exception:
+                        pass
+            p_ok = (pproc.returncode == 0 and len(pdones) == 1 and
+                    pdones[0].get("vision_images") == 1 and pdones[0].get("vision_tokens") == 6)
+            if not p_ok:
+                print(f"[FAIL] vlm_siglip2_pos_interp_48x32 rc={pproc.returncode} dones={pdones}")
+                print("STDERR:", pproc.stderr[-600:])
+                all_ok = False
+            rows.append(("vlm_siglip2_pos_interp_48x32", f"{fsize_kb:.1f} KB", "pos-int", 1.0 if p_ok else 0.0, 0.0, 1.0 if p_ok else 0.0, 0.0, p_ok, "PASS" if p_ok else "FAIL"))
+
+            # Phase 14b: live OpenAI-compatible HTTP multimodal server (/health, /v1/models, /v1/chat/completions stream=False & True)
+            import threading as _threading
+            import urllib.request as _urlreq
+            import importlib.util as _ilu
+            srv_mod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "strata_vlm_server.py")
+            spec = _ilu.spec_from_file_location("strata_vlm_server", srv_mod_path)
+            srv_mod = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(srv_mod)
+            h_ok = False
+            h_err = ""
+            backend = None
+            httpd = None
+            try:
+                backend = srv_mod.StrataStdioBackend(scmd, model_id="synth-gemma-siglip2")
+                httpd = srv_mod.build_server(backend, host="127.0.0.1", port=0)
+                port = httpd.server_address[1]
+                th = _threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                base_url = f"http://127.0.0.1:{port}"
+                with _urlreq.urlopen(base_url + "/health", timeout=15) as r:
+                    hj = _json.loads(r.read().decode("utf-8"))
+                with _urlreq.urlopen(base_url + "/v1/models", timeout=15) as r:
+                    mj = _json.loads(r.read().decode("utf-8"))
+                payload = {
+                    "model": "synth-gemma-siglip2",
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "A "},
+                            {"type": "image_url", "image_url": {"url": stdio_imgs[0]}},
+                            {"type": "text", "text": " B "},
+                            {"type": "image_url", "image_url": {"url": stdio_imgs[1]}},
+                        ],
+                    }],
+                    "max_tokens": 2,
+                    "temperature": 0,
+                    "stream": False,
+                }
+                req_a = _urlreq.Request(base_url + "/v1/chat/completions",
+                                        data=_json.dumps(payload).encode("utf-8"),
+                                        headers={"Content-Type": "application/json"})
+                with _urlreq.urlopen(req_a, timeout=30) as r:
+                    res_a = _json.loads(r.read().decode("utf-8"))
+                # Second call: stream=True SSE reusing exact same 2 images -> vision_cache_hits == 2
+                payload["stream"] = True
+                req_b = _urlreq.Request(base_url + "/v1/chat/completions",
+                                        data=_json.dumps(payload).encode("utf-8"),
+                                        headers={"Content-Type": "application/json"})
+                sse_done_chunk = None
+                saw_done_sentinel = False
+                with _urlreq.urlopen(req_b, timeout=30) as r:
+                    for raw_ln in r:
+                        ln = raw_ln.decode("utf-8", errors="replace").strip()
+                        if ln == "data: [DONE]":
+                            saw_done_sentinel = True
+                        elif ln.startswith("data: "):
+                            ch = _json.loads(ln[6:])
+                            if "strata_vision" in ch:
+                                sse_done_chunk = ch
+                va = res_a.get("strata_vision", {})
+                vb = (sse_done_chunk or {}).get("strata_vision", {})
+                h_ok = (hj.get("status") == "ok" and
+                        len(mj.get("data", [])) == 1 and
+                        va.get("vision_images") == 2 and va.get("vision_tokens") == 8 and va.get("vision_cache_hits") == 0 and
+                        saw_done_sentinel and
+                        vb.get("vision_images") == 2 and vb.get("vision_tokens") == 8 and vb.get("vision_cache_hits") == 2)
+                if not h_ok:
+                    h_err = f"hj={hj} va={va} vb={vb} done={saw_done_sentinel}"
+            except Exception as exc:
+                h_err = str(exc)
+            finally:
+                if httpd is not None:
+                    httpd.shutdown()
+                    httpd.server_close()
+                if backend is not None:
+                    backend.close()
+            if not h_ok:
+                print(f"[FAIL] openai_http_vlm_server: {h_err}")
+                all_ok = False
+            rows.append(("openai_http_vlm_server", f"{fsize_kb:.1f} KB", "http", 1.0 if h_ok else 0.0, 0.0, 1.0 if h_ok else 0.0, 0.0, h_ok, "PASS" if h_ok else "FAIL"))
 
     print("\n| Model | Size | WMMA | PF Cos | PF MaxErr | Dec Cos | Dec MaxErr | Top1 | Status |")
     print("| :--- | ---: | :--- | ---: | ---: | ---: | ---: | :--- | :--- |")

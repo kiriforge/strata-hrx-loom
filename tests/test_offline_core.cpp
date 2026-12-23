@@ -1992,6 +1992,40 @@ static void test_vision_dynamic_res_and_openai_content() {
   std::printf("[PASS] test_vision_dynamic_res_and_openai_content\n");
 }
 
+static void test_vision_pos_embd_interp_2d() {
+  // Base 2x2 grid + CLS token (dim=2):
+  // CLS=(9,9), (0,0)=(0,0), (0,1)=(2,0), (1,0)=(0,4), (1,1)=(2,4)
+  std::vector<float> src = {
+    9.0f, 9.0f,
+    0.0f, 0.0f,  2.0f, 0.0f,
+    0.0f, 4.0f,  2.0f, 4.0f
+  };
+  // Identity 2x2 -> 2x2 with CLS
+  std::vector<float> id_out;
+  strata::vision::interpolate_pos_embd_2d(src.data(), 2, 2, 2, 2, true, id_out);
+  assert(id_out == src);
+
+  // Non-square upsample 2x2 -> 3x3 with CLS: center (1,1) must be exact midpoint (1.0, 2.0)
+  std::vector<float> up_out;
+  strata::vision::interpolate_pos_embd_2d(src.data(), 2, 3, 3, 2, true, up_out);
+  assert(up_out.size() == (1u + 9u) * 2u);
+  assert(up_out[0] == 9.0f && up_out[1] == 9.0f); // CLS preserved
+  // Corner (0,0) -> idx 1
+  assert(std::fabs(up_out[1 * 2 + 0] - 0.0f) < 1e-5f && std::fabs(up_out[1 * 2 + 1] - 0.0f) < 1e-5f);
+  // Center (y=1,x=1) -> idx 1 + 4 = 5
+  assert(std::fabs(up_out[5 * 2 + 0] - 1.0f) < 1e-5f && std::fabs(up_out[5 * 2 + 1] - 2.0f) < 1e-5f);
+  // Corner (y=2,x=2) -> idx 1 + 8 = 9
+  assert(std::fabs(up_out[9 * 2 + 0] - 2.0f) < 1e-5f && std::fabs(up_out[9 * 2 + 1] - 4.0f) < 1e-5f);
+
+  // Non-square without CLS: 2x2 -> 6x4
+  std::vector<float> rect_out;
+  strata::vision::interpolate_pos_embd_2d(src.data() + 2, 2, 6, 4, 2, false, rect_out);
+  assert(rect_out.size() == 24u * 2u);
+  assert(std::fabs(rect_out[0] - 0.0f) < 1e-5f && std::fabs(rect_out[23 * 2 + 0] - 2.0f) < 1e-5f);
+
+  std::printf("[PASS] test_vision_pos_embd_interp_2d\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -2024,6 +2058,7 @@ int main() {
   test_vision_png_decoder();
   test_vision_jpeg_decoder_and_smart_resize();
   test_vision_dynamic_res_and_openai_content();
+  test_vision_pos_embd_interp_2d();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

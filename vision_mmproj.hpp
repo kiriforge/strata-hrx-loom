@@ -1380,6 +1380,57 @@ inline float swiglu_ref(float gate, float up) {
   return silu * up;
 }
 
+
+// 2D bilinear interpolation of learned vision position embeddings [cls? + base_g*base_g, dim]
+// into arbitrary target grid [cls? + dst_w*dst_h, dim] for dynamic-resolution CLIP/SigLIP/SigLIP-2.
+inline void interpolate_pos_embd_2d(const float* src,
+                                    uint32_t base_g,
+                                    uint32_t dst_w,
+                                    uint32_t dst_h,
+                                    uint32_t dim,
+                                    bool has_cls,
+                                    std::vector<float>& out) {
+  const uint32_t cls_off = has_cls ? 1u : 0u;
+  const uint32_t dst_tok = cls_off + dst_w * dst_h;
+  out.assign(static_cast<size_t>(dst_tok) * dim, 0.0f);
+  if (base_g == 0 || dst_w == 0 || dst_h == 0 || dim == 0) return;
+  if (has_cls) {
+    std::memcpy(out.data(), src, static_cast<size_t>(dim) * sizeof(float));
+  }
+  const float* grid_src = src + static_cast<size_t>(cls_off) * dim;
+  float* grid_dst = out.data() + static_cast<size_t>(cls_off) * dim;
+  if (base_g == dst_w && base_g == dst_h) {
+    std::memcpy(grid_dst, grid_src, static_cast<size_t>(dst_w) * dst_h * dim * sizeof(float));
+    return;
+  }
+  const float scale_y = (dst_h > 1) ? static_cast<float>(base_g - 1) / static_cast<float>(dst_h - 1) : 0.0f;
+  const float scale_x = (dst_w > 1) ? static_cast<float>(base_g - 1) / static_cast<float>(dst_w - 1) : 0.0f;
+  for (uint32_t y = 0; y < dst_h; ++y) {
+    float fy = static_cast<float>(y) * scale_y;
+    uint32_t y0 = static_cast<uint32_t>(std::floor(fy));
+    uint32_t y1 = std::min(y0 + 1u, base_g - 1u);
+    float wy = fy - static_cast<float>(y0);
+    for (uint32_t x = 0; x < dst_w; ++x) {
+      float fx = static_cast<float>(x) * scale_x;
+      uint32_t x0 = static_cast<uint32_t>(std::floor(fx));
+      uint32_t x1 = std::min(x0 + 1u, base_g - 1u);
+      float wx = fx - static_cast<float>(x0);
+      const float* p00 = grid_src + static_cast<size_t>(y0 * base_g + x0) * dim;
+      const float* p01 = grid_src + static_cast<size_t>(y0 * base_g + x1) * dim;
+      const float* p10 = grid_src + static_cast<size_t>(y1 * base_g + x0) * dim;
+      const float* p11 = grid_src + static_cast<size_t>(y1 * base_g + x1) * dim;
+      float* dst = grid_dst + static_cast<size_t>(y * dst_w + x) * dim;
+      const float w00 = (1.0f - wy) * (1.0f - wx);
+      const float w01 = (1.0f - wy) * wx;
+      const float w10 = wy * (1.0f - wx);
+      const float w11 = wy * wx;
+      for (uint32_t d = 0; d < dim; ++d) {
+        dst[d] = w00 * p00[d] + w01 * p01[d] + w10 * p10[d] + w11 * p11[d];
+      }
+    }
+  }
+}
+
 inline void build_rope_2d_tables_grid(const VisionConfig& cfg,
                                       uint32_t grid_w, uint32_t grid_h,
                                       std::vector<float>& cos_tbl,
@@ -1940,7 +1991,7 @@ struct VisionMmprojEngine {
 
     uint32_t dst_w = cfg.image_size;
     uint32_t dst_h = cfg.image_size;
-    if (max_pixels > 0 && cfg.use_2d_rope && tmeta.find("v.position_embd.weight") == tmeta.end()) {
+    if (max_pixels > 0) {
       const uint32_t factor = cfg.patch_size * std::max<uint32_t>(1u, cfg.spatial_merge_size);
       smart_resize_dims(img.width, img.height, factor, factor * factor, max_pixels, dst_w, dst_h);
     }
@@ -2239,12 +2290,22 @@ struct VisionMmprojEngine {
     }
     gpu.free_now(b_patch_out);
 
-    // Position embedding
+    // Position embedding (with automatic 2D bilinear interpolation for dynamic non-square grids)
     if (tmeta.find("v.position_embd.weight") != tmeta.end()) {
       std::vector<float> pos_f32;
       if (!read_tensor_f32(fp, "v.position_embd.weight", pos_f32)) { std::fclose(fp); return false; }
-      if (pos_f32.size() >= static_cast<size_t>(n_tok) * d_vis) {
-        hrx_hal_buffer_t* b_pos = upload_raw(pos_f32.data(), static_cast<size_t>(n_tok) * d_vis * sizeof(float));
+      const uint32_t base_g = cfg.grid_size();
+      const uint32_t base_tok = base_g * base_g + (cfg.has_class_embd ? 1u : 0u);
+      std::vector<float> pos_interp;
+      const float* pos_ptr = nullptr;
+      if (grid_w == base_g && grid_h == base_g && pos_f32.size() >= static_cast<size_t>(n_tok) * d_vis) {
+        pos_ptr = pos_f32.data();
+      } else if (base_g > 0 && pos_f32.size() >= static_cast<size_t>(base_tok) * d_vis) {
+        interpolate_pos_embd_2d(pos_f32.data(), base_g, grid_w, grid_h, d_vis, cfg.has_class_embd, pos_interp);
+        pos_ptr = pos_interp.data();
+      }
+      if (pos_ptr) {
+        hrx_hal_buffer_t* b_pos = upload_raw(pos_ptr, static_cast<size_t>(n_tok) * d_vis * sizeof(float));
         if (!b_pos) { std::fclose(fp); return false; }
         hrx_hal_kernel_t* kadd = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_add_tensor_f32");
         bool ok = run_k(kadd, {b_x, b_pos});
