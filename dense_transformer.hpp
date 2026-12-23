@@ -3773,7 +3773,7 @@ struct DenseTransformerEngine {
   }
 
   static bool is_wmma_dense_type(uint32_t t) {
-    return t == 1 || t == 8 || t == 12 || t == 13 || t == 14 || t == 18 || t == 21 || t == 22 || t == 23 || t == 30;
+    return t == 1 || t == 2 || t == 8 || t == 11 || t == 12 || t == 13 || t == 14 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 30;
   }
 
   static int default_wmma_16xn() {
@@ -4230,7 +4230,16 @@ struct DenseTransformerEngine {
       << "config.def @wd.bpr256 = " << bpr256 << " : index\n"
       << "config.def @wd.max_m = " << m_cap << " : index\n"
       << "config.def @wd.wg = 256 : index\n";
-    if (ti.type == 1) {
+    if (ti.type == 2) {
+      std::string sym = std::string("wmma_gemm_q4_0") + (use_128 ? "_128x128" : "_64x64");
+      push(list, get_kernel("prefill_wmma_quant_ext_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+    } else if (ti.type == 20) {
+      std::string sym = std::string("wmma_gemm_iq4_nl") + (use_128 ? "_128x128" : "_64x64");
+      push(list, get_kernel("prefill_wmma_quant_ext_gfx12.loom", c.str(), sym), {wb, b_iq4xs_pair, x_f16, y_f32, meta_buf});
+    } else if (ti.type == 11) {
+      std::string sym = std::string("wmma_gemm_q3_k") + (use_128 ? "_128x128" : "_64x64");
+      push(list, get_kernel("prefill_wmma_quant_ext_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+    } else if (ti.type == 1) {
       std::string sym = std::string("wmma_gemm_f16") + suf;
       push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
     } else if (ti.type == 30) {
