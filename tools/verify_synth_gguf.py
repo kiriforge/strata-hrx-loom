@@ -1320,6 +1320,48 @@ def _ppm_to_png_rgba(ppm_bytes: bytes) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
+def _ppm_to_png16_rgba(ppm_bytes: bytes) -> bytes:
+    """Convert binary PPM P6 bytes into a valid 16-bit RGBA PNG (bit_depth=16, color_type=6)."""
+    import zlib as _zlib
+    nl1 = ppm_bytes.index(b"\n")
+    nl2 = ppm_bytes.index(b"\n", nl1 + 1)
+    nl3 = ppm_bytes.index(b"\n", nl2 + 1)
+    w, h = map(int, ppm_bytes[nl1 + 1 : nl2].decode("ascii").split())
+    rgb = ppm_bytes[nl3 + 1 :]
+    assert len(rgb) == w * h * 3
+    bpp = 8  # 4 channels * 2 bytes/channel
+    stride = w * bpp
+    raw = bytearray()
+    prev = bytes(stride)
+    for y in range(h):
+        cur = bytearray(stride)
+        for x in range(w):
+            si = (y * w + x) * 3
+            di = x * bpp
+            cur[di + 0] = rgb[si + 0]
+            cur[di + 1] = rgb[si + 0]
+            cur[di + 2] = rgb[si + 1]
+            cur[di + 3] = rgb[si + 1]
+            cur[di + 4] = rgb[si + 2]
+            cur[di + 5] = rgb[si + 2]
+            cur[di + 6] = 255
+            cur[di + 7] = 255
+        ft = y % 2  # alternate None and Sub filters with bpp=8
+        raw.append(ft)
+        if ft == 0:
+            raw.extend(cur)
+        else:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                raw.append((cur[i] - a) & 0xFF)
+        prev = bytes(cur)
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", _zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", w, h, 16, 6, 0, 0, 0)
+    idat = _zlib.compress(bytes(raw), 9)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
 def _ppm_to_jpeg(ppm_bytes: bytes) -> bytes:
     """Pure stdlib+numpy Baseline 4:4:4 Q=100 (all-1 DQT) JPEG encoder for zero-dep verification."""
     nl1 = ppm_bytes.index(b"\n")
@@ -1729,13 +1771,27 @@ def main() -> int:
                     hj = _json.loads(r.read().decode("utf-8"))
                 with _urlreq.urlopen(base_url + "/v1/models", timeout=15) as r:
                     mj = _json.loads(r.read().decode("utf-8"))
+                with _urlreq.urlopen(base_url + "/v1/models/synth-gemma-siglip2", timeout=15) as r:
+                    m1 = _json.loads(r.read().decode("utf-8"))
+                # Phase 16: verify POST /v1/completions + 16-bit PNG via file:/// URI + chat templates
+                cmpl_req = _urlreq.Request(
+                    base_url + "/v1/completions",
+                    data=_json.dumps({"model": "synth-gemma-siglip2", "prompt": "Hello", "max_tokens": 2, "temperature": 0}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with _urlreq.urlopen(cmpl_req, timeout=30) as r:
+                    cmpl_res = _json.loads(r.read().decode("utf-8"))
+                png16_path = os.path.join(work_dir, f"{mname}_img0_16bit.png")
+                with open(png16_path, "wb") as pf16:
+                    pf16.write(_ppm_to_png16_rgba(ppm_list[0]))
+                png16_uri = "file:///" + os.path.abspath(png16_path).replace("\\", "/").lstrip("/")
                 payload = {
                     "model": "synth-gemma-siglip2",
                     "messages": [{
                         "role": "user",
                         "content": [
                             {"type": "text", "text": "A "},
-                            {"type": "image_url", "image_url": {"url": stdio_imgs[0]}},
+                            {"type": "image_url", "image_url": {"url": png16_uri}},
                             {"type": "text", "text": " B "},
                             {"type": "image_url", "image_url": {"url": stdio_imgs[1]}},
                         ],
@@ -1767,8 +1823,18 @@ def main() -> int:
                                 sse_done_chunk = ch
                 va = res_a.get("strata_vision", {})
                 vb = (sse_done_chunk or {}).get("strata_vision", {})
+                tpl_qwen, _ = srv_mod.flatten_openai_messages(payload["messages"], chat_format="chatml")
+                tpl_gemma, _ = srv_mod.flatten_openai_messages(payload["messages"], chat_format="gemma")
+                tpl_mistral, _ = srv_mod.flatten_openai_messages(payload["messages"], chat_format="mistral")
+                tpl_ok = ("<|vision_start|><|image_pad|><|vision_end|>" in tpl_qwen and
+                          "<start_of_turn>user" in tpl_gemma and "<start_of_image>" in tpl_gemma and
+                          "[INST]" in tpl_mistral and "<image>" in tpl_mistral)
                 h_ok = (hj.get("status") == "ok" and
+                        hj.get("chat_format") in ("gemma", "llama3") and
                         len(mj.get("data", [])) == 1 and
+                        m1.get("id") == "synth-gemma-siglip2" and
+                        cmpl_res.get("object") == "text_completion" and
+                        tpl_ok and
                         va.get("vision_images") == 2 and va.get("vision_tokens") == 8 and va.get("vision_cache_hits") == 0 and
                         saw_done_sentinel and
                         vb.get("vision_images") == 2 and vb.get("vision_tokens") == 8 and vb.get("vision_cache_hits") == 2)

@@ -803,19 +803,22 @@ inline bool parse_png_bytes(const uint8_t* data, size_t len, ImageRGB& out, std:
     pos += 12u + static_cast<size_t>(clen);
   }
   if (!got_ihdr || w == 0 || h == 0 || w > 16384 || h > 16384 ||
-      bit_depth != 8 || comp != 0 || flt != 0 || interlace != 0) {
-    err = "Unsupported PNG header (only non-interlaced 8-bit PNG supported)";
+      (bit_depth != 8 && bit_depth != 16) || comp != 0 || flt != 0 || interlace != 0 ||
+      (bit_depth == 16 && color_type == 3)) {
+    err = "Unsupported PNG header (only non-interlaced 8/16-bit PNG supported)";
     return false;
   }
-  uint32_t bpp = 0;
-  if (color_type == 0 || color_type == 3) bpp = 1;
-  else if (color_type == 4) bpp = 2;
-  else if (color_type == 2) bpp = 3;
-  else if (color_type == 6) bpp = 4;
+  const uint32_t cs = (bit_depth == 16) ? 2u : 1u;
+  uint32_t ch = 0;
+  if (color_type == 0 || color_type == 3) ch = 1;
+  else if (color_type == 4) ch = 2;
+  else if (color_type == 2) ch = 3;
+  else if (color_type == 6) ch = 4;
   else {
     err = "Unsupported PNG color type";
     return false;
   }
+  const uint32_t bpp = ch * cs;
   if (color_type == 3 && plte.size() < 3) {
     err = "PNG palette missing PLTE chunk";
     return false;
@@ -859,18 +862,18 @@ inline bool parse_png_bytes(const uint8_t* data, size_t len, ImageRGB& out, std:
     uint8_t* dp = out.rgb.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
     for (uint32_t x = 0; x < w; ++x) {
       if (color_type == 2) {
-        dp[x * 3 + 0] = sp[x * 3 + 0];
-        dp[x * 3 + 1] = sp[x * 3 + 1];
-        dp[x * 3 + 2] = sp[x * 3 + 2];
+        dp[x * 3 + 0] = sp[(x * 3 + 0) * cs];
+        dp[x * 3 + 1] = sp[(x * 3 + 1) * cs];
+        dp[x * 3 + 2] = sp[(x * 3 + 2) * cs];
       } else if (color_type == 6) {
-        dp[x * 3 + 0] = sp[x * 4 + 0];
-        dp[x * 3 + 1] = sp[x * 4 + 1];
-        dp[x * 3 + 2] = sp[x * 4 + 2];
+        dp[x * 3 + 0] = sp[(x * 4 + 0) * cs];
+        dp[x * 3 + 1] = sp[(x * 4 + 1) * cs];
+        dp[x * 3 + 2] = sp[(x * 4 + 2) * cs];
       } else if (color_type == 0) {
-        uint8_t g = sp[x];
+        uint8_t g = sp[x * cs];
         dp[x * 3 + 0] = g; dp[x * 3 + 1] = g; dp[x * 3 + 2] = g;
       } else if (color_type == 4) {
-        uint8_t g = sp[x * 2];
+        uint8_t g = sp[(x * 2) * cs];
         dp[x * 3 + 0] = g; dp[x * 3 + 1] = g; dp[x * 3 + 2] = g;
       } else {
         size_t pi = static_cast<size_t>(sp[x]) * 3u;
@@ -1364,6 +1367,33 @@ inline bool load_image_from_memory(const uint8_t* data, size_t len, ImageRGB& ou
   return false;
 }
 
+inline std::string normalize_image_file_uri(const std::string& path) {
+  if (path.rfind("file://", 0) != 0) return path;
+  std::string p;
+  if (path.rfind("file:///", 0) == 0) {
+    if (path.size() >= 10 &&
+        ((path[8] >= 'A' && path[8] <= 'Z') || (path[8] >= 'a' && path[8] <= 'z')) &&
+        path[9] == ':') {
+      p = path.substr(8);
+    } else {
+      p = path.substr(7);
+    }
+  } else {
+    p = path.substr(7);
+  }
+  std::string out;
+  out.reserve(p.size());
+  for (size_t i = 0; i < p.size(); ++i) {
+    if (p[i] == '%' && i + 2 < p.size() && p[i + 1] == '2' && p[i + 2] == '0') {
+      out.push_back(' ');
+      i += 2;
+    } else {
+      out.push_back(p[i]);
+    }
+  }
+  return out;
+}
+
 inline bool load_image_file(const std::string& path, ImageRGB& out, std::string& err) {
   if (path.rfind("data:", 0) == 0) {
     size_t pos = path.find(";base64,");
@@ -1378,7 +1408,8 @@ inline bool load_image_file(const std::string& path, ImageRGB& out, std::string&
     }
     return load_image_from_memory(decoded.data(), decoded.size(), out, err);
   }
-  FILE* fp = std::fopen(path.c_str(), "rb");
+  const std::string norm_path = normalize_image_file_uri(path);
+  FILE* fp = std::fopen(norm_path.c_str(), "rb");
   if (!fp) {
     err = "Failed to open image file: " + path;
     return false;

@@ -2074,6 +2074,26 @@ static void test_vision_mmproj_bf16_q40_q4k_q6k_dequant() {
   std::printf("[PASS] test_vision_mmproj_bf16_q40_q4k_q6k_dequant\n");
 }
 
+static void test_vision_png16_and_file_uri() {
+  // 2x2 16-bit RGBA PNG (row0=None, row1=Sub with bpp=8)
+  static const uint8_t kPng16[] = { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x10, 0x06, 0x00, 0x00, 0x00, 0x22, 0x26, 0xd1, 0x67, 0x00, 0x00, 0x00, 0x2b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xe0, 0x62, 0x14, 0x61, 0x92, 0x63, 0xfe, 0xff, 0xff, 0x12, 0xcb, 0x02, 0xd6, 0x3c, 0xb6, 0xff, 0xff, 0x19, 0xdd, 0xd8, 0x03, 0x38, 0xa2, 0x38, 0xff, 0xff, 0xdf, 0xc2, 0xbc, 0x95, 0x59, 0x83, 0x99, 0x81, 0x01, 0x00, 0xba, 0x97, 0x0a, 0xcf, 0xcf, 0xc5, 0x24, 0x27, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82 };
+  strata::vision::ImageRGB img;
+  std::string err;
+  assert(strata::vision::parse_png_bytes(kPng16, sizeof(kPng16), img, err));
+  assert(img.width == 2 && img.height == 2 && img.rgb.size() == 12);
+  assert(img.rgb[0] == 10 && img.rgb[1] == 20 && img.rgb[2] == 30);
+  assert(img.rgb[3] == 210 && img.rgb[4] == 160 && img.rgb[5] == 110);
+  assert(img.rgb[6] == 70 && img.rgb[7] == 80 && img.rgb[8] == 90);
+  assert(img.rgb[9] == 250 && img.rgb[10] == 5 && img.rgb[11] == 130);
+
+  // file:// URI normalization (Windows drive, POSIX path, %20 space, passthrough)
+  assert(strata::vision::normalize_image_file_uri("file:///C:/Users/test%20dir/a.png") == "C:/Users/test dir/a.png");
+  assert(strata::vision::normalize_image_file_uri("file:///tmp/b.jpg") == "/tmp/b.jpg");
+  assert(strata::vision::normalize_image_file_uri("data:image/png;base64,AA==") == "data:image/png;base64,AA==");
+
+  std::printf("[PASS] test_vision_png16_and_file_uri\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -2108,6 +2128,7 @@ int main() {
   test_vision_dynamic_res_and_openai_content();
   test_vision_pos_embd_interp_2d();
   test_vision_mmproj_bf16_q40_q4k_q6k_dequant();
+  test_vision_png16_and_file_uri();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
