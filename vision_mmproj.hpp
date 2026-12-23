@@ -65,6 +65,8 @@ struct VisionConfig {
   bool has_class_embd = false;
   bool has_pre_ln = false;
   bool has_post_ln = false;
+  bool use_gelu = true;           // true = tanh-GELU, false = QuickGELU (OpenAI CLIP)
+  uint32_t spatial_merge_size = 1; // 2 = 2x2 pixel-shuffle merge (Qwen2.5-VL / Gemma 3/4 / SigLIP-2)
 
   uint32_t grid_size() const {
     return (patch_size > 0) ? (image_size / patch_size) : 0;
@@ -78,6 +80,16 @@ struct VisionConfig {
   }
   uint32_t patch_dim() const {
     return 3u * patch_size * patch_size;
+  }
+  uint32_t merged_tokens() const {
+    uint32_t g = grid_size();
+    if (spatial_merge_size == 2 && g >= 2 && (g % 2u) == 0) {
+      return (g / 2u) * (g / 2u);
+    }
+    return num_tokens();
+  }
+  uint32_t proj_in_dim() const {
+    return (spatial_merge_size == 2) ? (4u * n_embd) : n_embd;
   }
 };
 
@@ -426,6 +438,30 @@ inline float gelu_tanh_ref(float x) {
   return 0.5f * x * (1.0f + std::tanh(u));
 }
 
+inline float quick_gelu_ref(float x) {
+  float u = std::clamp(1.702f * x, -20.0f, 20.0f);
+  return x / (1.0f + std::exp(-u));
+}
+
+inline void spatial_merge_2x2_ref(const float* in, float* out, uint32_t grid, uint32_t dim, uint32_t cls_skip) {
+  const uint32_t og = grid / 2u;
+  const uint32_t out_dim = 4u * dim;
+  for (uint32_t oy = 0; oy < og; ++oy) {
+    for (uint32_t ox = 0; ox < og; ++ox) {
+      const size_t ot = static_cast<size_t>(oy * og + ox);
+      for (uint32_t sy = 0; sy < 2u; ++sy) {
+        for (uint32_t sx = 0; sx < 2u; ++sx) {
+          const uint32_t sub = sy * 2u + sx;
+          const size_t it = static_cast<size_t>(cls_skip + (oy * 2u + sy) * grid + (ox * 2u + sx));
+          std::memcpy(out + ot * out_dim + static_cast<size_t>(sub) * dim,
+                      in + it * dim,
+                      static_cast<size_t>(dim) * sizeof(float));
+        }
+      }
+    }
+  }
+}
+
 inline void layernorm_ref(const float* x, const float* w, const float* b, float* out, uint32_t dim, float eps) {
   double sum = 0.0;
   for (uint32_t i = 0; i < dim; ++i) sum += static_cast<double>(x[i]);
@@ -499,6 +535,12 @@ struct VisionMmprojEngine {
         if (!read_gguf_f32_any(fp, vt, cfg.norm_eps)) { std::fclose(fp); return false; }
       } else if (k == "clip.projector_type" && vt == 8) {
         if (!read_gguf_str(fp, cfg.projector_type)) { std::fclose(fp); return false; }
+      } else if (k == "clip.use_gelu" && vt == 7) {
+        uint8_t bv = 1;
+        if (!read_pod(fp, bv)) { std::fclose(fp); return false; }
+        cfg.use_gelu = (bv != 0);
+      } else if (k == "clip.vision.spatial_merge_size") {
+        if (!read_gguf_u32_any(fp, vt, cfg.spatial_merge_size)) { std::fclose(fp); return false; }
       } else if (k == "clip.vision.image_mean") {
         if (!read_gguf_f32_array3(fp, vt, cfg.image_mean)) { std::fclose(fp); return false; }
       } else if (k == "clip.vision.image_std") {
@@ -534,6 +576,15 @@ struct VisionMmprojEngine {
     cfg.has_pre_ln = (tmeta.find("v.pre_ln.weight") != tmeta.end());
     cfg.has_post_ln = (tmeta.find("v.post_ln.weight") != tmeta.end());
     if (cfg.n_head > 0 && cfg.n_embd > 0) cfg.head_dim = cfg.n_embd / cfg.n_head;
+    if (cfg.spatial_merge_size <= 1 && cfg.n_embd > 0) {
+      auto it0 = tmeta.find("mm.0.weight");
+      auto itip = tmeta.find("mm.input_projection.weight");
+      if (it0 != tmeta.end() && !it0->second.dims.empty() && it0->second.dims[0] == 4ULL * cfg.n_embd) {
+        cfg.spatial_merge_size = 2;
+      } else if (itip != tmeta.end() && !itip->second.dims.empty() && itip->second.dims[0] == 4ULL * cfg.n_embd) {
+        cfg.spatial_merge_size = 2;
+      }
+    }
     if (cfg.proj_dim == 0) {
       auto it2 = tmeta.find("mm.2.weight");
       auto it0 = tmeta.find("mm.0.weight");
@@ -666,7 +717,9 @@ struct VisionMmprojEngine {
          << "config.def @vis.bpr32 = " << bpr32 << " : index\n"
          << "config.def @vis.n_head = " << cfg.n_head << " : index\n"
          << "config.def @vis.head_dim = " << cfg.head_dim << " : index\n"
-         << "config.def @vis.wg = 128 : index\n";
+         << "config.def @vis.wg = 128 : index\n"
+         << "config.def @vis.grid = " << cfg.grid_size() << " : index\n"
+         << "config.def @vis.cls_skip = " << (cfg.has_class_embd ? 1u : 0u) << " : index\n";
       return os.str();
     };
 
@@ -855,7 +908,8 @@ struct VisionMmprojEngine {
 
     hrx_hal_kernel_t* k_add_res = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_add_tensor_f32");
     hrx_hal_kernel_t* k_mha     = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_mha_bidir_f32");
-    hrx_hal_kernel_t* k_gelu_ff = get_k(make_cfg(n_tok, d_ff, d_ff, d_vis), "vis_gelu_tanh_f32");
+    const char* ffn_act_sym = cfg.use_gelu ? "vis_gelu_tanh_f32" : "vis_quick_gelu_f32";
+    hrx_hal_kernel_t* k_gelu_ff = get_k(make_cfg(n_tok, d_ff, d_ff, d_vis), ffn_act_sym);
 
     // Step B: Stream ViT blocks layer-by-layer (each weight uploaded, used, and freed immediately)
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
@@ -947,49 +1001,64 @@ struct VisionMmprojEngine {
     }
     gpu.free_now(b_tmp);
 
+    // Optional 2x2 spatial patch merge (4x token reduction for Qwen2.5-VL / Gemma 3/4 / SigLIP-2)
+    hrx_hal_buffer_t* b_proj_in = b_x;
+    uint32_t proj_n_tok = n_tok;
+    uint32_t proj_in_d = d_vis;
+    if (cfg.spatial_merge_size == 2 && cfg.grid_size() >= 2 && (cfg.grid_size() % 2u) == 0) {
+      proj_n_tok = cfg.merged_tokens();
+      proj_in_d = 4u * d_vis;
+      hrx_hal_buffer_t* b_merged = gpu.alloc(rt, static_cast<size_t>(proj_n_tok) * proj_in_d * sizeof(float));
+      if (!b_merged) { std::fclose(fp); return false; }
+      hrx_hal_kernel_t* kmerge = get_k(make_cfg(proj_n_tok, d_vis, proj_in_d, d_vis), "vis_spatial_merge_2x2_f32");
+      if (!run_k(kmerge, {b_x, b_merged})) { std::fclose(fp); return false; }
+      gpu.free_now(b_x);
+      b_proj_in = b_merged;
+    }
+
     hrx_hal_buffer_t* b_proj_out = nullptr;
     uint32_t out_dim = cfg.proj_dim;
 
     if (tmeta.find("mm.0.weight") != tmeta.end() && tmeta.find("mm.2.weight") != tmeta.end()) {
       const uint32_t mid_dim = static_cast<uint32_t>(tmeta.at("mm.0.weight").dims[1]);
       out_dim = static_cast<uint32_t>(tmeta.at("mm.2.weight").dims[1]);
-      hrx_hal_buffer_t* b_p0 = gpu.alloc(rt, static_cast<size_t>(n_tok) * mid_dim * sizeof(float));
-      b_proj_out = gpu.alloc(rt, static_cast<size_t>(n_tok) * out_dim * sizeof(float));
+      hrx_hal_buffer_t* b_p0 = gpu.alloc(rt, static_cast<size_t>(proj_n_tok) * mid_dim * sizeof(float));
+      b_proj_out = gpu.alloc(rt, static_cast<size_t>(proj_n_tok) * out_dim * sizeof(float));
       if (!b_p0 || !b_proj_out) { std::fclose(fp); return false; }
-      if (!run_linear("mm.0.weight", "mm.0.bias", b_x, b_p0, n_tok, mid_dim, d_vis)) {
+      if (!run_linear("mm.0.weight", "mm.0.bias", b_proj_in, b_p0, proj_n_tok, mid_dim, proj_in_d)) {
         std::fclose(fp);
         return false;
       }
-      hrx_hal_kernel_t* kgelu = get_k(make_cfg(n_tok, mid_dim, mid_dim, d_vis), "vis_gelu_tanh_f32");
+      hrx_hal_kernel_t* kgelu = get_k(make_cfg(proj_n_tok, mid_dim, mid_dim, proj_in_d), "vis_gelu_tanh_f32");
       if (!run_k(kgelu, {b_p0})) { std::fclose(fp); return false; }
-      if (!run_linear("mm.2.weight", "mm.2.bias", b_p0, b_proj_out, n_tok, out_dim, mid_dim)) {
+      if (!run_linear("mm.2.weight", "mm.2.bias", b_p0, b_proj_out, proj_n_tok, out_dim, mid_dim)) {
         std::fclose(fp);
         return false;
       }
       gpu.free_now(b_p0);
     } else if (tmeta.find("mm.input_projection.weight") != tmeta.end()) {
       out_dim = static_cast<uint32_t>(tmeta.at("mm.input_projection.weight").dims[1]);
-      b_proj_out = gpu.alloc(rt, static_cast<size_t>(n_tok) * out_dim * sizeof(float));
+      b_proj_out = gpu.alloc(rt, static_cast<size_t>(proj_n_tok) * out_dim * sizeof(float));
       if (!b_proj_out) { std::fclose(fp); return false; }
-      if (!run_linear("mm.input_projection.weight", "mm.input_projection.bias", b_x, b_proj_out, n_tok, out_dim, d_vis)) {
+      if (!run_linear("mm.input_projection.weight", "mm.input_projection.bias", b_proj_in, b_proj_out, proj_n_tok, out_dim, proj_in_d)) {
         std::fclose(fp);
         return false;
       }
     } else if (tmeta.find("mm.0.weight") != tmeta.end()) {
       out_dim = static_cast<uint32_t>(tmeta.at("mm.0.weight").dims[1]);
-      b_proj_out = gpu.alloc(rt, static_cast<size_t>(n_tok) * out_dim * sizeof(float));
+      b_proj_out = gpu.alloc(rt, static_cast<size_t>(proj_n_tok) * out_dim * sizeof(float));
       if (!b_proj_out) { std::fclose(fp); return false; }
-      if (!run_linear("mm.0.weight", "mm.0.bias", b_x, b_proj_out, n_tok, out_dim, d_vis)) {
+      if (!run_linear("mm.0.weight", "mm.0.bias", b_proj_in, b_proj_out, proj_n_tok, out_dim, proj_in_d)) {
         std::fclose(fp);
         return false;
       }
     } else {
       // Identity passthrough if no projector tensor
-      b_proj_out = b_x;
-      out_dim = d_vis;
+      b_proj_out = b_proj_in;
+      out_dim = proj_in_d;
     }
 
-    out_embeds.resize(static_cast<size_t>(n_tok) * out_dim);
+    out_embeds.resize(static_cast<size_t>(proj_n_tok) * out_dim);
     if (hrx_hal_buffer_download(rt, b_proj_out, out_embeds.data(),
                                 out_embeds.size() * sizeof(float), cerr, sizeof(cerr)) != 0) {
       std::fprintf(stderr, "FATAL [VISION] download embeddings: %s\n", cerr);
@@ -998,7 +1067,7 @@ struct VisionMmprojEngine {
     }
 
     std::fclose(fp);
-    out_n_tokens = n_tok;
+    out_n_tokens = proj_n_tok;
     out_llm_dim = out_dim;
     if (out_gpu_us) *out_gpu_us = total_gpu_us;
 

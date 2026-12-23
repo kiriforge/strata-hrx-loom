@@ -10,6 +10,8 @@ config.def @vis.bpr32 = 4 : index
 config.def @vis.n_head = 4 : index
 config.def @vis.head_dim = 32 : index
 config.def @vis.wg = 128 : index
+config.def @vis.grid = 4 : index
+config.def @vis.cls_skip = 0 : index
 
 // ===========================================================================
 // 1. LayerNorm: out[t, i] = ((x[t, i] - mean) / sqrt(var + eps)) * w[i] + b[i]
@@ -765,6 +767,135 @@ kernel.def @vis_mha_bidir_f32() {
     %oo = index.scale %oi, %b4 : index, offset -> offset
     %outv = buffer.view %out_na[%oo] : buffer -> view<1xf32>
     view.store %ov_fin, %outv[%c0] : f32, view<1xf32>
+  }
+  kernel.return
+}
+
+// ===========================================================================
+// 9. QuickGELU In-Place: x = x / (1 + exp(-clamp(1.702 * x, -20, 20)))
+//    (OpenAI CLIP / LLaVA ViT standard)
+// ===========================================================================
+kernel.def @vis_quick_gelu_f32() {
+  %n_tok = config.get @vis.n_tok : index
+  %dim = config.get @vis.dim : index
+  %c1 = index.constant 1 : index
+  %c127 = index.constant 127 : index
+  %wg = index.constant 128 : index
+  %gxp = index.add %dim, %c127 : index
+  %gx = index.div %gxp, %wg : index
+  kernel.launch.config workgroups(%gx, %n_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+} launch(%x_buf: buffer) {
+  %dim = config.get @vis.dim : index
+  %c0 = index.constant 0 : index
+  %wg = index.constant 128 : index
+  %b4 = index.constant 4 : offset
+  %bx = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %bbase = index.mul %bx, %wg : index
+  %col = index.add %bbase, %tid : index
+  %inb = index.cmp ult, %col, %dim : index
+  scf.if %inb {
+    %row_off = index.mul %t, %dim : index
+    %idx = index.add %row_off, %col : index
+    %boff = index.scale %idx, %b4 : index, offset -> offset
+    %xv = buffer.view %x_buf[%boff] : buffer -> view<1xf32>
+    %x = view.load %xv[%c0] : view<1xf32> -> f32
+    %k1702 = scalar.constant 1.702 : f32
+    %lo = scalar.constant -20.0 : f32
+    %hi = scalar.constant 20.0 : f32
+    %one = scalar.constant 1.0 : f32
+    %u0 = scalar.mulf %x, %k1702 : f32
+    %gt_lo = scalar.cmpf ogt, %u0, %lo : f32
+    %u1 = scf.select %gt_lo, %u0, %lo : f32
+    %lt_hi = scalar.cmpf olt, %u1, %hi : f32
+    %u = scf.select %lt_hi, %u1, %hi : f32
+    %nu = scalar.negf %u : f32
+    %en = scalar.expf<afn> %nu : f32
+    %den = scalar.addf %one, %en : f32
+    %y = scalar.divf %x, %den : f32
+    view.store %y, %xv[%c0] : f32, view<1xf32>
+  }
+  kernel.return
+}
+
+// ===========================================================================
+// 10. 2x2 Spatial Patch Merge (Pixel-Shuffle):
+//     in:  [cls_skip + grid * grid, dim] f32
+//     out: [(grid/2) * (grid/2), 4 * dim] f32
+//     out[oy*(grid/2)+ox, (sy*2+sx)*dim + d] = in[cls_skip + (oy*2+sy)*grid + (ox*2+sx), d]
+// ===========================================================================
+kernel.def @vis_spatial_merge_2x2_f32() {
+  %grid = config.get @vis.grid : index
+  %dim = config.get @vis.dim : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c127 = index.constant 127 : index
+  %wg = index.constant 128 : index
+  %og = index.div %grid, %c2 : index
+  %out_tok = index.mul %og, %og : index
+  %out_dim = index.mul %dim, %c4 : index
+  %gxp = index.add %out_dim, %c127 : index
+  %gx = index.div %gxp, %wg : index
+  kernel.launch.config workgroups(%gx, %out_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+} launch(%in_buf: buffer, %out_buf: buffer) {
+  %grid = config.get @vis.grid : index
+  %dim = config.get @vis.dim : index
+  %cls_skip = config.get @vis.cls_skip : index
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %wg = index.constant 128 : index
+  %b4 = index.constant 4 : offset
+  %in_na, %out_na = buffer.assume.noalias %in_buf, %out_buf : buffer, buffer
+  %og = index.div %grid, %c2 : index
+  %out_dim = index.mul %dim, %c4 : index
+  %bx = kernel.workgroup.id<x> : index
+  %ot = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %bbase = index.mul %bx, %wg : index
+  %oc = index.add %bbase, %tid : index
+  %inb = index.cmp ult, %oc, %out_dim : index
+  scf.if %inb {
+    // oy = ot / og, ox = ot - oy * og (no runtime index.rem!)
+    %oy = index.div %ot, %og : index
+    %oy_og = index.mul %oy, %og : index
+    %oy_i32 = index.cast %oy_og : index to i32
+    %ot_i32 = index.cast %ot : index to i32
+    %ox_i32 = scalar.subi %ot_i32, %oy_i32 : i32
+    %ox = index.cast %ox_i32 : i32 to index
+
+    // sub = oc / dim, d = oc - sub * dim (no runtime index.rem!)
+    %sub = index.div %oc, %dim : index
+    %sub_d = index.mul %sub, %dim : index
+    %sub_i32 = index.cast %sub_d : index to i32
+    %oc_i32 = index.cast %oc : index to i32
+    %d_i32 = scalar.subi %oc_i32, %sub_i32 : i32
+    %d = index.cast %d_i32 : i32 to index
+
+    // sy = sub / 2, sx = sub % 2 (constant divisor 2 is valid)
+    %sy = index.div %sub, %c2 : index
+    %sx = index.rem %sub, %c2 : index
+
+    %iy0 = index.mul %oy, %c2 : index
+    %iy = index.add %iy0, %sy : index
+    %ix0 = index.mul %ox, %c2 : index
+    %ix = index.add %ix0, %sx : index
+    %iy_g = index.mul %iy, %grid : index
+    %pidx = index.add %iy_g, %ix : index
+    %in_tok = index.add %pidx, %cls_skip : index
+    %in_row = index.mul %in_tok, %dim : index
+    %in_idx = index.add %in_row, %d : index
+    %in_off = index.scale %in_idx, %b4 : index, offset -> offset
+    %iv = buffer.view %in_na[%in_off] : buffer -> view<1xf32>
+    %val = view.load %iv[%c0] : view<1xf32> -> f32
+
+    %out_row = index.mul %ot, %out_dim : index
+    %out_idx = index.add %out_row, %oc : index
+    %out_off = index.scale %out_idx, %b4 : index, offset -> offset
+    %ov = buffer.view %out_na[%out_off] : buffer -> view<1xf32>
+    view.store %val, %ov[%c0] : f32, view<1xf32>
   }
   kernel.return
 }

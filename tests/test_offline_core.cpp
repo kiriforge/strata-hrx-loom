@@ -1688,6 +1688,46 @@ static void test_vision_mmproj_config_and_patchify() {
   std::printf("[PASS] test_vision_mmproj_config_and_patchify\n");
 }
 
+static void test_vision_quick_gelu_and_spatial_merge() {
+  strata::vision::VisionConfig vc;
+  vc.image_size = 32;
+  vc.patch_size = 8;
+  vc.n_embd = 64;
+  vc.has_class_embd = true;
+  vc.use_gelu = false;
+  vc.spatial_merge_size = 2;
+  assert(vc.grid_size() == 4);
+  assert(vc.num_patches() == 16);
+  assert(vc.num_tokens() == 17);
+  assert(vc.merged_tokens() == 4);
+  assert(vc.proj_in_dim() == 256);
+
+  assert(std::fabs(strata::vision::quick_gelu_ref(0.0f)) < 1e-6f);
+  float q1 = strata::vision::quick_gelu_ref(1.0f);
+  assert(std::fabs(q1 - (1.0f / (1.0f + std::exp(-1.702f)))) < 1e-5f);
+  float qn = strata::vision::quick_gelu_ref(-2.0f);
+  assert(std::fabs(qn - (-2.0f / (1.0f + std::exp(3.404f)))) < 1e-5f);
+
+  std::vector<float> in(17 * 2, 0.0f);
+  in[0] = -99.0f; in[1] = -99.0f;
+  for (uint32_t y = 0; y < 4; ++y) {
+    for (uint32_t x = 0; x < 4; ++x) {
+      size_t tok = 1 + y * 4 + x;
+      in[tok * 2 + 0] = static_cast<float>(y * 10 + x);
+      in[tok * 2 + 1] = static_cast<float>(100 + y * 10 + x);
+    }
+  }
+  std::vector<float> out(4 * 8, 0.0f);
+  strata::vision::spatial_merge_2x2_ref(in.data(), out.data(), 4, 2, 1);
+  assert(out[0] == 0.0f && out[1] == 100.0f);
+  assert(out[2] == 1.0f && out[3] == 101.0f);
+  assert(out[4] == 10.0f && out[5] == 110.0f);
+  assert(out[6] == 11.0f && out[7] == 111.0f);
+  assert(out[3 * 8 + 0] == 22.0f && out[3 * 8 + 6] == 33.0f && out[3 * 8 + 7] == 133.0f);
+
+  std::printf("[PASS] test_vision_quick_gelu_and_spatial_merge\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1712,6 +1752,7 @@ int main() {
   test_qwen3moe_config_and_router_topk();
   test_gpt_oss_config_router_and_swiglu_oai();
   test_vision_mmproj_config_and_patchify();
+  test_vision_quick_gelu_and_spatial_merge();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

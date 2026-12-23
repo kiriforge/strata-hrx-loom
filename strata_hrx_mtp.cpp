@@ -4870,6 +4870,17 @@ static int run_dense_transformer(GgufFile& model,
         if (!dst.empty() && dst.back() == '\r') dst.pop_back();
         return any;
       };
+      strata::vision::VisionMmprojEngine serve_vis;
+      bool serve_vis_ready = false;
+      if (!mmproj_path.empty()) {
+        std::string verr;
+        if (serve_vis.load_metadata(mmproj_path, verr)) {
+          serve_vis_ready = true;
+          if (log_fp) std::fprintf(log_fp, "[VISION] serve-stdio mmproj metadata loaded (0 B VRAM): %s\n", mmproj_path.c_str());
+        } else {
+          std::fprintf(stderr, "[WARN] [VISION] serve-stdio mmproj load failed: %s\n", verr.c_str());
+        }
+      }
       bool too_long = false;
       while (read_line(line, too_long)) {
         if (too_long) {
@@ -4901,6 +4912,10 @@ static int run_dense_transformer(GgufFile& model,
         }
         std::string rp;
         json_get_str(line, "prompt", rp);
+        std::string req_image;
+        if (!json_get_str(line, "image", req_image)) {
+          json_get_str(line, "image_path", req_image);
+        }
         int req_max = std::max(1, std::min(dc.max_seq - 8, json_get_int(line, "max_tokens", 256)));
         float req_temp = (float)json_get_double(line, "temperature", json_get_double(line, "temp", (double)temperature));
         float req_top_p = (float)json_get_double(line, "top_p", (double)top_p);
@@ -5005,27 +5020,78 @@ static int run_dense_transformer(GgufFile& model,
 
         int32_t next_tok = 0;
         double t0 = now_ms();
+        size_t serve_pf_tokens = pids.size();
         size_t rem_pp = pids.size() - prefix_cached;
-        bool use_df_req = (dflash_active && req_temp <= 0.0f);
-        if (use_df_req) {
+        bool use_df_req = (dflash_active && req_temp <= 0.0f && req_image.empty());
+        if (!req_image.empty()) {
+          if (!serve_vis_ready) {
+            std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"--mmproj required for image requests\"}\n");
+            std::fflush(json_fp);
+            continue;
+          }
+          eng.reset_states();
+          cache_tokens.clear();
+          cache_text.clear();
+          cache_valid = false;
+          active_gpu_slot = -1;
+          prefix_cached = 0;
+          std::vector<float> vis_embeds;
+          uint32_t vis_n_tok = 0, vis_dim = 0;
+          double vis_gpu_us = 0.0;
+          if (!serve_vis.encode_image_streaming(rt, kernel_dir, req_image, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp) ||
+              vis_dim != dc.n_embd) {
+            std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"vision streaming encode failed or dim mismatch\"}\n");
+            std::fflush(json_fp);
+            continue;
+          }
+          serve_pf_tokens = pids.size() + (size_t)vis_n_tok;
+          if ((int)serve_pf_tokens >= dc.max_seq - 8) {
+            std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"multimodal prompt exceeds max_seq=%d\"}\n", dc.max_seq);
+            std::fflush(json_fp);
+            continue;
+          }
+          avail_max = std::min(req_max, (dc.max_seq - 4) - (int)serve_pf_tokens);
+          std::vector<float> combined(serve_pf_tokens * (size_t)dc.n_embd, 0.0f);
+          size_t dst_tok = 0;
+          if (!pids.empty()) {
+            eng.embed_token_to_f32(pids[0], combined.data() + dst_tok * (size_t)dc.n_embd);
+            ++dst_tok;
+          }
+          if (vis_n_tok > 0) {
+            std::memcpy(combined.data() + dst_tok * (size_t)dc.n_embd, vis_embeds.data(), vis_embeds.size() * sizeof(float));
+            dst_tok += (size_t)vis_n_tok;
+          }
+          for (size_t pi = 1; pi < pids.size(); ++pi) {
+            eng.embed_token_to_f32(pids[pi], combined.data() + dst_tok * (size_t)dc.n_embd);
+            ++dst_tok;
+          }
+          next_tok = eng.prefill_embeddings(combined.data(), serve_pf_tokens, 0, nullptr, log_fp);
+          if (req_temp > 0.0f) next_tok = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
+        } else if (use_df_req) {
           auto df_cb = [&](hrx_hal_buffer_t*, int ch, int32_t sp) {
             drafter->inject_context_pf(ch, sp, nullptr);
           };
           next_tok = eng.prefill_tokens(pids.data() + prefix_cached, rem_pp, (int32_t)prefix_cached, nullptr, log_fp, df_cb);
           for (size_t i = prefix_cached; i < pids.size(); ++i) cache_tokens.push_back(pids[i]);
+          if (req_temp > 0.0f) next_tok = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
+          cache_text = rp;
+          cache_valid = true;
         } else if (rem_pp >= 2 && eng.prefill_chunk > 1) {
           next_tok = eng.prefill_tokens(pids.data() + prefix_cached, rem_pp, (int32_t)prefix_cached, nullptr, log_fp);
           for (size_t i = prefix_cached; i < pids.size(); ++i) cache_tokens.push_back(pids[i]);
+          if (req_temp > 0.0f) next_tok = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
+          cache_text = rp;
+          cache_valid = true;
         } else {
           for (size_t i = prefix_cached; i < pids.size(); ++i) {
             next_tok = eng.forward_token(pids[i], (int32_t)i, nullptr);
             cache_tokens.push_back(pids[i]);
           }
+          if (req_temp > 0.0f) next_tok = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
+          cache_text = rp;
+          cache_valid = true;
         }
-        if (req_temp > 0.0f) next_tok = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
-        cache_text = rp;
-        cache_valid = true;
-        if (use_multi_prefix && !dflash_active && rem_pp >= 1 && !cache_tokens.empty()) {
+        if (req_image.empty() && use_multi_prefix && !dflash_active && rem_pp >= 1 && !cache_tokens.empty()) {
           std::vector<uint8_t> pf_blob;
           if (eng.export_kv_prefix(pf_blob, (uint32_t)cache_tokens.size())) {
             bool persist = (!prefix_cache_dir.empty() && (prefix_cached == 0 || rem_pp >= 16));
@@ -5041,7 +5107,7 @@ static int run_dense_transformer(GgufFile& model,
         int df_rounds = 0, df_total_acc = 0, df_total_drafted = 0, df_suffix_hits = 0;
         double td0 = now_ms();
         int32_t ct = next_tok;
-        int32_t cp = (int32_t)pids.size();
+        int32_t cp = (int32_t)serve_pf_tokens;
         const bool use_df_suffix = (suffix_mode == "1") || (suffix_mode == "auto" && use_df_req);
         strata::dflash::SuffixDrafter df_suffix;
         if (use_df_suffix) {
