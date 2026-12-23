@@ -36,6 +36,7 @@ GGUF_ALIGN = 32
 
 GGUF_TYPE_UINT32 = 4
 GGUF_TYPE_FLOAT32 = 6
+GGUF_TYPE_BOOL = 7
 GGUF_TYPE_STRING = 8
 GGUF_TYPE_ARRAY = 9
 
@@ -174,6 +175,8 @@ def write_gguf(path: str, kv_items: List[Tuple[str, int, object]],
             hdr.extend(struct.pack("<I", int(val)))
         elif vtype == GGUF_TYPE_FLOAT32:
             hdr.extend(struct.pack("<f", float(val)))
+        elif vtype == GGUF_TYPE_BOOL:
+            hdr.extend(struct.pack("<B", 1 if val else 0))
         elif vtype == GGUF_TYPE_STRING:
             hdr.extend(_pack_str(str(val)))
         elif vtype == GGUF_TYPE_ARRAY:
@@ -310,7 +313,7 @@ def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
     n_head = cfg["n_head"]
     rms_eps = cfg["rms_eps"]
     is_gemma = arch == "gemma4"
-    neox = arch in ("gemma4", "phi3", "qwen2", "qwen3")
+    neox = arch in ("gemma4", "phi3", "qwen2", "qwen3", "qwen3moe")
     res_scale = cfg.get("residual_scale", 1.0)
     ple_dim = cfg.get("ple_dim", 0)
     swa_window = cfg.get("swa_window", 0)
@@ -475,12 +478,42 @@ def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
                 o_proj = rms_norm(o_proj, weights[pfx + "post_attention_norm.weight"], rms_eps)
             x = x + np.float32(res_scale) * o_proj
 
-            # FFN
+            # FFN (Dense or MoE)
             h_ff = rms_norm(x, weights[pfx + "ffn_norm.weight"], rms_eps) if (pfx + "ffn_norm.weight") in weights else x
-            gate = weights[pfx + "ffn_gate.weight"] @ h_ff
-            up = weights[pfx + "ffn_up.weight"] @ h_ff
-            act = (gelu_tanh(gate) if is_gemma else silu(gate)) * up
-            ff_out = weights[pfx + "ffn_down.weight"] @ act
+            if (pfx + "ffn_gate_exps.weight") in weights:
+                w_router = weights[pfx + "ffn_gate_inp.weight"]
+                r_logits = (w_router @ h_ff).astype(np.float32)
+                r_logits = r_logits - np.max(r_logits)
+                r_probs = np.exp(r_logits)
+                r_probs = (r_probs / np.sum(r_probs)).astype(np.float32)
+                k_used = int(cfg["n_expert_used"])
+                # Deterministic greedy top-k with lower-index tie-break (matches @dm_router_topk_f32)
+                tmp = r_probs.copy()
+                top_ids = []
+                top_wts = []
+                for _ in range(k_used):
+                    bi = int(np.argmax(tmp))
+                    top_ids.append(bi)
+                    top_wts.append(float(tmp[bi]))
+                    tmp[bi] = -1.0e30
+                top_wts_arr = np.array(top_wts, dtype=np.float32)
+                if cfg.get("norm_top_k_prob", True) and float(np.sum(top_wts_arr)) > 0.0:
+                    top_wts_arr = top_wts_arr / np.sum(top_wts_arr)
+                wg_exps = weights[pfx + "ffn_gate_exps.weight"]
+                wu_exps = weights[pfx + "ffn_up_exps.weight"]
+                wd_exps = weights[pfx + "ffn_down_exps.weight"]
+                ff_out = np.zeros(n_embd, dtype=np.float32)
+                for slot_k, eid in enumerate(top_ids):
+                    g_e = wg_exps[eid] @ h_ff
+                    u_e = wu_exps[eid] @ h_ff
+                    a_e = silu(g_e) * u_e
+                    d_e = wd_exps[eid] @ a_e
+                    ff_out = ff_out + top_wts_arr[slot_k] * d_e
+            else:
+                gate = weights[pfx + "ffn_gate.weight"] @ h_ff
+                up = weights[pfx + "ffn_up.weight"] @ h_ff
+                act = (gelu_tanh(gate) if is_gemma else silu(gate)) * up
+                ff_out = weights[pfx + "ffn_down.weight"] @ act
             if (pfx + "post_ffw_norm.weight") in weights:
                 ff_out = rms_norm(ff_out, weights[pfx + "post_ffw_norm.weight"], rms_eps)
             x = x + np.float32(res_scale) * ff_out
@@ -577,6 +610,19 @@ def build_synth_model(name: str, seed: int) -> Tuple[dict, List[Tuple[str, int, 
         tensors.append((tname, [length], qt, raw))
         weights[tname] = arr
         return arr
+
+    def add_3d_exps(tname: str, qtype: int, n_exp: int, rows: int, cols: int, scale: float = 0.05) -> np.ndarray:
+        raw_parts = []
+        deq_list = []
+        qt_out = qtype
+        for _ in range(n_exp):
+            qt_out, raw_e, deq_e = make_weight(rng, qtype, rows, cols, scale)
+            raw_parts.append(raw_e)
+            deq_list.append(deq_e)
+        tensors.append((tname, [cols, rows, n_exp], qt_out, b"".join(raw_parts)))
+        deq_3d = np.stack(deq_list, axis=0)
+        weights[tname] = deq_3d
+        return deq_3d
 
     if name == "synth_q40_iq4nl_q3k":
         # 3 layers so each fused Gate+Up+Act+Q8_1 kernel (Q4_0 / IQ4_NL / Q3_K) is exercised live
@@ -766,6 +812,37 @@ def build_synth_model(name: str, seed: int) -> Tuple[dict, List[Tuple[str, int, 
         add_1d("output_norm.weight", n_embd)
         add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
 
+    elif name == "synth_qwen3moe":
+        arch, n_layer = "qwen3moe", 2
+        n_expert, n_expert_used, n_ff_exp = 8, 2, 128
+        kv = _base_kv(arch, n_layer, n_embd, n_ff_exp, n_head, n_head_kv, head_dim, vocab, rms_eps, rope_base=1000000.0)
+        kv.extend([
+            (f"{arch}.expert_count", GGUF_TYPE_UINT32, n_expert),
+            (f"{arch}.expert_used_count", GGUF_TYPE_UINT32, n_expert_used),
+            (f"{arch}.expert_feed_forward_length", GGUF_TYPE_UINT32, n_ff_exp),
+            (f"{arch}.norm_top_k_prob", GGUF_TYPE_BOOL, True),
+        ])
+        cfg = dict(arch=arch, n_layer=n_layer, n_embd=n_embd, n_ff=n_ff_exp, n_head=n_head,
+                   n_head_kv=n_head_kv, head_dim=head_dim, rms_eps=rms_eps, rope_freq_base=1000000.0,
+                   n_expert=n_expert, n_expert_used=n_expert_used, n_ff_exp=n_ff_exp, norm_top_k_prob=True)
+        add_2d("token_embd.weight", GGML_Q8_0, vocab, n_embd, scale=0.2)
+        for l in range(n_layer):
+            p = f"blk.{l}."
+            add_1d(p + "attn_norm.weight", n_embd)
+            add_2d(p + "attn_q.weight", GGML_Q8_0, n_head * head_dim, n_embd)
+            add_2d(p + "attn_k.weight", GGML_Q8_0, n_head_kv * head_dim, n_embd)
+            add_2d(p + "attn_v.weight", GGML_Q8_0, n_head_kv * head_dim, n_embd)
+            add_1d(p + "attn_q_norm.weight", head_dim)
+            add_1d(p + "attn_k_norm.weight", head_dim)
+            add_2d(p + "attn_output.weight", GGML_Q8_0, n_embd, n_head * head_dim)
+            add_1d(p + "ffn_norm.weight", n_embd)
+            add_2d(p + "ffn_gate_inp.weight", GGML_F32, n_expert, n_embd, scale=0.2)
+            add_3d_exps(p + "ffn_gate_exps.weight", GGML_Q8_0, n_expert, n_ff_exp, n_embd)
+            add_3d_exps(p + "ffn_up_exps.weight", GGML_Q8_0, n_expert, n_ff_exp, n_embd)
+            add_3d_exps(p + "ffn_down_exps.weight", GGML_Q4_0, n_expert, n_embd, n_ff_exp)
+        add_1d("output_norm.weight", n_embd)
+        add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
+
     else:
         raise ValueError(f"Unknown synthetic model: {name}")
 
@@ -801,6 +878,7 @@ ALL_MODELS = [
     ("synth_phi3_longrope", 108),
     ("synth_olmo2", 106),
     ("synth_gemma4_ple", 109),
+    ("synth_qwen3moe", 137),
 ]
 
 

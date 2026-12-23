@@ -1517,6 +1517,55 @@ static void test_dflash_zero_vram_steal_planner() {
   std::printf("[PASS] test_dflash_zero_vram_steal_planner\n");
 }
 
+// 21. v0.3.0 Phase 4a: Qwen3-MoE config & router top-k reference math
+static void test_qwen3moe_config_and_router_topk() {
+  assert(strata::dt::is_dense_arch("qwen3moe"));
+
+  strata::dt::DenseConfig cfg;
+  cfg.arch = "qwen3moe";
+  cfg.n_layer = 48;
+  cfg.n_embd = 2048;
+  cfg.n_ff = 6144;
+  cfg.n_expert = 128;
+  cfg.n_expert_used = 8;
+  cfg.n_ff_exp = 768;
+  cfg.norm_top_k_prob = true;
+  assert(cfg.is_qwen3moe());
+  assert(cfg.is_moe());
+  assert(cfg.use_rope_neox());
+  assert(cfg.layer_rope_mode(0) == 1);
+  assert(cfg.eff_moe_ff() == 768);
+
+  // Router top-k reference test (dim=4, n_exp=6, k_used=2)
+  const float x[4] = {1.0f, -0.5f, 0.25f, 2.0f};
+  // Expert logits: e0=1.0, e1=2.0, e2=-1.0, e3=2.0 (tie with e1 -> lower idx e1 first), e4=0.0, e5=3.0
+  const float w[6 * 4] = {
+      1.0f, 0.0f, 0.0f, 0.0f,   // e0: 1.0
+      0.0f, 0.0f, 0.0f, 1.0f,   // e1: 2.0
+     -1.0f, 0.0f, 0.0f, 0.0f,   // e2: -1.0
+      0.0f, 0.0f, 0.0f, 1.0f,   // e3: 2.0
+      0.0f, 0.0f, 0.0f, 0.0f,   // e4: 0.0
+      1.0f, 0.0f, 0.0f, 1.0f    // e5: 3.0
+  };
+  std::vector<int32_t> ids;
+  std::vector<float> wts;
+  strata::dt::DenseConfig::compute_moe_router_topk_ref(x, w, 4, 6, 2, true, ids, wts);
+  assert(ids.size() == 2 && wts.size() == 2);
+  assert(ids[0] == 5 && ids[1] == 1); // e5 (3.0) then e1 (2.0, beats e3 by lower index)
+  float sum_norm = wts[0] + wts[1];
+  assert(std::fabs(sum_norm - 1.0f) < 1e-5f);
+  // Ratio should equal exp(3.0) / exp(2.0) = e
+  assert(std::fabs((wts[0] / wts[1]) - std::exp(1.0f)) < 1e-5f);
+
+  std::vector<int32_t> ids_raw;
+  std::vector<float> wts_raw;
+  strata::dt::DenseConfig::compute_moe_router_topk_ref(x, w, 4, 6, 2, false, ids_raw, wts_raw);
+  assert(ids_raw[0] == 5 && ids_raw[1] == 1);
+  assert(wts_raw[0] + wts_raw[1] < 0.99f && wts_raw[0] > wts_raw[1]);
+
+  std::printf("[PASS] test_qwen3moe_config_and_router_topk\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1538,6 +1587,7 @@ int main() {
   test_gemma4_core_config_and_prope();
   test_gemma4_ple_math_and_config();
   test_dflash_zero_vram_steal_planner();
+  test_qwen3moe_config_and_router_topk();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

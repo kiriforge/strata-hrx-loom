@@ -34,7 +34,7 @@ namespace strata::dt {
 
 inline bool is_dense_arch(const std::string& arch) {
   return arch == "gemma4" || arch == "gemma3" || arch == "gemma2" || arch == "gemma" ||
-         arch == "llama" || arch == "qwen2" || arch == "qwen3" ||
+         arch == "llama" || arch == "qwen2" || arch == "qwen3" || arch == "qwen3moe" ||
          arch == "mistral" || arch == "mistral3" || arch == "granite" ||
          arch == "phi3" || arch == "olmo2" ||
          arch == "muse-glimmer";
@@ -936,9 +936,59 @@ struct DenseConfig {
     }
     return -1;
   }
+  // v0.3.0 Phase 4a: Generic MoE configuration (Qwen3-MoE & Tier 2 MoE Core)
+  uint32_t n_expert = 0;
+  uint32_t n_expert_used = 0;
+  uint32_t n_ff_exp = 0;
+  bool norm_top_k_prob = true;
+  bool is_qwen3moe() const { return arch == "qwen3moe"; }
+  bool is_moe() const { return n_expert > 0 && n_expert_used > 0; }
+  uint32_t eff_moe_ff() const { return n_ff_exp > 0 ? n_ff_exp : n_ff; }
+  static void compute_moe_router_topk_ref(const float* x, const float* w_router,
+                                          uint32_t dim, uint32_t n_exp, uint32_t k_used,
+                                          bool norm_topk,
+                                          std::vector<int32_t>& out_ids,
+                                          std::vector<float>& out_wts) {
+    out_ids.assign(k_used, 0);
+    out_wts.assign(k_used, 0.0f);
+    if (n_exp == 0 || k_used == 0 || dim == 0) return;
+    std::vector<float> logits(n_exp, 0.0f);
+    float mx = -1.0e30f;
+    for (uint32_t e = 0; e < n_exp; ++e) {
+      float s = 0.0f;
+      const float* row = w_router + (size_t)e * (size_t)dim;
+      for (uint32_t i = 0; i < dim; ++i) s += x[i] * row[i];
+      logits[e] = s;
+      if (s > mx) mx = s;
+    }
+    float esum = 0.0f;
+    for (uint32_t e = 0; e < n_exp; ++e) {
+      logits[e] = std::exp(logits[e] - mx);
+      esum += logits[e];
+    }
+    float inv = esum > 0.0f ? (1.0f / esum) : 0.0f;
+    for (uint32_t e = 0; e < n_exp; ++e) logits[e] *= inv;
+    float wsum = 0.0f;
+    for (uint32_t k = 0; k < k_used; ++k) {
+      int32_t bi = 0;
+      float bv = -1.0e30f;
+      for (uint32_t e = 0; e < n_exp; ++e) {
+        if (logits[e] > bv) { bv = logits[e]; bi = (int32_t)e; }
+      }
+      out_ids[k] = bi;
+      out_wts[k] = bv;
+      wsum += bv;
+      logits[(size_t)bi] = -1.0e30f;
+    }
+    if (norm_topk && wsum > 0.0f) {
+      float inv_w = 1.0f / wsum;
+      for (uint32_t k = 0; k < k_used; ++k) out_wts[k] *= inv_w;
+    }
+  }
+
   bool use_unit_embed_norm() const { return is_muse_glimmer(); }
   float eff_post_norm_eps() const { return post_norm_eps > 0.0f ? post_norm_eps : rms_eps; }
-  bool use_rope_neox() const { return is_gemma() || arch == "qwen2" || arch == "qwen3" || arch == "phi3"; }
+  bool use_rope_neox() const { return is_gemma() || arch == "qwen2" || arch == "qwen3" || arch == "qwen3moe" || arch == "phi3"; }
   // Matches kernel rope_mode contract: 0 = Normal adjacent (2i,2i+1), 1 = NeoX half-split, 2 = NoPE
   int layer_rope_mode(int l) const {
     if (is_muse_glimmer()) return layer_is_global(l) ? 2 : 0;
@@ -1193,6 +1243,8 @@ struct DenseTransformerEngine {
     bool qk_norm_whole = false;
     bool k_eq_v = false;
     int kv_donor = -1;
+    bool is_moe = false;
+    hrx_hal_buffer_t* w_router = nullptr;
     hrx_hal_buffer_t* bq = nullptr;
     hrx_hal_buffer_t* bk = nullptr;
     hrx_hal_buffer_t* bv = nullptr;
@@ -1288,6 +1340,45 @@ struct DenseTransformerEngine {
   hrx_hal_buffer_t* vf_ple_in = nullptr;
   hrx_hal_buffer_t* vf_ple_gate = nullptr;
   hrx_hal_buffer_t* vf_ple_q8 = nullptr;
+
+  // v0.3.0 Phase 4a: Generic MoE scratch buffers (Decode + Prefill + Verify)
+  bool has_moe = false;
+  hrx_hal_buffer_t* b_moe_ids = nullptr;
+  hrx_hal_buffer_t* b_moe_wts = nullptr;
+  hrx_hal_buffer_t* b_moe_gate = nullptr;
+  hrx_hal_buffer_t* b_moe_up = nullptr;
+  hrx_hal_buffer_t* b_moe_inter = nullptr;
+  hrx_hal_buffer_t* b_moe_q8 = nullptr;
+  hrx_hal_buffer_t* b_moe_meta_1 = nullptr;
+  hrx_hal_buffer_t* pf_moe_ids = nullptr;
+  hrx_hal_buffer_t* pf_moe_wts = nullptr;
+  hrx_hal_buffer_t* pf_moe_gate = nullptr;
+  hrx_hal_buffer_t* pf_moe_up = nullptr;
+  hrx_hal_buffer_t* pf_moe_inter = nullptr;
+  hrx_hal_buffer_t* pf_moe_q8 = nullptr;
+  hrx_hal_buffer_t* vf_moe_ids = nullptr;
+  hrx_hal_buffer_t* vf_moe_wts = nullptr;
+  hrx_hal_buffer_t* vf_moe_gate = nullptr;
+  hrx_hal_buffer_t* vf_moe_up = nullptr;
+  hrx_hal_buffer_t* vf_moe_inter = nullptr;
+  hrx_hal_buffer_t* vf_moe_q8 = nullptr;
+
+  bool layer_is_moe_meta(uint32_t l) const {
+    std::string pfx = "blk." + std::to_string(l) + ".";
+    return tmeta.find(pfx + "ffn_gate_exps.weight") != tmeta.end();
+  }
+  void layer_ffn_names(uint32_t l, std::string& g, std::string& u, std::string& d) const {
+    std::string pfx = "blk." + std::to_string(l) + ".";
+    if (layer_is_moe_meta(l)) {
+      g = pfx + "ffn_gate_exps.weight";
+      u = pfx + "ffn_up_exps.weight";
+      d = pfx + "ffn_down_exps.weight";
+    } else {
+      g = pfx + "ffn_gate.weight";
+      u = pfx + "ffn_up.weight";
+      d = pfx + "ffn_down.weight";
+    }
+  }
 
   // Quant LUT (IQ4_XS always allocated; IQ3/IQ2 grids lazily allocated when needed)
   hrx_hal_buffer_t* b_iq4xs_pair = nullptr;
@@ -1778,6 +1869,28 @@ struct DenseTransformerEngine {
     b_proj_out = alloc_vram((size_t)cfg.n_embd * 4, false);
     b_ff_gate = alloc_vram((size_t)cfg.n_ff * 4, false);
     b_ff_up = alloc_vram((size_t)cfg.n_ff * 4, false);
+    has_moe = cfg.is_moe();
+    if (!has_moe) {
+      for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+        if (layer_is_moe_meta(l)) { has_moe = true; break; }
+      }
+    }
+    if (has_moe) {
+      uint32_t k_used = std::max<uint32_t>(1u, cfg.n_expert_used);
+      uint32_t m_ff = cfg.eff_moe_ff();
+      b_moe_ids = alloc_vram((size_t)k_used * 4ULL, false);
+      b_moe_wts = alloc_vram((size_t)k_used * 4ULL, false);
+      b_moe_gate = alloc_vram((size_t)k_used * (size_t)m_ff * 4ULL, false);
+      b_moe_up = alloc_vram((size_t)k_used * (size_t)m_ff * 4ULL, false);
+      b_moe_inter = alloc_vram((size_t)k_used * (size_t)m_ff * 4ULL, false);
+      b_moe_q8 = alloc_vram((size_t)k_used * ((size_t)m_ff / 32ULL) * 36ULL, false);
+      int32_t m1[4] = {1, 0, 0, 0};
+      b_moe_meta_1 = upload_new_vram(m1, sizeof(m1));
+      if (log_fp) {
+        std::fprintf(log_fp, "[DT] MoE active: n_expert=%u n_expert_used=%u n_ff_exp=%u norm_top_k_prob=%d\n",
+                     cfg.n_expert, cfg.n_expert_used, m_ff, cfg.norm_top_k_prob ? 1 : 0);
+      }
+    }
     b_logits = alloc_vram((size_t)cfg.vocab_size * 4, false);
     b_arg_val = alloc_vram(256 * 4, false);
     b_arg_idx = alloc_vram(256 * 4, false);
@@ -1939,6 +2052,7 @@ struct DenseTransformerEngine {
       add_opt_sz(pfx + "attn_k.bias");
       add_opt_sz(pfx + "attn_v.bias");
       add_opt_sz(pfx + "layer_output_scale.weight");
+      add_opt_sz(pfx + "ffn_gate_inp.weight");
 
       const auto& tq = tmeta.at(pfx + "attn_q.weight");
       auto itk = tmeta.find(pfx + "attn_k.weight");
@@ -1946,9 +2060,11 @@ struct DenseTransformerEngine {
       uint64_t kb = (itk != tmeta.end()) ? itk->second.nbytes : 0ULL;
       uint64_t vb = (itv != tmeta.end()) ? itv->second.nbytes : 0ULL;
       const auto& to = tmeta.at(pfx + "attn_output.weight");
-      const auto& tg = tmeta.at(pfx + "ffn_gate.weight");
-      const auto& tu = tmeta.at(pfx + "ffn_up.weight");
-      const auto& td = tmeta.at(pfx + "ffn_down.weight");
+      std::string fg_nm, fu_nm, fd_nm;
+      layer_ffn_names(l, fg_nm, fu_nm, fd_nm);
+      const auto& tg = tmeta.at(fg_nm);
+      const auto& tu = tmeta.at(fu_nm);
+      const auto& td = tmeta.at(fd_nm);
       uint64_t gate_b = 0;
       if (has_attn_gate) {
         gate_b = tmeta.at(pfx + "attn_gate.weight").nbytes;
@@ -2057,6 +2173,31 @@ struct DenseTransformerEngine {
       lw.bq = upload_small_opt(pfx + "attn_q.bias");
       lw.bk = upload_small_opt(pfx + "attn_k.bias");
       lw.bv = upload_small_opt(pfx + "attn_v.bias");
+      lw.is_moe = layer_is_moe_meta(l);
+      if (lw.is_moe) {
+        std::string rname = pfx + "ffn_gate_inp.weight";
+        const auto& tr = tmeta.at(rname);
+        if (tr.type == 0) {
+          lw.w_router = upload_small_required(rname);
+        } else {
+          std::vector<uint8_t> raw_r;
+          if (!read_tensor_bytes(tr, raw_r)) {
+            std::fprintf(stderr, "FATAL [DT] failed reading %s\n", rname.c_str());
+            std::exit(1);
+          }
+          uint32_t ne = cfg.n_expert;
+          size_t row_bytes = raw_r.size() / std::max<uint32_t>(1u, ne);
+          std::vector<float> rf32((size_t)ne * (size_t)cfg.n_embd, 0.0f);
+          for (uint32_t e = 0; e < ne; ++e) {
+            if (!decode_quant_row_f32(tr.type, raw_r.data() + (size_t)e * row_bytes, row_bytes,
+                                      cfg.n_embd, rf32.data() + (size_t)e * (size_t)cfg.n_embd)) {
+              std::fprintf(stderr, "FATAL [DT] unsupported router quant type=%u for %s\n", tr.type, rname.c_str());
+              std::exit(1);
+            }
+          }
+          lw.w_router = upload_new_vram(rf32.data(), rf32.size() * sizeof(float));
+        }
+      }
       if (lw.kv_donor >= 0) {
         lw.kcache = layers[(size_t)lw.kv_donor].kcache;
         lw.vcache = layers[(size_t)lw.kv_donor].vcache;
@@ -2140,9 +2281,11 @@ struct DenseTransformerEngine {
       if (auto* d = find_opt_td(pfx + "attn_v.weight")) drop_buf(lw.wv, (size_t)d->nbytes, is_vram);
       drop_buf(lw.wo, (size_t)tmeta.at(pfx + "attn_output.weight").nbytes, is_vram);
       if (has_attn_gate) drop_buf(lw.wgate, (size_t)tmeta.at(pfx + "attn_gate.weight").nbytes, is_vram);
-      drop_buf(lw.wg, (size_t)tmeta.at(pfx + "ffn_gate.weight").nbytes, is_vram);
-      drop_buf(lw.wu, (size_t)tmeta.at(pfx + "ffn_up.weight").nbytes, is_vram);
-      drop_buf(lw.wd, (size_t)tmeta.at(pfx + "ffn_down.weight").nbytes, is_vram);
+      std::string fg_nm, fu_nm, fd_nm;
+      layer_ffn_names(l, fg_nm, fu_nm, fd_nm);
+      drop_buf(lw.wg, (size_t)tmeta.at(fg_nm).nbytes, is_vram);
+      drop_buf(lw.wu, (size_t)tmeta.at(fu_nm).nbytes, is_vram);
+      drop_buf(lw.wd, (size_t)tmeta.at(fd_nm).nbytes, is_vram);
     };
 
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
@@ -2152,9 +2295,11 @@ struct DenseTransformerEngine {
       const DenseTensorDesc* tv = (layers[l].kv_donor < 0 && !layers[l].k_eq_v) ? find_opt_td(pfx + "attn_v.weight") : nullptr;
       const auto& to = tmeta.at(pfx + "attn_output.weight");
       const DenseTensorDesc* tgate = has_attn_gate ? &tmeta.at(pfx + "attn_gate.weight") : nullptr;
-      const auto& tg = tmeta.at(pfx + "ffn_gate.weight");
-      const auto& tu = tmeta.at(pfx + "ffn_up.weight");
-      const auto& td = tmeta.at(pfx + "ffn_down.weight");
+      std::string fg_nm, fu_nm, fd_nm;
+      layer_ffn_names(l, fg_nm, fu_nm, fd_nm);
+      const auto& tg = tmeta.at(fg_nm);
+      const auto& tu = tmeta.at(fu_nm);
+      const auto& td = tmeta.at(fd_nm);
       uint64_t layer_bytes = tq.nbytes + (tk ? tk->nbytes : 0) + (tv ? tv->nbytes : 0) + to.nbytes +
                              (tgate ? tgate->nbytes : 0) + tg.nbytes + tu.nbytes + td.nbytes;
 
@@ -2295,9 +2440,11 @@ struct DenseTransformerEngine {
         const DenseTensorDesc* ev_t = (elw.kv_donor < 0 && !elw.k_eq_v) ? find_opt_td(epfx + "attn_v.weight") : nullptr;
         const auto& eo = tmeta.at(epfx + "attn_output.weight");
         const DenseTensorDesc* egate = has_attn_gate ? &tmeta.at(epfx + "attn_gate.weight") : nullptr;
-        const auto& eg = tmeta.at(epfx + "ffn_gate.weight");
-        const auto& eu = tmeta.at(epfx + "ffn_up.weight");
-        const auto& ed = tmeta.at(epfx + "ffn_down.weight");
+        std::string efg_nm, efu_nm, efd_nm;
+        layer_ffn_names((uint32_t)ev, efg_nm, efu_nm, efd_nm);
+        const auto& eg = tmeta.at(efg_nm);
+        const auto& eu = tmeta.at(efu_nm);
+        const auto& ed = tmeta.at(efd_nm);
         uint64_t el_bytes = eq.nbytes + (ek ? ek->nbytes : 0) + (ev_t ? ev_t->nbytes : 0) + eo.nbytes +
                             (egate ? egate->nbytes : 0) + eg.nbytes + eu.nbytes + ed.nbytes;
         drop_layer_mats(elw, (uint32_t)ev, true);
@@ -2439,24 +2586,26 @@ struct DenseTransformerEngine {
       maybe_add_single(lw, 1u << 3, tmeta.at(pfx + "attn_output.weight"), &lw.wo);
       if (has_attn_gate && lw.wgate) maybe_add_single(lw, 1u << 4, tmeta.at(pfx + "attn_gate.weight"), &lw.wgate);
       // Round 13a/13b: pair matching ffn_gate + ffn_up atomically so rp_g == rp_u is preserved for fused verify kernels.
-      Cand cg{}, cu{};
-      bool has_g = make_cand(lw, 1u << 5, tmeta.at(pfx + "ffn_gate.weight"), &lw.wg, cg);
-      bool has_u = make_cand(lw, 1u << 6, tmeta.at(pfx + "ffn_up.weight"), &lw.wu, cu);
-      if (has_g && has_u && repack_can_pair_gu(cg.desc->type, cg.desc->dims, cu.desc->type, cu.desc->dims)) {
-        CandGroup grp;
-        grp.items.push_back(cg);
-        grp.items.push_back(cu);
-        grp.total_delta = cg.delta_bytes + cu.delta_bytes;
-        grp.sort_bytes = cg.desc->nbytes + cu.desc->nbytes;
-        grp.type = cg.desc->type;
-        grp.is_gu_pair = true;
-        groups.push_back(std::move(grp));
-        eligible_tensors += 2;
-      } else {
-        if (has_g) push_single(cg);
-        if (has_u) push_single(cu);
+      if (!lw.is_moe) {
+        Cand cg{}, cu{};
+        bool has_g = make_cand(lw, 1u << 5, tmeta.at(pfx + "ffn_gate.weight"), &lw.wg, cg);
+        bool has_u = make_cand(lw, 1u << 6, tmeta.at(pfx + "ffn_up.weight"), &lw.wu, cu);
+        if (has_g && has_u && repack_can_pair_gu(cg.desc->type, cg.desc->dims, cu.desc->type, cu.desc->dims)) {
+          CandGroup grp;
+          grp.items.push_back(cg);
+          grp.items.push_back(cu);
+          grp.total_delta = cg.delta_bytes + cu.delta_bytes;
+          grp.sort_bytes = cg.desc->nbytes + cu.desc->nbytes;
+          grp.type = cg.desc->type;
+          grp.is_gu_pair = true;
+          groups.push_back(std::move(grp));
+          eligible_tensors += 2;
+        } else {
+          if (has_g) push_single(cg);
+          if (has_u) push_single(cu);
+        }
+        maybe_add_single(lw, 1u << 7, tmeta.at(pfx + "ffn_down.weight"), &lw.wd);
       }
-      maybe_add_single(lw, 1u << 7, tmeta.at(pfx + "ffn_down.weight"), &lw.wd);
     }
     n_r4_eligible = eligible_tensors;
     if (groups.empty()) return;
@@ -2849,8 +2998,79 @@ struct DenseTransformerEngine {
     return has_qk ? b_params_qknorm_on : b_params_qknorm_off;
   }
 
+  static const char* moe_proj_sym(uint32_t type) {
+    switch (type) {
+      case 12: return "dm_moe_proj_q4_k";
+      case 14: return "dm_moe_proj_q6_k";
+      case 8:  return "dm_moe_proj_q8_0";
+      case 2:  return "dm_moe_proj_q4_0";
+      case 1:  return "dm_moe_proj_f16";
+      case 0:  return "dm_moe_proj_f32";
+      default: return nullptr;
+    }
+  }
+  static const char* moe_down_sym(uint32_t type) {
+    switch (type) {
+      case 12: return "dm_moe_down_combine_q4_k";
+      case 14: return "dm_moe_down_combine_q6_k";
+      case 8:  return "dm_moe_down_combine_q8_0";
+      case 2:  return "dm_moe_down_combine_q4_0";
+      case 1:  return "dm_moe_down_combine_f16";
+      case 0:  return "dm_moe_down_combine_f32";
+      default: return nullptr;
+    }
+  }
+  std::string base_dm_cfg(uint32_t dim, uint32_t rows, int max_m) const {
+    std::ostringstream mc;
+    mc << "config.def @dm.dim = " << dim << " : index\n"
+       << "config.def @dm.rows = " << rows << " : index\n"
+       << "config.def @dm.bpr32 = " << std::max<uint32_t>(1u, dim / 32u) << " : index\n"
+       << "config.def @dm.bpr256 = " << std::max<uint32_t>(1u, dim / 256u) << " : index\n"
+       << "config.def @dm.n_exp = " << cfg.n_expert << " : index\n"
+       << "config.def @dm.k_used = " << cfg.n_expert_used << " : index\n"
+       << "config.def @dm.max_m = " << max_m << " : index\n"
+       << "config.def @dm.norm_topk = " << (cfg.norm_top_k_prob ? 1 : 0) << " : index\n"
+       << "config.def @dm.wg = 128 : index\n";
+    return mc.str();
+  }
+  void emit_moe_ffn(std::vector<DispatchItem>& list, uint32_t l,
+                    hrx_hal_buffer_t* wg, hrx_hal_buffer_t* wu, hrx_hal_buffer_t* wd,
+                    hrx_hal_buffer_t* x_norm, hrx_hal_buffer_t* x_q8,
+                    hrx_hal_buffer_t* moe_ids, hrx_hal_buffer_t* moe_wts,
+                    hrx_hal_buffer_t* moe_gate, hrx_hal_buffer_t* moe_up,
+                    hrx_hal_buffer_t* moe_inter, hrx_hal_buffer_t* moe_q8,
+                    hrx_hal_buffer_t* proj_out, hrx_hal_buffer_t* meta_buf, int max_m) {
+    const auto& lw = layers[l];
+    std::string fg_nm, fu_nm, fd_nm;
+    layer_ffn_names(l, fg_nm, fu_nm, fd_nm);
+    const auto& tg = tmeta.at(fg_nm);
+    const auto& tu = tmeta.at(fu_nm);
+    const auto& td = tmeta.at(fd_nm);
+    const char* sg = moe_proj_sym(tg.type);
+    const char* su = moe_proj_sym(tu.type);
+    const char* sd = moe_down_sym(td.type);
+    if (!sg || !su || !sd) {
+      std::fprintf(stderr, "FATAL [DT-MoE] unsupported expert quant type (L=%u gate=%u up=%u down=%u)\n",
+                   l, tg.type, tu.type, td.type);
+      std::exit(1);
+    }
+    uint32_t m_ff = cfg.eff_moe_ff();
+    std::string cfg_gu = base_dm_cfg(cfg.n_embd, m_ff, max_m);
+    std::string cfg_dn = base_dm_cfg(m_ff, cfg.n_embd, max_m);
+    push(list, get_kernel("dense_moe_ops.loom", cfg_gu, "dm_router_topk_f32"),
+         {x_norm, lw.w_router, moe_ids, moe_wts, meta_buf});
+    push(list, get_kernel("dense_moe_ops.loom", cfg_gu, sg),
+         {wg, is_quant_type(tg.type) ? x_q8 : x_norm, moe_ids, moe_gate, meta_buf});
+    push(list, get_kernel("dense_moe_ops.loom", cfg_gu, su),
+         {wu, is_quant_type(tu.type) ? x_q8 : x_norm, moe_ids, moe_up, meta_buf});
+    push(list, get_kernel("dense_moe_ops.loom", cfg_gu, "dm_moe_swiglu_q8_1"),
+         {moe_gate, moe_up, moe_inter, moe_q8, meta_buf});
+    push(list, get_kernel("dense_moe_ops.loom", cfg_dn, sd),
+         {wd, is_quant_type(td.type) ? moe_q8 : moe_inter, moe_ids, moe_wts, proj_out, meta_buf});
+  }
+
   bool can_fuse_post_pre_decode_attn(uint32_t l) const {
-    if (!layers[l].post_attn_norm || !layers[l].ffn_norm) return false;
+    if (layers[l].is_moe || !layers[l].post_attn_norm || !layers[l].ffn_norm) return false;
     std::string pfx = "blk." + std::to_string(l) + ".";
     return is_quant_type(tmeta.at(pfx + "ffn_gate.weight").type) &&
            is_quant_type(tmeta.at(pfx + "ffn_up.weight").type);
@@ -2869,7 +3089,7 @@ struct DenseTransformerEngine {
   }
 
   bool can_fuse_res_prenorm_decode_attn(uint32_t l) const {
-    if (layers[l].post_attn_norm || !layers[l].ffn_norm || (cfg.n_embd % 32) != 0) return false;
+    if (layers[l].is_moe || layers[l].post_attn_norm || !layers[l].ffn_norm || (cfg.n_embd % 32) != 0) return false;
     std::string pfx = "blk." + std::to_string(l) + ".";
     return is_quant_type(tmeta.at(pfx + "ffn_gate.weight").type) &&
            is_quant_type(tmeta.at(pfx + "ffn_up.weight").type);
@@ -2888,7 +3108,7 @@ struct DenseTransformerEngine {
   }
 
   bool can_fuse_post_q8_decode_attn(uint32_t l) const {
-    if (!layers[l].post_attn_norm || layers[l].ffn_norm || (cfg.n_embd % 32) != 0) return false;
+    if (layers[l].is_moe || !layers[l].post_attn_norm || layers[l].ffn_norm || (cfg.n_embd % 32) != 0) return false;
     std::string pfx = "blk." + std::to_string(l) + ".";
     return is_quant_type(tmeta.at(pfx + "ffn_gate.weight").type) &&
            is_quant_type(tmeta.at(pfx + "ffn_up.weight").type);
@@ -3068,8 +3288,13 @@ struct DenseTransformerEngine {
         push(list, k_q_embd, {b_x, b_q8_embd});
       }
     }
-    // 8. FFN gate & up -> GeGLU/SwiGLU + Q8_1 -> down
-    {
+    // 8. FFN gate & up -> GeGLU/SwiGLU + Q8_1 -> down (or MoE Router + Expert FFN)
+    if (lw.is_moe) {
+      hrx_hal_buffer_t* x_ffn_f32 = lw.ffn_norm ? b_xn : b_x;
+      emit_moe_ffn(list, l, wg, wu, wd, x_ffn_f32, b_q8_embd,
+                   b_moe_ids, b_moe_wts, b_moe_gate, b_moe_up, b_moe_inter, b_moe_q8,
+                   b_proj_out, b_moe_meta_1, 1);
+    } else {
       const auto& tgd = tmeta.at(pfx + "ffn_gate.weight");
       const auto& tud = tmeta.at(pfx + "ffn_up.weight");
       bool rp_g = (wg == lw.wg) && ((lw.rp_mask & (1u << 5)) != 0);
@@ -3118,8 +3343,8 @@ struct DenseTransformerEngine {
         emit_gemv_q8(list, tud, wu, b_q8_embd, b_ff_up, x_ffn_f32, rp_u);
         push(list, k_act_q8, {b_ff_gate, b_ff_up, b_q8_ff});
       }
+      emit_gemv_q8(list, tmeta.at(pfx + "ffn_down.weight"), wd, b_q8_ff, b_proj_out, b_ff_gate, (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0));
     }
-    emit_gemv_q8(list, tmeta.at(pfx + "ffn_down.weight"), wd, b_q8_ff, b_proj_out, b_ff_gate, (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0));
     // 9. Residual (+ optional fused Post-FFN RMSNorm / Scaled Residual + next Pre-Attn RMSNorm / Q8_1 / Layer Scale)
     bool has_layer_ple = (has_ple && lw.ple_inp_gate && lw.ple_proj);
     bool fused_ple_in_q8 = false;
@@ -3215,6 +3440,8 @@ struct DenseTransformerEngine {
     add_mut(b_x); add_mut(b_xn); add_mut(b_q8_embd); add_mut(b_q8_qdim); add_mut(b_q8_ff);
     add_mut(b_q); add_mut(b_k); add_mut(b_v); add_mut(b_kv_discard); add_mut(b_attn_out); add_mut(b_attn_gate);
     add_mut(b_ple_proj); add_mut(b_ple_in); add_mut(b_ple_gate); add_mut(b_ple_q8);
+    add_mut(b_moe_ids); add_mut(b_moe_wts); add_mut(b_moe_gate); add_mut(b_moe_up);
+    add_mut(b_moe_inter); add_mut(b_moe_q8);
     add_mut(b_proj_out); add_mut(b_ff_gate); add_mut(b_ff_up); add_mut(b_logits);
     add_mut(b_arg_val); add_mut(b_arg_idx); add_mut(b_out_id);
     add_mut(b_kv_part);
@@ -3244,6 +3471,10 @@ struct DenseTransformerEngine {
       if (sym == "dt_res_scaled_prenorm_q8_1" || sym == "dt_postnorm_res_q8_1") return {it.bufs[0], it.bufs[3]};
       if (sym == "dt_ple_gate_act_q8_1") return {it.bufs[3]};
       if (sym == "dt_geglu_q8_1" || sym == "dt_swiglu_q8_1") return {it.bufs[0], it.bufs[2]};
+      if (sym == "dm_router_topk_f32") return {it.bufs[2], it.bufs[3]};
+      if (sym == "dm_moe_swiglu_q8_1") return {it.bufs[2], it.bufs[3]};
+      if (sym.rfind("dm_moe_proj_", 0) == 0) return {it.bufs[3]};
+      if (sym.rfind("dm_moe_down_combine_", 0) == 0) return {it.bufs[4]};
       if (sym == "dt_softcap_f32" || sym == "dt_logit_scale_softcap") return {it.bufs[0]};
       if (sym == "dt_argmax_stage1_f32") return {it.bufs[1], it.bufs[2]};
       if (sym == "dt_argmax_stage2_f32") return {it.bufs[2]};
@@ -3555,6 +3786,12 @@ struct DenseTransformerEngine {
     hrx_hal_buffer_t* ple_in = nullptr;
     hrx_hal_buffer_t* ple_gate = nullptr;
     hrx_hal_buffer_t* ple_q8 = nullptr;
+    hrx_hal_buffer_t* moe_ids = nullptr;
+    hrx_hal_buffer_t* moe_wts = nullptr;
+    hrx_hal_buffer_t* moe_gate = nullptr;
+    hrx_hal_buffer_t* moe_up = nullptr;
+    hrx_hal_buffer_t* moe_inter = nullptr;
+    hrx_hal_buffer_t* moe_q8 = nullptr;
     hrx_hal_buffer_t* meta = nullptr;
     int max_m = 0;
     bool force_dp4a = false;
@@ -4285,20 +4522,23 @@ struct DenseTransformerEngine {
 
   bool is_wmma_pf_layer(uint32_t l) const {
     if (!use_pf_wmma) return false;
+    bool is_moe = (l < layers.size()) ? layers[l].is_moe : layer_is_moe_meta(l);
     if (cfg.n_embd < 256 || (cfg.n_embd % 64) != 0 ||
-        cfg.layer_q_dim((int)l) < 256 || (cfg.layer_q_dim((int)l) % 64) != 0 ||
-        cfg.n_ff < 256 || (cfg.n_ff % 64) != 0) return false;
+        cfg.layer_q_dim((int)l) < 256 || (cfg.layer_q_dim((int)l) % 64) != 0) return false;
+    if (!is_moe && (cfg.n_ff < 256 || (cfg.n_ff % 64) != 0)) return false;
     std::string pfx = "blk." + std::to_string(l) + ".";
     auto itk = tmeta.find(pfx + "attn_k.weight");
     auto itv = tmeta.find(pfx + "attn_v.weight");
-    return is_wmma_dense_type(tmeta.at(pfx + "attn_q.weight").type) &&
-           (itk == tmeta.end() || is_wmma_dense_type(itk->second.type)) &&
-           (itv == tmeta.end() || is_wmma_dense_type(itv->second.type)) &&
-           is_wmma_dense_type(tmeta.at(pfx + "attn_output.weight").type) &&
+    bool attn_ok = is_wmma_dense_type(tmeta.at(pfx + "attn_q.weight").type) &&
+                   (itk == tmeta.end() || is_wmma_dense_type(itk->second.type)) &&
+                   (itv == tmeta.end() || is_wmma_dense_type(itv->second.type)) &&
+                   is_wmma_dense_type(tmeta.at(pfx + "attn_output.weight").type) &&
+                   (!has_attn_gate || is_wmma_dense_type(tmeta.at(pfx + "attn_gate.weight").type));
+    if (is_moe) return attn_ok;
+    return attn_ok &&
            is_wmma_dense_type(tmeta.at(pfx + "ffn_gate.weight").type) &&
            is_wmma_dense_type(tmeta.at(pfx + "ffn_up.weight").type) &&
-           is_wmma_dense_type(tmeta.at(pfx + "ffn_down.weight").type) &&
-           (!has_attn_gate || is_wmma_dense_type(tmeta.at(pfx + "attn_gate.weight").type));
+           is_wmma_dense_type(tmeta.at(pfx + "ffn_down.weight").type);
   }
 
   PfScratch make_pf_scratch() const {
@@ -4313,6 +4553,9 @@ struct DenseTransformerEngine {
     s.x_scale = pf_x_scale; s.x_sum32 = pf_x_sum32;
     s.ple_tok = pf_ple_tok; s.ple_proj = pf_ple_proj; s.ple_in = pf_ple_in;
     s.ple_gate = pf_ple_gate; s.ple_q8 = pf_ple_q8;
+    s.moe_ids = pf_moe_ids; s.moe_wts = pf_moe_wts;
+    s.moe_gate = pf_moe_gate; s.moe_up = pf_moe_up;
+    s.moe_inter = pf_moe_inter; s.moe_q8 = pf_moe_q8;
     s.meta = pf_meta;
     s.max_m = pf_max_m;
     s.force_i8 = pf_use_i8;
@@ -4349,9 +4592,11 @@ struct DenseTransformerEngine {
     const DenseTensorDesc* tk = (lw.kv_donor < 0 && itk_l != tmeta.end()) ? &itk_l->second : nullptr;
     const DenseTensorDesc* tv = (lw.kv_donor < 0 && !lw.k_eq_v && itv_l != tmeta.end()) ? &itv_l->second : nullptr;
     const auto& to = tmeta.at(pfx + "attn_output.weight");
-    const auto& tg = tmeta.at(pfx + "ffn_gate.weight");
-    const auto& tu = tmeta.at(pfx + "ffn_up.weight");
-    const auto& td = tmeta.at(pfx + "ffn_down.weight");
+    std::string fg_nm, fu_nm, fd_nm;
+    layer_ffn_names(l, fg_nm, fu_nm, fd_nm);
+    const auto& tg = tmeta.at(fg_nm);
+    const auto& tu = tmeta.at(fu_nm);
+    const auto& td = tmeta.at(fd_nm);
     bool wmma_layer = (!s.force_dp4a) && is_wmma_pf_layer(l);
     const char* pf_kv_wr_sym = (kv_type == KV_F16) ? "pd_qknorm_rope_kv_write_batch_f16"
                              : (kv_type == KV_Q8_0) ? "pd_qknorm_rope_kv_write_batch_q8_0"
@@ -4478,9 +4723,10 @@ struct DenseTransformerEngine {
           nf16 = !rq || (hk && !rk) || (hv && !rv) || (has_attn_gate && !rg);
         };
         auto layer_ffn_needs = [&](uint32_t li, bool& nq8, bool& nf16) {
-          std::string lp = "blk." + std::to_string(li) + ".";
-          bool rg = i8_ok(tmeta.at(lp + "ffn_gate.weight"));
-          bool ru = i8_ok(tmeta.at(lp + "ffn_up.weight"));
+          std::string lfg, lfu, lfd;
+          layer_ffn_names(li, lfg, lfu, lfd);
+          bool rg = i8_ok(tmeta.at(lfg));
+          bool ru = i8_ok(tmeta.at(lfu));
           nq8 = rg || ru;
           nf16 = !rg || !ru;
         };
@@ -4596,32 +4842,44 @@ struct DenseTransformerEngine {
           emit_pf_wmma_gemm_for_m(list, to, wo, s.qdim_f16, s.proj_out, s.meta, s.max_m);
         }
 
-        bool cur_fq8 = false, cur_ff16 = false;
-        layer_ffn_needs(l, cur_fq8, cur_ff16);
-        if (lw.post_attn_norm && lw.ffn_norm) {
-          if (cur_fq8) {
-            push(list, k_post_res_pre_q8, {s.x, s.proj_out, lw.post_attn_norm, lw.ffn_norm, s.q8_embd, b_params_post_pre_norm, s.meta});
-            if (cur_ff16) push(list, k_norm_f16, {s.x, lw.ffn_norm, s.x_f16, b_params_norm, s.meta});
-          } else {
-            push(list, k_post_res_pre_f16, {s.x, s.proj_out, lw.post_attn_norm, lw.ffn_norm, s.x_f16, b_params_post_pre_norm, s.meta});
-          }
-        } else {
+        if (lw.is_moe) {
           if (lw.post_attn_norm) {
             push(list, k_res_rn, {s.x, s.proj_out, lw.post_attn_norm, b_params_post_norm, s.meta});
           } else {
             emit_pf_res_add();
           }
-          if (cur_fq8) emit_i8_pre_q8(lw.ffn_norm);
-          if (cur_ff16) emit_i8_pre_f16(lw.ffn_norm);
-        }
-        emit_proj_i8_or_f16(tg, wg, s.ff_gate);
-        emit_proj_i8_or_f16(tu, wu, s.ff_up);
-        if (i8_ok(td)) {
-          push(list, k_act_q8, {s.ff_gate, s.ff_up, s.q8_ff, s.meta});
-          emit_pf_wmma_i8_gemm(list, td, wd, s.q8_ff, s.proj_out, s.meta, s.max_m);
+          emit_i8_pre_q8(lw.ffn_norm);
+          emit_moe_ffn(list, l, wg, wu, wd, lw.ffn_norm ? s.xn : s.x, s.q8_embd,
+                       s.moe_ids, s.moe_wts, s.moe_gate, s.moe_up, s.moe_inter, s.moe_q8,
+                       s.proj_out, s.meta, s.max_m);
         } else {
-          push(list, k_act_f16, {s.ff_gate, s.ff_up, s.ff_f16, s.meta});
-          emit_pf_wmma_gemm_for_m(list, td, wd, s.ff_f16, s.proj_out, s.meta, s.max_m);
+          bool cur_fq8 = false, cur_ff16 = false;
+          layer_ffn_needs(l, cur_fq8, cur_ff16);
+          if (lw.post_attn_norm && lw.ffn_norm) {
+            if (cur_fq8) {
+              push(list, k_post_res_pre_q8, {s.x, s.proj_out, lw.post_attn_norm, lw.ffn_norm, s.q8_embd, b_params_post_pre_norm, s.meta});
+              if (cur_ff16) push(list, k_norm_f16, {s.x, lw.ffn_norm, s.x_f16, b_params_norm, s.meta});
+            } else {
+              push(list, k_post_res_pre_f16, {s.x, s.proj_out, lw.post_attn_norm, lw.ffn_norm, s.x_f16, b_params_post_pre_norm, s.meta});
+            }
+          } else {
+            if (lw.post_attn_norm) {
+              push(list, k_res_rn, {s.x, s.proj_out, lw.post_attn_norm, b_params_post_norm, s.meta});
+            } else {
+              emit_pf_res_add();
+            }
+            if (cur_fq8) emit_i8_pre_q8(lw.ffn_norm);
+            if (cur_ff16) emit_i8_pre_f16(lw.ffn_norm);
+          }
+          emit_proj_i8_or_f16(tg, wg, s.ff_gate);
+          emit_proj_i8_or_f16(tu, wu, s.ff_up);
+          if (i8_ok(td)) {
+            push(list, k_act_q8, {s.ff_gate, s.ff_up, s.q8_ff, s.meta});
+            emit_pf_wmma_i8_gemm(list, td, wd, s.q8_ff, s.proj_out, s.meta, s.max_m);
+          } else {
+            push(list, k_act_f16, {s.ff_gate, s.ff_up, s.ff_f16, s.meta});
+            emit_pf_wmma_gemm_for_m(list, td, wd, s.ff_f16, s.proj_out, s.meta, s.max_m);
+          }
         }
         bool next_fuse = (l + 1 < cfg.n_layer && is_wmma_pf_layer(l + 1) && lw.post_ffn_norm != nullptr &&
                           lw.layer_output_scale == nullptr && lw.ple_inp_gate == nullptr && layers[l + 1].attn_norm != nullptr);
@@ -4725,34 +4983,56 @@ struct DenseTransformerEngine {
       } else {
         emit_pf_wmma_gemm_for_m(list, to, wo, s.qdim_f16, s.proj_out, s.meta, s.max_m, rp_o, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       }
-      if (lw.post_attn_norm && lw.ffn_norm) {
-        push(list, k_post_res_pre_f16, {s.x, s.proj_out, lw.post_attn_norm, lw.ffn_norm, s.x_f16, b_params_post_pre_norm, s.meta});
-      } else {
+      if (lw.is_moe) {
         if (lw.post_attn_norm) {
           push(list, k_res_rn, {s.x, s.proj_out, lw.post_attn_norm, b_params_post_norm, s.meta});
         } else {
           emit_pf_res_add();
         }
-        emit_f16_pre(lw.ffn_norm);
-      }
-      bool rp_g16 = (wg == lw.wg) && ((lw.rp_mask & (1u << 5)) != 0);
-      bool rp_u16 = (wu == lw.wu) && ((lw.rp_mask & (1u << 6)) != 0);
-      if (!emit_vf_gu_fused(list, s, tg, tu, wg, wu, rp_g16, rp_u16, use_vf_gu_fused_for_layer(l))) {
-        if (fp8_ok(tg, rp_g16) || fp8_ok(tu, rp_u16)) {
-          emit_wf_f16_to_f8(list, cfg.n_embd, s.max_m, s.x_f16, s.x_f8, s.x_scale, s.x_sum32, s.meta);
+        if (lw.ffn_norm) {
+          push(list, get_kernel("prefill_dense_ops.loom", pc, "pd_rmsnorm_q8_1_batch"),
+               {s.x, lw.ffn_norm, s.xn, s.q8_embd, b_params_norm, s.meta});
+        } else {
+          std::ostringstream qc;
+          qc << "config.def @pfd.cols = " << cfg.n_embd << " : index\n"
+             << "config.def @pfd.max_m = " << s.max_m << " : index\n"
+             << "config.def @pfd.wg = 256 : index\n";
+          push(list, get_kernel("prefill_dense_dp4a.loom", qc.str(), "pf_quantize_f32_to_q8_1_batch"),
+               {s.x, s.q8_embd, s.meta});
         }
-        if (fp8_ok(tg, rp_g16)) emit_pf_wmma_fp8_gemm(list, tg, wg, s.x_f8, s.x_scale, s.x_sum32, s.ff_gate, s.meta, s.max_m);
-        else emit_pf_wmma_gemm_for_m(list, tg, wg, s.x_f16, s.ff_gate, s.meta, s.max_m, rp_g16, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
-        if (fp8_ok(tu, rp_u16)) emit_pf_wmma_fp8_gemm(list, tu, wu, s.x_f8, s.x_scale, s.x_sum32, s.ff_up, s.meta, s.max_m);
-        else emit_pf_wmma_gemm_for_m(list, tu, wu, s.x_f16, s.ff_up, s.meta, s.max_m, rp_u16, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
-        push(list, k_act_f16, {s.ff_gate, s.ff_up, s.ff_f16, s.meta});
-      }
-      bool rp_d = (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0);
-      if (fp8_ok(td, rp_d)) {
-        emit_wf_f16_to_f8(list, cfg.n_ff, s.max_m, s.ff_f16, s.ff_f8, s.x_scale, s.x_sum32, s.meta);
-        emit_pf_wmma_fp8_gemm(list, td, wd, s.ff_f8, s.x_scale, s.x_sum32, s.proj_out, s.meta, s.max_m);
+        emit_moe_ffn(list, l, wg, wu, wd, lw.ffn_norm ? s.xn : s.x, s.q8_embd,
+                     s.moe_ids, s.moe_wts, s.moe_gate, s.moe_up, s.moe_inter, s.moe_q8,
+                     s.proj_out, s.meta, s.max_m);
       } else {
-        emit_pf_wmma_gemm_for_m(list, td, wd, s.ff_f16, s.proj_out, s.meta, s.max_m, rp_d, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+        if (lw.post_attn_norm && lw.ffn_norm) {
+          push(list, k_post_res_pre_f16, {s.x, s.proj_out, lw.post_attn_norm, lw.ffn_norm, s.x_f16, b_params_post_pre_norm, s.meta});
+        } else {
+          if (lw.post_attn_norm) {
+            push(list, k_res_rn, {s.x, s.proj_out, lw.post_attn_norm, b_params_post_norm, s.meta});
+          } else {
+            emit_pf_res_add();
+          }
+          emit_f16_pre(lw.ffn_norm);
+        }
+        bool rp_g16 = (wg == lw.wg) && ((lw.rp_mask & (1u << 5)) != 0);
+        bool rp_u16 = (wu == lw.wu) && ((lw.rp_mask & (1u << 6)) != 0);
+        if (!emit_vf_gu_fused(list, s, tg, tu, wg, wu, rp_g16, rp_u16, use_vf_gu_fused_for_layer(l))) {
+          if (fp8_ok(tg, rp_g16) || fp8_ok(tu, rp_u16)) {
+            emit_wf_f16_to_f8(list, cfg.n_embd, s.max_m, s.x_f16, s.x_f8, s.x_scale, s.x_sum32, s.meta);
+          }
+          if (fp8_ok(tg, rp_g16)) emit_pf_wmma_fp8_gemm(list, tg, wg, s.x_f8, s.x_scale, s.x_sum32, s.ff_gate, s.meta, s.max_m);
+          else emit_pf_wmma_gemm_for_m(list, tg, wg, s.x_f16, s.ff_gate, s.meta, s.max_m, rp_g16, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+          if (fp8_ok(tu, rp_u16)) emit_pf_wmma_fp8_gemm(list, tu, wu, s.x_f8, s.x_scale, s.x_sum32, s.ff_up, s.meta, s.max_m);
+          else emit_pf_wmma_gemm_for_m(list, tu, wu, s.x_f16, s.ff_up, s.meta, s.max_m, rp_u16, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+          push(list, k_act_f16, {s.ff_gate, s.ff_up, s.ff_f16, s.meta});
+        }
+        bool rp_d = (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0);
+        if (fp8_ok(td, rp_d)) {
+          emit_wf_f16_to_f8(list, cfg.n_ff, s.max_m, s.ff_f16, s.ff_f8, s.x_scale, s.x_sum32, s.meta);
+          emit_pf_wmma_fp8_gemm(list, td, wd, s.ff_f8, s.x_scale, s.x_sum32, s.proj_out, s.meta, s.max_m);
+        } else {
+          emit_pf_wmma_gemm_for_m(list, td, wd, s.ff_f16, s.proj_out, s.meta, s.max_m, rp_d, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+        }
       }
       if (next_fuse_prenorm) {
         push(list, k_post_res_pre_f16, {s.x, s.proj_out, lw.post_ffn_norm, layers[l + 1].attn_norm, s.x_f16, b_params_post_pre_norm, s.meta});
@@ -4769,7 +5049,7 @@ struct DenseTransformerEngine {
     auto* k_act_q8 = get_kernel("prefill_dense_ops.loom", pc, cfg.is_geglu() ? "pd_geglu_q8_1_batch" : "pd_swiglu_q8_1_batch");
     bool use_g16 = s.force_dp4a && (s.max_m <= 16);
     auto can_fuse_q8_attn_to_ffn = [&]() -> bool {
-      if (!use_g16 || !lw.post_attn_norm || !lw.ffn_norm) return false;
+      if (lw.is_moe || !use_g16 || !lw.post_attn_norm || !lw.ffn_norm) return false;
       return is_dp4a_gemm16_type(tg.type) && is_dp4a_gemm16_type(tu.type);
     };
     auto can_fuse_q8_ffn_to_next = [&](uint32_t layer_idx) -> bool {
@@ -4893,12 +5173,18 @@ struct DenseTransformerEngine {
       }
       emit_dp4a_pre_q8(lw.ffn_norm);
     }
-    // 8. FFN gate & up -> GeGLU/SwiGLU + Q8_1 -> down
+    // 8. FFN gate & up -> GeGLU/SwiGLU + Q8_1 -> down (or MoE Router + Expert FFN)
     hrx_hal_buffer_t* s_ffn_f32 = lw.ffn_norm ? s.xn : s.x;
-    emit_pf_gemm_ex(list, tmeta.at(pfx + "ffn_gate.weight"), wg, s.q8_embd, s.ff_gate, s_ffn_f32, s.meta, s.max_m, use_g16);
-    emit_pf_gemm_ex(list, tmeta.at(pfx + "ffn_up.weight"), wu, s.q8_embd, s.ff_up, s_ffn_f32, s.meta, s.max_m, use_g16);
-    push(list, k_act_q8, {s.ff_gate, s.ff_up, s.q8_ff, s.meta});
-    emit_pf_gemm_ex(list, tmeta.at(pfx + "ffn_down.weight"), wd, s.q8_ff, s.proj_out, s.ff_gate, s.meta, s.max_m, use_g16);
+    if (lw.is_moe) {
+      emit_moe_ffn(list, l, wg, wu, wd, s_ffn_f32, s.q8_embd,
+                   s.moe_ids, s.moe_wts, s.moe_gate, s.moe_up, s.moe_inter, s.moe_q8,
+                   s.proj_out, s.meta, s.max_m);
+    } else {
+      emit_pf_gemm_ex(list, tg, wg, s.q8_embd, s.ff_gate, s_ffn_f32, s.meta, s.max_m, use_g16);
+      emit_pf_gemm_ex(list, tu, wu, s.q8_embd, s.ff_up, s_ffn_f32, s.meta, s.max_m, use_g16);
+      push(list, k_act_q8, {s.ff_gate, s.ff_up, s.q8_ff, s.meta});
+      emit_pf_gemm_ex(list, td, wd, s.q8_ff, s.proj_out, s.ff_gate, s.meta, s.max_m, use_g16);
+    }
     // 9. Residual (+ optional fused Post-FFN RMSNorm + next layer Pre-Attn RMSNorm + Q8_1)
     if (fuse_ffn_next_q8) {
       push(list, k_post_res_pre_q8,
@@ -4931,6 +5217,10 @@ struct DenseTransformerEngine {
     add_mut(pf_q); add_mut(pf_k); add_mut(pf_v); add_mut(b_kv_discard); add_mut(pf_attn_out); add_mut(pf_attn_gate); add_mut(pf_proj_out);
     add_mut(pf_ple_proj); add_mut(pf_ple_in); add_mut(pf_ple_gate); add_mut(pf_ple_q8);
     add_mut(vf_ple_proj); add_mut(vf_ple_in); add_mut(vf_ple_gate); add_mut(vf_ple_q8);
+    add_mut(pf_moe_ids); add_mut(pf_moe_wts); add_mut(pf_moe_gate); add_mut(pf_moe_up);
+    add_mut(pf_moe_inter); add_mut(pf_moe_q8);
+    add_mut(vf_moe_ids); add_mut(vf_moe_wts); add_mut(vf_moe_gate); add_mut(vf_moe_up);
+    add_mut(vf_moe_inter); add_mut(vf_moe_q8);
     add_mut(pf_ff_gate); add_mut(pf_ff_up); add_mut(pf_x_f16); add_mut(pf_qdim_f16); add_mut(pf_ff_f16);
     add_mut(pf_x_f8); add_mut(pf_qdim_f8); add_mut(pf_ff_f8); add_mut(pf_x_scale); add_mut(pf_x_sum32);
     add_mut(df_pf_feats_f16); add_mut(df_ver_feats_f16);
@@ -4978,6 +5268,10 @@ struct DenseTransformerEngine {
       if (sym == "pd_apply_attn_gate_f16_to_q8_1_batch") return {it.bufs[2]};
       if (sym == "pd_f16_to_q8_1_batch") return {it.bufs[1]};
       if (sym == "pd_geglu_f16_batch" || sym == "pd_swiglu_f16_batch") return {it.bufs[2]};
+      if (sym == "dm_router_topk_f32") return {it.bufs[2], it.bufs[3]};
+      if (sym == "dm_moe_swiglu_q8_1") return {it.bufs[2], it.bufs[3]};
+      if (sym.rfind("dm_moe_proj_", 0) == 0) return {it.bufs[3]};
+      if (sym.rfind("dm_moe_down_combine_", 0) == 0) return {it.bufs[4]};
       if (sym == "pd_geglu_q8_1_batch" || sym == "pd_swiglu_q8_1_batch") return {it.bufs[0], it.bufs[2]};
       if (sym == "pd_residual_add_batch" || sym == "pf_residual_scaled_add_batch" || sym == "pd_residual_rmsnorm_add_batch") return {it.bufs[0]};
       if (sym == "pd_fused_postnorm_res_prenorm_f16" || sym == "pd_fused_postnorm_res_prenorm_q8_1_batch")
@@ -5164,7 +5458,20 @@ struct DenseTransformerEngine {
     vs.x_f16 = vf_x_f16;
     vs.q = vf_q; vs.k = vf_k; vs.v = vf_v;
     vs.attn_gate = vf_attn_gate; vs.qdim_f16 = vf_qdim_f16;
+    if (has_moe) {
+      size_t k_used = std::max<size_t>(1ULL, (size_t)cfg.n_expert_used);
+      size_t m_ff = (size_t)cfg.eff_moe_ff();
+      vf_moe_ids = alloc_vram((size_t)M * k_used * 4ULL, false);
+      vf_moe_wts = alloc_vram((size_t)M * k_used * 4ULL, false);
+      vf_moe_gate = alloc_vram((size_t)M * k_used * m_ff * 4ULL, false);
+      vf_moe_up = alloc_vram((size_t)M * k_used * m_ff * 4ULL, false);
+      vf_moe_inter = alloc_vram((size_t)M * k_used * m_ff * 4ULL, false);
+      vf_moe_q8 = alloc_vram((size_t)M * k_used * (m_ff / 32ULL) * 36ULL, false);
+    }
     vs.proj_out = vf_proj_out; vs.ff_gate = vf_ff_gate; vs.ff_up = vf_ff_up; vs.ff_f16 = vf_ff_f16;
+    vs.moe_ids = vf_moe_ids; vs.moe_wts = vf_moe_wts;
+    vs.moe_gate = vf_moe_gate; vs.moe_up = vf_moe_up;
+    vs.moe_inter = vf_moe_inter; vs.moe_q8 = vf_moe_q8;
     vs.meta = vf_meta; vs.max_m = M;
     vs.force_dp4a = vf_use_dp4a;
     vs.force_i8 = vf_use_i8;
@@ -5485,7 +5792,7 @@ struct DenseTransformerEngine {
       std::fprintf(log_fp, "[DT-PF] prefill mode=WMMA-FP8-E4M3 (M=%d)\n", pf_max_m);
     }
     pf_x = alloc_vram(M * (size_t)cfg.n_embd * 4, false);
-    if (!pf_all_wmma || pf_use_i8 || has_ple) {
+    if (!pf_all_wmma || pf_use_i8 || has_ple || has_moe) {
       pf_xn = alloc_vram(M * (size_t)cfg.n_embd * 4, false);
       pf_q8_embd = alloc_vram(M * ((size_t)cfg.n_embd / 32) * 36, false);
       pf_q8_qdim = alloc_vram(M * ((size_t)cfg.max_q_dim() / 32) * 36, false);
@@ -5519,6 +5826,16 @@ struct DenseTransformerEngine {
       pf_ple_in = alloc_vram(M * ple_tot * 4ULL, false);
       pf_ple_gate = alloc_vram(M * (size_t)cfg.ple_dim * 4ULL, false);
       pf_ple_q8 = alloc_vram(M * ((size_t)cfg.ple_dim / 32ULL) * 36ULL, false);
+    }
+    if (has_moe) {
+      size_t k_used = std::max<size_t>(1ULL, (size_t)cfg.n_expert_used);
+      size_t m_ff = (size_t)cfg.eff_moe_ff();
+      pf_moe_ids = alloc_vram(M * k_used * 4ULL, false);
+      pf_moe_wts = alloc_vram(M * k_used * 4ULL, false);
+      pf_moe_gate = alloc_vram(M * k_used * m_ff * 4ULL, false);
+      pf_moe_up = alloc_vram(M * k_used * m_ff * 4ULL, false);
+      pf_moe_inter = alloc_vram(M * k_used * m_ff * 4ULL, false);
+      pf_moe_q8 = alloc_vram(M * k_used * (m_ff / 32ULL) * 36ULL, false);
     }
     pf_meta = alloc_vram(4 * 4, true);
     ensure_dflash_pf_buffers();

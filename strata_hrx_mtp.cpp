@@ -393,6 +393,8 @@ struct GgufFile {
   uint32_t meta_ple_dim = 0;
   uint32_t meta_n_expert = 0;
   uint32_t meta_n_expert_used = 0;
+  uint32_t meta_n_ff_exp = 0;
+  int meta_norm_top_k_prob = -1;
   uint32_t meta_ctx_len = 0;
   uint32_t meta_swa_window = 0;
   float meta_rms_eps = 1e-5f;
@@ -606,6 +608,18 @@ struct GgufFile {
         if (!read_pod(meta_n_expert)) return false;
       } else if (k.size() > 18 && k.compare(k.size() - 18, 18, ".expert_used_count") == 0 && (vt == 4 || vt == 5)) {
         if (!read_pod(meta_n_expert_used)) return false;
+      } else if (k.size() > 27 && k.compare(k.size() - 27, 27, ".expert_feed_forward_length") == 0 && (vt == 4 || vt == 5)) {
+        if (!read_pod(meta_n_ff_exp)) return false;
+      } else if (k.size() > 16 && k.compare(k.size() - 16, 16, ".norm_top_k_prob") == 0 && (vt == 7 || vt == 4 || vt == 5)) {
+        if (vt == 7) {
+          uint8_t b = 0;
+          if (!read_pod(b)) return false;
+          meta_norm_top_k_prob = b ? 1 : 0;
+        } else {
+          uint32_t v = 0;
+          if (!read_pod(v)) return false;
+          meta_norm_top_k_prob = v ? 1 : 0;
+        }
       } else if (k.size() > 15 && k.compare(k.size() - 15, 15, ".context_length") == 0 && (vt == 4 || vt == 5)) {
         if (!read_pod(meta_ctx_len)) return false;
       } else if (load_vocab && k == "tokenizer.ggml.scores" && vt == 9) {
@@ -4510,6 +4524,11 @@ static int run_dense_transformer(GgufFile& model,
   dc.rope_dim_count = model.meta_rope_dim_count;
   dc.rope_dim_count_swa = model.meta_rope_dim_count_swa;
   dc.ple_dim = model.meta_ple_dim;
+  dc.n_expert = model.meta_n_expert;
+  dc.n_expert_used = model.meta_n_expert_used;
+  dc.n_ff_exp = model.meta_n_ff_exp;
+  dc.norm_top_k_prob = (model.meta_norm_top_k_prob >= 0) ? (model.meta_norm_top_k_prob != 0) : true;
+  if (dc.n_ff == 0 && dc.is_moe()) dc.n_ff = dc.eff_moe_ff();
   dc.q_dim = dc.n_head * dc.head_dim;
   dc.kv_dim = dc.n_head_kv * dc.head_dim;
   dc.vocab_size = (uint32_t)model.vocab.size();
@@ -4560,6 +4579,14 @@ static int run_dense_transformer(GgufFile& model,
     std::fprintf(stderr, "FATAL [DT] unsupported gemma4 ple_dim=%u (must be multiple of 32)\n", dc.ple_dim);
     hrx_hal_runtime_destroy(rt);
     return 1;
+  }
+  if (dc.is_moe()) {
+    if (dc.n_expert > 512 || dc.n_expert_used > dc.n_expert || dc.eff_moe_ff() == 0 || (dc.eff_moe_ff() % 32) != 0) {
+      std::fprintf(stderr, "FATAL [DT] unsupported MoE shape for arch=%s (n_expert=%u, n_expert_used=%u, n_ff_exp=%u)\n",
+                   dc.arch.c_str(), dc.n_expert, dc.n_expert_used, dc.eff_moe_ff());
+      hrx_hal_runtime_destroy(rt);
+      return 1;
+    }
   }
 
   std::unordered_map<std::string, strata::dt::DenseTensorDesc> dmeta;
