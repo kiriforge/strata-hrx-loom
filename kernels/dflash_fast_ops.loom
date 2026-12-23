@@ -1,0 +1,68 @@
+// DFlash-2 Fast Auxiliary Ops (Wave32/Wave64 portable)
+// Fused RMSNorm writing both f32 (for grouped dynamic conv) and f16 (for WMMA conv_proj)
+// in a single pass, eliminating redundant double-RMSNorm + unused Q8_1 quantization.
+
+config.def @pd.dim = 6656 : index
+config.def @pd.ff_dim = 19968 : index
+config.def @pd.n_head = 32 : index
+config.def @pd.n_kv = 2 : index
+config.def @pd.head_dim = 128 : index
+config.def @pd.max_seq = 4096 : index
+config.def @pd.wg = 256 : index
+config.def @pd.max_m = 16 : index
+config.def @pd.vocab = 202048 : index
+config.def @pd.kv_split = 4 : index
+config.def @pd.n_rows = 6656 : index
+
+kernel.def @df_rmsnorm_f32_f16_batch() {
+  %u = index.constant 1 : index
+  %wg = config.get @pd.wg : index
+  %max_m = config.get @pd.max_m : index
+  kernel.launch.config workgroups(%max_m, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%x: buffer, %w: buffer, %out_f32: buffer, %out_f16: buffer, %params: buffer, %meta: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %dim = config.get @pd.dim : index
+  %wg = config.get @pd.wg : index
+  %max_m = config.get @pd.max_m : index
+  %tok = kernel.workgroup.id<x> : index
+  %tid = kernel.workitem.id<x> : index
+  %x_na, %w_na, %o32_na, %o16_na, %p_na, %m_na = buffer.assume.noalias %x, %w, %out_f32, %out_f16, %params, %meta : buffer, buffer, buffer, buffer, buffer, buffer
+  %mv = buffer.view %m_na[%base] : buffer -> view<1xi32>
+  %m_i32 = view.load %mv[%c0] : view<1xi32> -> i32
+  %m_actual = index.cast %m_i32 : i32 to index
+  %ok = index.cmp ult, %tok, %m_actual : index
+  scf.if %ok {
+    %xv = buffer.view %x_na[%base] : buffer -> view<[%max_m]x[%dim]xf32>
+    %wv = buffer.view %w_na[%base] : buffer -> view<[%dim]xf32>
+    %o32v = buffer.view %o32_na[%base] : buffer -> view<[%max_m]x[%dim]xf32>
+    %o16v = buffer.view %o16_na[%base] : buffer -> view<[%max_m]x[%dim]xf16>
+    %pv = buffer.view %p_na[%base] : buffer -> view<1xf32>
+    %eps = view.load %pv[%c0] : view<1xf32> -> f32
+    %ss = scf.for %i = [%tid to %dim step %wg](%acc = %zero : f32) -> (f32) {
+      %v = view.load %xv[%tok, %i] : view<[%max_m]x[%dim]xf32> -> f32
+      %sq = scalar.mulf<contract> %v, %v : f32
+      %na = scalar.addf<reassoc|contract> %acc, %sq : f32
+      scf.yield %na : f32
+    }
+    %tot = kernel.workgroup.reduce<addf> %ss : f32
+    %dim_i = index.cast %dim : index to i32
+    %dim_f = scalar.sitofp %dim_i : i32 to f32
+    %mean = scalar.divf %tot, %dim_f : f32
+    %ve = scalar.addf %mean, %eps : f32
+    %rms = scalar.sqrtf %ve : f32
+    %inv = scalar.divf %one, %rms : f32
+    scf.for %i = [%tid to %dim step %wg] {
+      %v = view.load %xv[%tok, %i] : view<[%max_m]x[%dim]xf32> -> f32
+      %g = view.load %wv[%i] : view<[%dim]xf32> -> f32
+      %vn = scalar.mulf %v, %inv : f32
+      %y = scalar.mulf %vn, %g : f32
+      view.store %y, %o32v[%tok, %i] : f32, view<[%max_m]x[%dim]xf32>
+      %yh = scalar.fptrunc %y : f32 to f16
+      view.store %yh, %o16v[%tok, %i] : f16, view<[%max_m]x[%dim]xf16>
+    }
+  }
+  kernel.return
+}
