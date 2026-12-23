@@ -4550,8 +4550,10 @@ static int run_dense_transformer(GgufFile& model,
     hrx_hal_runtime_destroy(rt);
     return 1;
   }
-  if (dc.ple_dim > 0 && log_fp) {
-    std::fprintf(log_fp, "[WARN] [DT] gemma4 per-layer embeddings (ple_dim=%u) not yet enabled in Phase 2c-1; PLE support lands in Phase 2c-2.\n", dc.ple_dim);
+  if (dc.ple_dim > 0 && (dc.ple_dim % 32) != 0) {
+    std::fprintf(stderr, "FATAL [DT] unsupported gemma4 ple_dim=%u (must be multiple of 32)\n", dc.ple_dim);
+    hrx_hal_runtime_destroy(rt);
+    return 1;
   }
 
   std::unordered_map<std::string, strata::dt::DenseTensorDesc> dmeta;

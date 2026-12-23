@@ -1416,6 +1416,35 @@ static void test_gemma4_core_config_and_prope() {
   std::printf("[PASS] test_gemma4_core_config_and_prope\n");
 }
 
+static void test_gemma4_ple_math_and_config() {
+  using strata::dt::DenseConfig;
+
+  // Verify exact PLE input preparation math:
+  // out[i] = (tok_ple[i] + RMSNorm(proj[i] / sqrt(n_embd), eps) * norm_w[i]) / sqrt(2)
+  constexpr uint32_t kPleDim = 32;
+  constexpr uint32_t kEmbd = 256; // sqrt(256) = 16.0
+  float proj[kPleDim];
+  float tok[kPleDim];
+  float nw[kPleDim];
+  float out[kPleDim];
+  for (uint32_t i = 0; i < kPleDim; ++i) {
+    proj[i] = 16.0f * (i % 2 == 0 ? 1.0f : -1.0f); // after /16 -> +/-1.0, mean(v^2)=1.0
+    tok[i] = 2.0f;
+    nw[i] = 1.5f;
+  }
+  DenseConfig::compute_ple_prep_ref(proj, tok, nw, kPleDim, kEmbd, 1e-6f, out);
+  // For even i: v=+1.0, inv_rms ~= 1.0, pn = +1.5, out = (2.0 + 1.5) / sqrt(2)
+  // For odd i:  v=-1.0, inv_rms ~= 1.0, pn = -1.5, out = (2.0 - 1.5) / sqrt(2)
+  double exp_even = (2.0 + 1.5 / std::sqrt(1.0 + 1e-6)) / std::sqrt(2.0);
+  double exp_odd  = (2.0 - 1.5 / std::sqrt(1.0 + 1e-6)) / std::sqrt(2.0);
+  assert(std::abs((double)out[0] - exp_even) < 1e-5);
+  assert(std::abs((double)out[1] - exp_odd) < 1e-5);
+  assert(std::abs((double)out[30] - exp_even) < 1e-5);
+  assert(std::abs((double)out[31] - exp_odd) < 1e-5);
+
+  std::printf("[PASS] test_gemma4_ple_math_and_config\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1435,6 +1464,7 @@ int main() {
   test_mistral3_granite_arch_and_yarn_rope();
   test_phi3_olmo2_split_and_config();
   test_gemma4_core_config_and_prope();
+  test_gemma4_ple_math_and_config();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
