@@ -5028,6 +5028,9 @@ static int run_dense_transformer(GgufFile& model,
         size_t serve_pf_tokens = pids.size();
         size_t rem_pp = pids.size() - prefix_cached;
         bool use_df_req = (dflash_active && req_temp <= 0.0f && req_images.empty());
+        uint32_t done_vis_toks = 0;
+        uint32_t done_vis_hits = 0;
+        double done_vis_ms = 0.0;
         if (!req_images.empty()) {
           if (!serve_vis_ready) {
             std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"--mmproj required for image requests\"}\n");
@@ -5041,36 +5044,56 @@ static int run_dense_transformer(GgufFile& model,
           active_gpu_slot = -1;
           prefix_cached = 0;
           std::vector<float> vis_embeds;
+          std::vector<uint32_t> per_img_toks;
           uint32_t vis_n_tok = 0, vis_dim = 0;
           double vis_gpu_us = 0.0;
-          uint32_t vis_cache_hits = 0;
-          if (!serve_vis.encode_images_streaming(rt, kernel_dir, req_images, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp, &serve_vis_cache, &vis_cache_hits) ||
+          double tv0 = now_ms();
+          if (!serve_vis.encode_images_streaming(rt, kernel_dir, req_images, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp, &serve_vis_cache, &done_vis_hits, &per_img_toks) ||
               vis_dim != dc.n_embd) {
             std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"vision streaming encode failed or dim mismatch\"}\n");
             std::fflush(json_fp);
             continue;
           }
-          serve_pf_tokens = pids.size() + (size_t)vis_n_tok;
+          done_vis_ms = now_ms() - tv0;
+          done_vis_toks = vis_n_tok;
+
+          std::vector<float> combined;
+          std::vector<std::string> m_segs;
+          if (strata::vision::split_prompt_image_markers(rp, m_segs) > 0) {
+            std::vector<std::vector<float>> seg_embs(m_segs.size());
+            for (size_t si = 0; si < m_segs.size(); ++si) {
+              if (m_segs[si].empty() && si > 0) continue;
+              auto sids = model.encode_text(m_segs[si], /*allow_bos=*/(si == 0));
+              if (si == 0 && sids.empty()) sids.push_back(model.tok_bos >= 0 ? model.tok_bos : 0);
+              seg_embs[si].resize(sids.size() * (size_t)dc.n_embd, 0.0f);
+              for (size_t k = 0; k < sids.size(); ++k) {
+                eng.embed_token_to_f32(sids[k], seg_embs[si].data() + k * (size_t)dc.n_embd);
+              }
+            }
+            serve_pf_tokens = strata::vision::interleave_multimodal_embeddings(seg_embs, vis_embeds, per_img_toks, dc.n_embd, combined);
+          } else {
+            serve_pf_tokens = pids.size() + (size_t)vis_n_tok;
+            combined.assign(serve_pf_tokens * (size_t)dc.n_embd, 0.0f);
+            size_t dst_tok = 0;
+            if (!pids.empty()) {
+              eng.embed_token_to_f32(pids[0], combined.data() + dst_tok * (size_t)dc.n_embd);
+              ++dst_tok;
+            }
+            if (vis_n_tok > 0) {
+              std::memcpy(combined.data() + dst_tok * (size_t)dc.n_embd, vis_embeds.data(), vis_embeds.size() * sizeof(float));
+              dst_tok += (size_t)vis_n_tok;
+            }
+            for (size_t pi = 1; pi < pids.size(); ++pi) {
+              eng.embed_token_to_f32(pids[pi], combined.data() + dst_tok * (size_t)dc.n_embd);
+              ++dst_tok;
+            }
+          }
           if ((int)serve_pf_tokens >= dc.max_seq - 8) {
             std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"multimodal prompt exceeds max_seq=%d\"}\n", dc.max_seq);
             std::fflush(json_fp);
             continue;
           }
           avail_max = std::min(req_max, (dc.max_seq - 4) - (int)serve_pf_tokens);
-          std::vector<float> combined(serve_pf_tokens * (size_t)dc.n_embd, 0.0f);
-          size_t dst_tok = 0;
-          if (!pids.empty()) {
-            eng.embed_token_to_f32(pids[0], combined.data() + dst_tok * (size_t)dc.n_embd);
-            ++dst_tok;
-          }
-          if (vis_n_tok > 0) {
-            std::memcpy(combined.data() + dst_tok * (size_t)dc.n_embd, vis_embeds.data(), vis_embeds.size() * sizeof(float));
-            dst_tok += (size_t)vis_n_tok;
-          }
-          for (size_t pi = 1; pi < pids.size(); ++pi) {
-            eng.embed_token_to_f32(pids[pi], combined.data() + dst_tok * (size_t)dc.n_embd);
-            ++dst_tok;
-          }
           next_tok = eng.prefill_embeddings(combined.data(), serve_pf_tokens, 0, nullptr, log_fp);
           if (req_temp > 0.0f) next_tok = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
         } else if (use_df_req) {
@@ -5269,8 +5292,8 @@ static int run_dense_transformer(GgufFile& model,
         double acc_rate = df_total_drafted > 0 ? (100.0 * df_total_acc / df_total_drafted) : 0.0;
         const char* stop_reason = hit_custom_stop ? "stop" : (hit_stop ? "eos" : "length");
         std::fprintf(json_fp,
-                     "{\"event\":\"done\",\"prompt_tokens\":%zu,\"generated_tokens\":%d,\"prefix_cached\":%zu,\"prefix_slot\":%d,\"prefix_disk_hit\":%d,\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"tps\":%.2f,\"accept_rate\":%.2f,\"dflash_rounds\":%d,\"suffix_hits\":%d,\"finish_reason\":\"%s\",\"stop_reason\":\"%s\"}\n",
-                     pids.size(), emitted, prefix_cached, prefix_slot, prefix_disk_hit, ttft_ms, decode_ms, tps, acc_rate, df_rounds, df_suffix_hits,
+                     "{\"event\":\"done\",\"prompt_tokens\":%zu,\"generated_tokens\":%d,\"prefix_cached\":%zu,\"prefix_slot\":%d,\"prefix_disk_hit\":%d,\"vision_images\":%zu,\"vision_tokens\":%u,\"vision_cache_hits\":%u,\"vision_ms\":%.2f,\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"tps\":%.2f,\"accept_rate\":%.2f,\"dflash_rounds\":%d,\"suffix_hits\":%d,\"finish_reason\":\"%s\",\"stop_reason\":\"%s\"}\n",
+                     serve_pf_tokens, emitted, prefix_cached, prefix_slot, prefix_disk_hit, req_images.size(), done_vis_toks, done_vis_hits, done_vis_ms, ttft_ms, decode_ms, tps, acc_rate, df_rounds, df_suffix_hits,
                      hit_stop ? "stop" : "length", stop_reason);
         std::fflush(json_fp);
       }
@@ -5374,10 +5397,11 @@ static int run_dense_transformer(GgufFile& model,
             return 1;
           }
           std::vector<float> vis_embeds;
+          std::vector<uint32_t> per_img_toks;
           uint32_t vis_n_tok = 0, vis_dim = 0;
           double vis_gpu_us = 0.0;
           double tv0 = now_ms();
-          if (!vis.encode_images_streaming(rt, kernel_dir, image_paths, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp)) {
+          if (!vis.encode_images_streaming(rt, kernel_dir, image_paths, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp, nullptr, nullptr, &per_img_toks)) {
             hrx_hal_runtime_destroy(rt);
             return 1;
           }
@@ -5398,22 +5422,38 @@ static int run_dense_transformer(GgufFile& model,
               std::fclose(vfp);
             }
           }
-          pf_total_tokens = pids.size() + (size_t)vis_n_tok;
-          std::vector<float> combined(pf_total_tokens * (size_t)dc.n_embd, 0.0f);
-          size_t dst_tok = 0;
-          if (!pids.empty()) {
-            eng.embed_token_to_f32(pids[0], combined.data() + dst_tok * (size_t)dc.n_embd);
-            ++dst_tok;
-          }
-          if (vis_n_tok > 0) {
-            std::memcpy(combined.data() + dst_tok * (size_t)dc.n_embd,
-                        vis_embeds.data(),
-                        vis_embeds.size() * sizeof(float));
-            dst_tok += (size_t)vis_n_tok;
-          }
-          for (size_t pi = 1; pi < pids.size(); ++pi) {
-            eng.embed_token_to_f32(pids[pi], combined.data() + dst_tok * (size_t)dc.n_embd);
-            ++dst_tok;
+          std::vector<float> combined;
+          std::vector<std::string> m_segs;
+          if (!has_prompt_ids && !prompt_text.empty() && strata::vision::split_prompt_image_markers(prompt_text, m_segs) > 0) {
+            std::vector<std::vector<float>> seg_embs(m_segs.size());
+            for (size_t si = 0; si < m_segs.size(); ++si) {
+              if (m_segs[si].empty() && si > 0) continue;
+              auto sids = model.encode_text(m_segs[si], /*allow_bos=*/(si == 0));
+              if (si == 0 && sids.empty()) sids.push_back(model.tok_bos >= 0 ? model.tok_bos : 0);
+              seg_embs[si].resize(sids.size() * (size_t)dc.n_embd, 0.0f);
+              for (size_t k = 0; k < sids.size(); ++k) {
+                eng.embed_token_to_f32(sids[k], seg_embs[si].data() + k * (size_t)dc.n_embd);
+              }
+            }
+            pf_total_tokens = strata::vision::interleave_multimodal_embeddings(seg_embs, vis_embeds, per_img_toks, dc.n_embd, combined);
+          } else {
+            pf_total_tokens = pids.size() + (size_t)vis_n_tok;
+            combined.assign(pf_total_tokens * (size_t)dc.n_embd, 0.0f);
+            size_t dst_tok = 0;
+            if (!pids.empty()) {
+              eng.embed_token_to_f32(pids[0], combined.data() + dst_tok * (size_t)dc.n_embd);
+              ++dst_tok;
+            }
+            if (vis_n_tok > 0) {
+              std::memcpy(combined.data() + dst_tok * (size_t)dc.n_embd,
+                          vis_embeds.data(),
+                          vis_embeds.size() * sizeof(float));
+              dst_tok += (size_t)vis_n_tok;
+            }
+            for (size_t pi = 1; pi < pids.size(); ++pi) {
+              eng.embed_token_to_f32(pids[pi], combined.data() + dst_tok * (size_t)dc.n_embd);
+              ++dst_tok;
+            }
           }
           double t0 = now_ms();
           next_tok = eng.prefill_embeddings(combined.data(), pf_total_tokens, 0, &pp_gpu_us, log_fp);
@@ -5935,6 +5975,9 @@ int main(int argc, char** argv) {
           "  --no-oracle             Skip top-5 logit download after prompt\n"
           "  --json-out <file.json>  Save structured metrics & token IDs for verify_gate.py\n"
           "  --dump-logits <file>    Dump raw FP32 logits (prefill + decode steps) for synthetic GPU verification\n"
+          "  --mmproj <file.gguf>    Multimodal vision projector GGUF (Zero-VRAM-Steal AMD streaming ViT)\n"
+          "  --image <file|data-uri> Input image (PPM/BMP/RGB or data:...;base64,); repeatable for multi-image\n"
+          "  --dump-vision-embd <f>  Dump encoded FP32 vision embeddings [n_tok, dim] to binary file\n"
           "  --mmproj <path.gguf>    Multimodal vision projector GGUF (AMD streaming GPU, 0 B permanent VRAM)\n"
           "  --image <path>          Input image for vision encoder (PPM P6, 24/32-bit BMP, or square raw RGB)\n"
           "  --dump-vision-embd <f>  Dump projected FP32 vision embeddings for verification\n"

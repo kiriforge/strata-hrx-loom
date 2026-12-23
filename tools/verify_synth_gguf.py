@@ -1365,6 +1365,35 @@ def main() -> int:
                 all_ok = False
             rows.append((mname, f"{fsize_kb:.1f} KB", wm, cos0, err0, cos1, err1, top0 and top1, "PASS" if passed else "FAIL"))
 
+        # Phase 10: live --serve-stdio multi-image + <image> marker + VisionEmbedCache hit verification
+        if not args.self_test and mname == "synth_vlm_gemma_siglip2_multi" and len(image_paths) == 2:
+            import json as _json
+            scmd = [args.exe, "--model", gguf_path, "--mmproj", mmproj_path, "--serve-stdio", "--kv-type", "f16", "--prefill-chunk", str(args.prefill_chunk)]
+            if args.device:
+                scmd.extend(["--device", args.device])
+            req1 = _json.dumps({"cmd": "generate", "prompt": "A <image> B <image> C", "images": image_paths, "max_tokens": 2, "temp": 0})
+            req2 = _json.dumps({"cmd": "generate", "prompt": "A <image> B <image> C", "images": image_paths, "max_tokens": 2, "temp": 0})
+            req3 = _json.dumps({"cmd": "quit"})
+            sproc = subprocess.run(scmd, input=req1 + "\n" + req2 + "\n" + req3 + "\n", capture_output=True, text=True)
+            dones = []
+            for ln in sproc.stdout.splitlines():
+                ln = ln.strip()
+                if ln.startswith("{") and '"done"' in ln:
+                    try:
+                        obj = _json.loads(ln)
+                        if obj.get("event") == "done":
+                            dones.append(obj)
+                    except Exception:
+                        pass
+            s_ok = (sproc.returncode == 0 and len(dones) == 2 and
+                    dones[0].get("vision_images") == 2 and dones[0].get("vision_tokens") == 8 and dones[0].get("vision_cache_hits") == 0 and
+                    dones[1].get("vision_images") == 2 and dones[1].get("vision_tokens") == 8 and dones[1].get("vision_cache_hits") == 2)
+            if not s_ok:
+                print(f"[FAIL] serve_stdio_vlm_cache rc={sproc.returncode} dones={dones}")
+                print("STDERR:", sproc.stderr[-600:])
+                all_ok = False
+            rows.append(("serve_stdio_vlm_cache", f"{fsize_kb:.1f} KB", "stdio", 1.0 if s_ok else 0.0, 0.0, 1.0 if s_ok else 0.0, 0.0, s_ok, "PASS" if s_ok else "FAIL"))
+
     print("\n| Model | Size | WMMA | PF Cos | PF MaxErr | Dec Cos | Dec MaxErr | Top1 | Status |")
     print("| :--- | ---: | :--- | ---: | ---: | ---: | ---: | :--- | :--- |")
     for r in rows:

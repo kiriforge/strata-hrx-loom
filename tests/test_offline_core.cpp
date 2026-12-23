@@ -1852,6 +1852,27 @@ static void test_vision_embed_cache_and_multi_image() {
   std::printf("[PASS] test_vision_embed_cache_and_multi_image\n");
 }
 
+static void test_vision_marker_interleave() {
+  std::vector<std::string> segs;
+  assert(strata::vision::split_prompt_image_markers("no image here", segs) == 0);
+  assert(segs.size() == 1 && segs[0] == "no image here");
+
+  assert(strata::vision::split_prompt_image_markers("A <image> B <|image_pad|> C <start_of_image>", segs) == 3);
+  assert(segs.size() == 4 && segs[0] == "A " && segs[1] == " B " && segs[2] == " C " && segs[3].empty());
+
+  // Interleave 3 text segments (1 tok each, dim=2) with 2 images (2 toks & 1 tok)
+  std::vector<std::vector<float>> tsegs = {{1.0f, 1.0f}, {2.0f, 2.0f}, {3.0f, 3.0f}};
+  std::vector<float> vis = {10.0f, 11.0f, 12.0f, 13.0f, 20.0f, 21.0f};
+  std::vector<uint32_t> per_img = {2u, 1u};
+  std::vector<float> comb;
+  size_t ntok = strata::vision::interleave_multimodal_embeddings(tsegs, vis, per_img, 2, comb);
+  assert(ntok == 6 && comb.size() == 12);
+  // Expected order: seg0(1,1), img0(10,11,12,13), seg1(2,2), img1(20,21), seg2(3,3)
+  assert(comb[0] == 1.0f && comb[2] == 10.0f && comb[4] == 12.0f && comb[6] == 2.0f && comb[8] == 20.0f && comb[10] == 3.0f);
+
+  std::printf("[PASS] test_vision_marker_interleave\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1880,6 +1901,7 @@ int main() {
   test_vision_rmsnorm_and_swiglu();
   test_vision_2d_rope_and_base64_image();
   test_vision_embed_cache_and_multi_image();
+  test_vision_marker_interleave();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

@@ -707,6 +707,74 @@ inline bool parse_json_str_array(const std::string& json, const std::string& key
   return !out.empty();
 }
 
+// Splits a VLM text prompt around standard image markers (<image>, <|image_pad|>, <start_of_image>).
+// Returns the number of markers found (out_segments.size() == n_markers + 1).
+inline size_t split_prompt_image_markers(const std::string& prompt, std::vector<std::string>& out_segments) {
+  out_segments.clear();
+  static const char* kMarkers[] = {"<image>", "<|image_pad|>", "<start_of_image>"};
+  size_t pos = 0;
+  size_t n_markers = 0;
+  while (pos <= prompt.size()) {
+    size_t best_pos = std::string::npos;
+    size_t best_len = 0;
+    for (const char* m : kMarkers) {
+      size_t mlen = std::strlen(m);
+      size_t found = prompt.find(m, pos);
+      if (found != std::string::npos && (best_pos == std::string::npos || found < best_pos)) {
+        best_pos = found;
+        best_len = mlen;
+      }
+    }
+    if (best_pos == std::string::npos) {
+      out_segments.push_back(prompt.substr(pos));
+      break;
+    }
+    out_segments.push_back(prompt.substr(pos, best_pos - pos));
+    pos = best_pos + best_len;
+    ++n_markers;
+  }
+  return n_markers;
+}
+
+// Interleaves N+1 text segment embeddings with M image embeddings:
+// seg[0], img[0], seg[1], img[1], ..., seg[N], plus any remaining images if M > N.
+inline size_t interleave_multimodal_embeddings(const std::vector<std::vector<float>>& text_segs,
+                                               const std::vector<float>& vis_embeds,
+                                               const std::vector<uint32_t>& per_img_toks,
+                                               uint32_t dim,
+                                               std::vector<float>& out_combined) {
+  out_combined.clear();
+  if (dim == 0) return 0;
+  size_t total_floats = vis_embeds.size();
+  for (const auto& s : text_segs) total_floats += s.size();
+  out_combined.reserve(total_floats);
+
+  size_t img_idx = 0;
+  size_t vis_off = 0;
+  auto append_img = [&](size_t idx) {
+    size_t cnt = static_cast<size_t>(per_img_toks[idx]) * static_cast<size_t>(dim);
+    if (vis_off + cnt <= vis_embeds.size()) {
+      out_combined.insert(out_combined.end(),
+                          vis_embeds.begin() + static_cast<ptrdiff_t>(vis_off),
+                          vis_embeds.begin() + static_cast<ptrdiff_t>(vis_off + cnt));
+      vis_off += cnt;
+    }
+  };
+
+  for (size_t si = 0; si < text_segs.size(); ++si) {
+    if (!text_segs[si].empty()) {
+      out_combined.insert(out_combined.end(), text_segs[si].begin(), text_segs[si].end());
+    }
+    if (si + 1 < text_segs.size() && img_idx < per_img_toks.size()) {
+      append_img(img_idx++);
+    }
+  }
+  while (img_idx < per_img_toks.size()) {
+    append_img(img_idx++);
+  }
+  return out_combined.size() / static_cast<size_t>(dim);
+}
+
 // ============================================================================
 // AMD Streaming GPU Vision Engine (Zero Permanent VRAM Steal)
 // ============================================================================
@@ -1457,8 +1525,10 @@ struct VisionMmprojEngine {
                                double* out_gpu_us = nullptr,
                                FILE* log_fp = nullptr,
                                VisionEmbedCache* cache = nullptr,
-                               uint32_t* out_cache_hits = nullptr) const {
+                               uint32_t* out_cache_hits = nullptr,
+                               std::vector<uint32_t>* out_per_image_tokens = nullptr) const {
     out_embeds.clear();
+    if (out_per_image_tokens) out_per_image_tokens->clear();
     out_n_tokens = 0;
     out_llm_dim = 0;
     double sum_gpu_us = 0.0;
@@ -1483,6 +1553,7 @@ struct VisionMmprojEngine {
         return false;
       }
       out_embeds.insert(out_embeds.end(), single_emb.begin(), single_emb.end());
+      if (out_per_image_tokens) out_per_image_tokens->push_back(nt);
       out_n_tokens += nt;
     }
     if (out_gpu_us) *out_gpu_us = sum_gpu_us;
