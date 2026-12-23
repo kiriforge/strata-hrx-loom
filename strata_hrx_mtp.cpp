@@ -378,8 +378,15 @@ struct GgufFile {
   uint32_t meta_n_ff = 0;
   uint32_t meta_n_head = 0;
   uint32_t meta_n_head_kv = 0;
+  std::vector<uint32_t> meta_n_head_kv_per_layer;
   uint32_t meta_key_len = 0;
+  uint32_t meta_key_len_swa = 0;
   uint32_t meta_val_len = 0;
+  uint32_t meta_shared_kv_layers = 0;
+  float meta_rope_freq_base_swa = 0.0f;
+  uint32_t meta_rope_dim_count = 0;
+  uint32_t meta_rope_dim_count_swa = 0;
+  uint32_t meta_ple_dim = 0;
   uint32_t meta_n_expert = 0;
   uint32_t meta_n_expert_used = 0;
   uint32_t meta_ctx_len = 0;
@@ -519,6 +526,25 @@ struct GgufFile {
         if (!read_pod(meta_n_head)) return false;
       } else if (k.size() > 24 && k.compare(k.size() - 24, 24, ".attention.head_count_kv") == 0 && (vt == 4 || vt == 5)) {
         if (!read_pod(meta_n_head_kv)) return false;
+      } else if (k.size() > 24 && k.compare(k.size() - 24, 24, ".attention.head_count_kv") == 0 && vt == 9) {
+        uint32_t et = 0; uint64_t cnt = 0;
+        if (!read_pod(et) || !read_pod(cnt) || cnt > 4096) return false;
+        meta_n_head_kv_per_layer.resize((size_t)cnt, 0);
+        uint32_t max_kv = 0;
+        for (uint64_t j = 0; j < cnt; ++j) {
+          if (et == 4 || et == 5) {
+            uint32_t v = 0; if (!read_pod(v)) return false;
+            meta_n_head_kv_per_layer[(size_t)j] = v;
+            if (v > max_kv) max_kv = v;
+          } else {
+            return false;
+          }
+        }
+        if (max_kv > 0) meta_n_head_kv = max_kv;
+      } else if (k.size() > 25 && k.compare(k.size() - 25, 25, ".attention.key_length_swa") == 0 && (vt == 4 || vt == 5)) {
+        if (!read_pod(meta_key_len_swa)) return false;
+      } else if (k.size() > 27 && k.compare(k.size() - 27, 27, ".attention.shared_kv_layers") == 0 && (vt == 4 || vt == 5)) {
+        if (!read_pod(meta_shared_kv_layers)) return false;
       } else if (k.size() > 21 && k.compare(k.size() - 21, 21, ".attention.key_length") == 0 && (vt == 4 || vt == 5)) {
         if (!read_pod(meta_key_len)) return false;
       } else if (k.size() > 23 && k.compare(k.size() - 23, 23, ".attention.value_length") == 0 && (vt == 4 || vt == 5)) {
@@ -552,6 +578,14 @@ struct GgufFile {
         if (!read_pod(meta_rope_orig_ctx_len)) return false;
       } else if (k.size() > 35 && k.compare(k.size() - 35, 35, ".attention.layer_norm_rms_epsilon") == 0 && vt == 6) {
         if (!read_pod(meta_rms_eps)) return false;
+      } else if (k.size() > 19 && k.compare(k.size() - 19, 19, ".rope.freq_base_swa") == 0 && vt == 6) {
+        if (!read_pod(meta_rope_freq_base_swa)) return false;
+      } else if (k.size() > 25 && k.compare(k.size() - 25, 25, ".rope.dimension_count_swa") == 0 && (vt == 4 || vt == 5)) {
+        if (!read_pod(meta_rope_dim_count_swa)) return false;
+      } else if (k.size() > 21 && k.compare(k.size() - 21, 21, ".rope.dimension_count") == 0 && (vt == 4 || vt == 5)) {
+        if (!read_pod(meta_rope_dim_count)) return false;
+      } else if (k.size() > 33 && k.compare(k.size() - 33, 33, ".embedding_length_per_layer_input") == 0 && (vt == 4 || vt == 5)) {
+        if (!read_pod(meta_ple_dim)) return false;
       } else if (k.size() > 15 && k.compare(k.size() - 15, 15, ".rope.freq_base") == 0 && vt == 6) {
         if (!read_pod(meta_rope_freq_base)) return false;
       } else if (k.size() > 18 && k.compare(k.size() - 18, 18, ".rope.scaling.type") == 0 && vt == 8) {
@@ -4462,7 +4496,14 @@ static int run_dense_transformer(GgufFile& model,
   dc.n_ff = model.meta_n_ff;
   dc.n_head = model.meta_n_head;
   dc.n_head_kv = model.meta_n_head_kv > 0 ? model.meta_n_head_kv : model.meta_n_head;
+  dc.n_head_kv_per_layer = model.meta_n_head_kv_per_layer;
   dc.head_dim = model.meta_key_len > 0 ? model.meta_key_len : (dc.n_head > 0 ? dc.n_embd / dc.n_head : 0);
+  dc.head_dim_swa = model.meta_key_len_swa;
+  dc.shared_kv_layers = model.meta_shared_kv_layers;
+  dc.rope_freq_base_swa = model.meta_rope_freq_base_swa;
+  dc.rope_dim_count = model.meta_rope_dim_count;
+  dc.rope_dim_count_swa = model.meta_rope_dim_count_swa;
+  dc.ple_dim = model.meta_ple_dim;
   dc.q_dim = dc.n_head * dc.head_dim;
   dc.kv_dim = dc.n_head_kv * dc.head_dim;
   dc.vocab_size = (uint32_t)model.vocab.size();
@@ -4494,12 +4535,23 @@ static int run_dense_transformer(GgufFile& model,
     hrx_hal_runtime_destroy(rt);
     return 1;
   }
-  if ((dc.n_head % dc.n_head_kv) != 0 || (dc.head_dim % 2) != 0 ||
-      (dc.n_embd % 32) != 0 || (dc.q_dim % 32) != 0 || (dc.n_ff % 32) != 0) {
-    std::fprintf(stderr, "FATAL [DT] unsupported shape alignment for arch=%s (n_head=%u, n_kv=%u, head_dim=%u, n_embd=%u, q_dim=%u, n_ff=%u)\n",
-                 dc.arch.c_str(), dc.n_head, dc.n_head_kv, dc.head_dim, dc.n_embd, dc.q_dim, dc.n_ff);
+  bool bad_layer_shape = false;
+  for (uint32_t l = 0; l < dc.n_layer; ++l) {
+    uint32_t l_nkv = dc.layer_n_head_kv((int)l);
+    uint32_t l_hd = dc.layer_head_dim((int)l);
+    if (l_nkv == 0 || (dc.n_head % l_nkv) != 0 || l_hd == 0 || (l_hd % 2) != 0 || ((dc.n_head * l_hd) % 32) != 0) {
+      bad_layer_shape = true;
+      break;
+    }
+  }
+  if (bad_layer_shape || (dc.n_embd % 32) != 0 || (dc.n_ff % 32) != 0) {
+    std::fprintf(stderr, "FATAL [DT] unsupported shape alignment for arch=%s (n_head=%u, n_kv=%u, head_dim=%u, head_dim_swa=%u, n_embd=%u, q_dim=%u, n_ff=%u)\n",
+                 dc.arch.c_str(), dc.n_head, dc.n_head_kv, dc.head_dim, dc.head_dim_swa, dc.n_embd, dc.q_dim, dc.n_ff);
     hrx_hal_runtime_destroy(rt);
     return 1;
+  }
+  if (dc.ple_dim > 0 && log_fp) {
+    std::fprintf(log_fp, "[WARN] [DT] gemma4 per-layer embeddings (ple_dim=%u) not yet enabled in Phase 2c-1; PLE support lands in Phase 2c-2.\n", dc.ple_dim);
   }
 
   std::unordered_map<std::string, strata::dt::DenseTensorDesc> dmeta;

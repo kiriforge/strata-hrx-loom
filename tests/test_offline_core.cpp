@@ -1346,6 +1346,76 @@ static void test_phi3_olmo2_split_and_config() {
   std::printf("[PASS] test_phi3_olmo2_split_and_config\n");
 }
 
+static void test_gemma4_core_config_and_prope() {
+  using strata::dt::DenseConfig;
+
+  assert(strata::dt::is_dense_arch("gemma4"));
+  DenseConfig g;
+  g.arch = "gemma4";
+  g.n_layer = 12;
+  g.n_embd = 4096;
+  g.n_ff = 16384;
+  g.n_head = 16;
+  g.n_head_kv = 8;
+  g.head_dim = 512;
+  g.head_dim_swa = 256;
+  g.swa_window = 512;
+  g.shared_kv_layers = 4; // layers 8,9,10,11 share KV from non-shared layers 0..7
+  g.rope_freq_base = 1000000.0f;
+  g.rope_freq_base_swa = 10000.0f;
+  g.rope_dim_count = 128; // p=0.25 proportional partial RoPE on Global (512)
+  g.rope_dim_count_swa = 256;
+  // Pattern: 5 SWA + 1 Global repeating (layers 5 and 11 are Global)
+  g.n_head_kv_per_layer = {8, 8, 8, 8, 8, 2, 8, 8, 8, 8, 8, 2};
+  g.q_dim = g.n_head * g.head_dim;
+  g.kv_dim = g.n_head_kv * g.head_dim;
+
+  // 1. Core flags & attn_scale == 1.0f
+  assert(g.is_gemma4());
+  assert(g.is_gemma());
+  assert(g.is_geglu());
+  assert(g.use_rope_neox());
+  assert(g.use_v_norm());
+  assert(std::abs(g.attn_scale() - 1.0f) < 1e-6f);
+  assert(std::abs(g.embed_scale() - 64.0f) < 1e-5f);
+
+  // 2. Dual head_dim + per-layer n_head_kv + SWA/Global cadence
+  assert(!g.layer_is_global(0));
+  assert(g.layer_is_global(5));
+  assert(!g.layer_is_global(10));
+  assert(g.layer_is_global(11));
+  assert(g.layer_head_dim(0) == 256 && g.layer_n_head_kv(0) == 8);
+  assert(g.layer_head_dim(5) == 512 && g.layer_n_head_kv(5) == 2);
+  assert(g.layer_q_dim(0) == 16 * 256 && g.layer_kv_dim(0) == 8 * 256);
+  assert(g.layer_q_dim(5) == 16 * 512 && g.layer_kv_dim(5) == 2 * 512);
+  assert(g.max_head_dim() == 512);
+  assert(g.max_q_dim() == 16 * 512);
+  assert(g.layer_swa_window(0) == 512 && g.layer_swa_window(5) == 0);
+
+  // 3. Shared KV donor resolution (layers 8..10 SWA -> donor 7; layer 11 Global -> donor 5)
+  assert(g.layer_kv_donor(0) == -1);
+  assert(g.layer_kv_donor(7) == -1);
+  assert(g.layer_kv_donor(8) == 7);
+  assert(g.layer_kv_donor(10) == 7);
+  assert(g.layer_kv_donor(11) == 5);
+
+  // 4. Proportional Partial RoPE (p-RoPE): rotated i < 64 use base^(-2i/512); i >= 64 are identity (1,0)
+  std::vector<float> cs;
+  DenseConfig::compute_rope_cos_sin(cs, 8, 512, 1000000.0f, 1.0f, "", 0, nullptr, 128);
+  assert(cs.size() == 8ULL * 256ULL * 2ULL);
+  double freq10 = std::pow(1000000.0, -2.0 * 10.0 / 512.0);
+  double ang10 = 5.0 * freq10;
+  assert(std::abs((double)cs[(5ULL * 256 + 10) * 2 + 0] - std::cos(ang10)) < 1e-5);
+  assert(std::abs((double)cs[(5ULL * 256 + 10) * 2 + 1] - std::sin(ang10)) < 1e-5);
+  // Unrotated half (i=64 and i=255) must be exact identity
+  assert(std::abs(cs[(5ULL * 256 + 64) * 2 + 0] - 1.0f) < 1e-6f);
+  assert(std::abs(cs[(5ULL * 256 + 64) * 2 + 1] - 0.0f) < 1e-6f);
+  assert(std::abs(cs[(5ULL * 256 + 255) * 2 + 0] - 1.0f) < 1e-6f);
+  assert(std::abs(cs[(5ULL * 256 + 255) * 2 + 1] - 0.0f) < 1e-6f);
+
+  std::printf("[PASS] test_gemma4_core_config_and_prope\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1364,6 +1434,7 @@ int main() {
   test_quant_ext_q4_0_q3_k_iq4_nl();
   test_mistral3_granite_arch_and_yarn_rope();
   test_phi3_olmo2_split_and_config();
+  test_gemma4_core_config_and_prope();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
