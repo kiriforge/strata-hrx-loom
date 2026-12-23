@@ -201,8 +201,8 @@ inline uint32_t f32_to_bits(float v) {
 inline size_t dt_type_block_elems(uint32_t t) {
   switch (t) {
     case 0: case 1: case 30: return 1;            // F32, F16, BF16
-    case 8: case 20: return 32;                   // Q8_0, IQ4_NL
-    case 12: case 13: case 14:                    // Q4_K, Q5_K, Q6_K
+    case 2: case 8: case 20: return 32;           // Q4_0, Q8_0, IQ4_NL
+    case 11: case 12: case 13: case 14:           // Q3_K, Q4_K, Q5_K, Q6_K
     case 18: case 21: case 22: case 23: return 256; // IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS
     default: return 0;
   }
@@ -212,8 +212,10 @@ inline size_t dt_type_block_bytes(uint32_t t) {
   switch (t) {
     case 0: return 4;   // F32
     case 1: case 30: return 2; // F16, BF16
+    case 2: return 18;  // Q4_0
     case 8: return 34;  // Q8_0
     case 20: return 18; // IQ4_NL
+    case 11: return 110; // Q3_K
     case 12: return 144; // Q4_K
     case 13: return 176; // Q5_K
     case 14: return 210; // Q6_K
@@ -275,6 +277,50 @@ inline bool decode_quant_row_f32(uint32_t type, const uint8_t* src, size_t src_l
     for (uint32_t i = 0; i < cols; ++i) {
       uint16_t b = 0; std::memcpy(&b, src + i * 2, 2);
       out[i] = dt_bf16_to_f32(b);
+    }
+    return true;
+  }
+  if (type == 2) { // Q4_0 (18 B / 32)
+    size_t nblk = cols / 32;
+    for (size_t b = 0; b < nblk; ++b) {
+      uint16_t dh = 0; std::memcpy(&dh, src + b * 18, 2);
+      float d = dt_fp16_to_f32(dh);
+      const uint8_t* qs = src + b * 18 + 2;
+      for (int j = 0; j < 16; ++j) {
+        uint8_t q = qs[j];
+        out[b * 32 + j]      = d * (float)((int)(q & 0xF) - 8);
+        out[b * 32 + j + 16] = d * (float)((int)(q >> 4)  - 8);
+      }
+    }
+    return true;
+  }
+  if (type == 11) { // Q3_K (110 B / 256)
+    size_t nblk = cols / 256;
+    for (size_t b = 0; b < nblk; ++b) {
+      const uint8_t* blk = src + b * 110;
+      const uint8_t* hm = blk;
+      const uint8_t* qs = blk + 32;
+      const uint8_t* sc = blk + 96;
+      uint16_t dh = 0; std::memcpy(&dh, blk + 108, 2);
+      float d_all = dt_fp16_to_f32(dh);
+      float* y = out + b * 256;
+      for (int sb = 0; sb < 16; ++sb) {
+        uint32_t lo4 = (sb < 8) ? (sc[sb] & 0xFu) : ((sc[sb - 8] >> 4) & 0xFu);
+        uint32_t hi2 = ((sc[8 + (sb & 3)] >> (2 * (sb >> 2))) & 0x3u) << 4;
+        float dl = d_all * (float)((int)(lo4 | hi2) - 32);
+        int half = sb >> 3;
+        int j4 = (sb & 7) >> 1;
+        int lo_hi = sb & 1;
+        int qsh = j4 * 2;
+        int hsh = half * 4 + j4;
+        const uint8_t* qp = qs + half * 32 + lo_hi * 16;
+        const uint8_t* hp = hm + lo_hi * 16;
+        for (int i = 0; i < 16; ++i) {
+          int q2 = (qp[i] >> qsh) & 3;
+          int h1 = (hp[i] >> hsh) & 1;
+          y[sb * 16 + i] = dl * (float)((q2 | (h1 << 2)) - 4);
+        }
+      }
     }
     return true;
   }
@@ -1339,6 +1385,21 @@ struct DenseTransformerEngine {
     } else if (ti.type == 30) { // BF16
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.cols = " << cols << " : index\n";
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_bf16_vec4"), {wb, x_f32, y});
+    } else if (ti.type == 2) { // Q4_0
+      c << "config.def @qe.rows = " << rows << " : index\n"
+        << "config.def @qe.bpr = " << (cols / 32) << " : index\n"
+        << "config.def @qe.wg = 256 : index\n";
+      push(list, get_kernel("dense_quant_ext.loom", c.str(), "gemv_q4_0_dp4a"), {wb, x_q8, y});
+    } else if (ti.type == 20) { // IQ4_NL
+      c << "config.def @qe.rows = " << rows << " : index\n"
+        << "config.def @qe.bpr = " << (cols / 32) << " : index\n"
+        << "config.def @qe.wg = 256 : index\n";
+      push(list, get_kernel("dense_quant_ext.loom", c.str(), "gemv_iq4_nl_dp4a"), {wb, b_iq4xs_pair, x_q8, y});
+    } else if (ti.type == 11) { // Q3_K
+      c << "config.def @qe.rows = " << rows << " : index\n"
+        << "config.def @qe.bpr = " << (cols / 256) << " : index\n"
+        << "config.def @qe.wg = 256 : index\n";
+      push(list, get_kernel("dense_quant_ext.loom", c.str(), "gemv_q3_k_dp4a"), {wb, x_q8, y});
     } else if (ti.type == 8) { // Q8_0
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 32) << " : index\n";
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q8_0_dp4a"), {wb, x_q8, y});
@@ -3071,6 +3132,27 @@ struct DenseTransformerEngine {
     } else if (ti.type == 30) {
       c << "config.def @pfd.bpr = " << (cols / 32) << " : index\n";
       push(list, get_kernel("prefill_dense_dp4a.loom", c.str(), "pf_gemm_bf16_batch"), {wb, x_f32, y, meta_buf});
+    } else if (ti.type == 2) { // Q4_0
+      std::ostringstream qe;
+      qe << "config.def @qe.rows = " << rows << " : index\n"
+         << "config.def @qe.bpr = " << (cols / 32) << " : index\n"
+         << "config.def @qe.max_m = " << m_cap << " : index\n"
+         << "config.def @qe.wg = 256 : index\n";
+      push(list, get_kernel("dense_quant_ext.loom", qe.str(), "pf_gemm_q4_0_dp4a"), {wb, x_q8, y, meta_buf});
+    } else if (ti.type == 20) { // IQ4_NL
+      std::ostringstream qe;
+      qe << "config.def @qe.rows = " << rows << " : index\n"
+         << "config.def @qe.bpr = " << (cols / 32) << " : index\n"
+         << "config.def @qe.max_m = " << m_cap << " : index\n"
+         << "config.def @qe.wg = 256 : index\n";
+      push(list, get_kernel("dense_quant_ext.loom", qe.str(), "pf_gemm_iq4_nl_dp4a"), {wb, b_iq4xs_pair, x_q8, y, meta_buf});
+    } else if (ti.type == 11) { // Q3_K
+      std::ostringstream qe;
+      qe << "config.def @qe.rows = " << rows << " : index\n"
+         << "config.def @qe.bpr = " << (cols / 256) << " : index\n"
+         << "config.def @qe.max_m = " << m_cap << " : index\n"
+         << "config.def @qe.wg = 256 : index\n";
+      push(list, get_kernel("dense_quant_ext.loom", qe.str(), "pf_gemm_q3_k_dp4a"), {wb, x_q8, y, meta_buf});
     } else if (ti.type == 8) {
       c << "config.def @pfd.bpr = " << (cols / 32) << " : index\n";
       push(list, get_kernel("prefill_dense_dp4a.loom", c.str(), std::string(pfx) + "q8_0_dp4a"), {wb, x_q8, y, meta_buf});

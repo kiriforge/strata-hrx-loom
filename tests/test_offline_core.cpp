@@ -1065,6 +1065,114 @@ static void test_repack_gu_atomic_pairing_and_priority() {
   std::printf("[PASS] test_repack_gu_atomic_pairing_and_priority\n");
 }
 
+static void test_quant_ext_q4_0_q3_k_iq4_nl() {
+  using strata::dt::decode_quant_row_f32;
+  using strata::dt::dt_row_bytes;
+  using strata::dt::dt_type_block_bytes;
+  using strata::dt::dt_type_block_elems;
+  using ::kValuesIq4nlI8;
+
+  // 1) Block geometry & row-byte checks
+  assert(dt_type_block_elems(2) == 32 && dt_type_block_bytes(2) == 18);     // Q4_0
+  assert(dt_type_block_elems(11) == 256 && dt_type_block_bytes(11) == 110); // Q3_K
+  assert(dt_type_block_elems(20) == 32 && dt_type_block_bytes(20) == 18);   // IQ4_NL
+
+  uint64_t rb = 0;
+  assert(dt_row_bytes(2, 2048, rb) && rb == 64ULL * 18ULL);
+  assert(dt_row_bytes(11, 2048, rb) && rb == 8ULL * 110ULL);
+  assert(dt_row_bytes(20, 2048, rb) && rb == 64ULL * 18ULL);
+  assert(!dt_row_bytes(2, 30, rb));
+  assert(!dt_row_bytes(11, 128, rb));
+
+  constexpr uint16_t kFp16Half = 0x3800u; // 0.5f
+  constexpr uint16_t kFp16One  = 0x3C00u; // 1.0f
+
+  // 2) Q4_0: d=0.5, all 16 nibble values in lo (0..15) and reverse in hi (15..0)
+  {
+    std::vector<uint8_t> blk(18, 0);
+    std::memcpy(blk.data(), &kFp16Half, 2);
+    for (int j = 0; j < 16; ++j) {
+      blk[2 + j] = (uint8_t)((j & 0xF) | (((15 - j) & 0xF) << 4));
+    }
+    std::vector<float> out(32, 0.0f);
+    assert(!decode_quant_row_f32(2, blk.data(), 17, 32, out.data()));
+    assert(decode_quant_row_f32(2, blk.data(), blk.size(), 32, out.data()));
+    for (int j = 0; j < 16; ++j) {
+      float exp_lo = 0.5f * (float)(j - 8);
+      float exp_hi = 0.5f * (float)((15 - j) - 8);
+      assert(std::abs(out[j] - exp_lo) < 1e-6f);
+      assert(std::abs(out[j + 16] - exp_hi) < 1e-6f);
+    }
+  }
+
+  // 3) IQ4_NL: d=1.0, verify all 16 LUT entries across lo & hi halves
+  {
+    std::vector<uint8_t> blk(18, 0);
+    std::memcpy(blk.data(), &kFp16One, 2);
+    for (int j = 0; j < 16; ++j) {
+      blk[2 + j] = (uint8_t)((j & 0xF) | (((15 - j) & 0xF) << 4));
+    }
+    std::vector<float> out(32, 0.0f);
+    assert(decode_quant_row_f32(20, blk.data(), blk.size(), 32, out.data()));
+    for (int j = 0; j < 16; ++j) {
+      assert(std::abs(out[j] - (float)kValuesIq4nlI8[j]) < 1e-6f);
+      assert(std::abs(out[j + 16] - (float)kValuesIq4nlI8[15 - j]) < 1e-6f);
+    }
+  }
+
+  // 4) Q3_K: full 256-elem block with distinct 6-bit scales (covering sb<8, sb>=8, all hi2 bit lanes,
+  //    negative & positive scales) and mixed qs + hmask bits, verified against GGML reference unpack.
+  {
+    std::vector<uint8_t> blk(110, 0);
+    for (int i = 0; i < 32; ++i) blk[i] = (uint8_t)((i * 37 + 11) & 0xFF);       // hmask[32]
+    for (int i = 0; i < 64; ++i) blk[32 + i] = (uint8_t)((i * 53 + 7) & 0xFF);   // qs[64]
+    for (int i = 0; i < 12; ++i) blk[96 + i] = (uint8_t)((i * 29 + 3) & 0xFF);   // scales[12]
+    std::memcpy(blk.data() + 108, &kFp16Half, 2);                                // d = 0.5f
+
+    std::vector<float> out(256, 0.0f);
+    assert(!decode_quant_row_f32(11, blk.data(), 109, 256, out.data()));
+    assert(decode_quant_row_f32(11, blk.data(), blk.size(), 256, out.data()));
+
+    // Reference GGML dequantize_row_q3_K (aux[4] bit-packing)
+    uint32_t aux[4] = {0, 0, 0, 0};
+    std::memcpy(aux, blk.data() + 96, 12);
+    uint32_t tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4);
+    aux[3] = ((aux[1] >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4);
+    aux[0] = (aux[0] & 0x0f0f0f0fu) | (((tmp >> 0) & 0x03030303u) << 4);
+    aux[1] = (aux[1] & 0x0f0f0f0fu) | (((tmp >> 2) & 0x03030303u) << 4);
+    int8_t ref_sc[16];
+    std::memcpy(ref_sc, aux, 16);
+
+    const uint8_t* q = blk.data() + 32;
+    const uint8_t* hm = blk.data();
+    uint8_t m = 1;
+    int is = 0;
+    int idx = 0;
+    for (int n = 0; n < 256; n += 128) {
+      int shift = 0;
+      for (int j = 0; j < 4; ++j) {
+        float dl0 = 0.5f * (float)(ref_sc[is++] - 32);
+        for (int l = 0; l < 16; ++l) {
+          int qv = (int8_t)((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4);
+          assert(std::abs(out[idx++] - dl0 * (float)qv) < 1e-5f);
+        }
+        float dl1 = 0.5f * (float)(ref_sc[is++] - 32);
+        for (int l = 0; l < 16; ++l) {
+          int qv = (int8_t)((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4);
+          assert(std::abs(out[idx++] - dl1 * (float)qv) < 1e-5f);
+        }
+        shift += 2;
+        m <<= 1;
+      }
+      q += 32;
+    }
+    assert(idx == 256);
+  }
+
+  std::printf("[PASS] test_quant_ext_q4_0_q3_k_iq4_nl\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1080,6 +1188,7 @@ int main() {
   test_dflash_suffix_and_repack_r4();
   test_kv_prefix_cache_and_fp8();
   test_repack_gu_atomic_pairing_and_priority();
+  test_quant_ext_q4_0_q3_k_iq4_nl();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
