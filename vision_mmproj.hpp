@@ -724,7 +724,459 @@ inline bool parse_png_bytes(const uint8_t* data, size_t len, ImageRGB& out, std:
   return true;
 }
 
+
+namespace detail {
+
+static constexpr uint8_t kJpegZigZag[64] = {
+   0,  1,  8, 16,  9,  2,  3, 10,
+  17, 24, 32, 25, 18, 11,  4,  5,
+  12, 19, 26, 33, 40, 48, 41, 34,
+  27, 20, 13,  6,  7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36,
+  29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46,
+  53, 60, 61, 54, 47, 55, 62, 63
+};
+
+struct JpegHuff {
+  bool valid = false;
+  int32_t mincode[17] = {};
+  int32_t maxcode[17] = {};
+  int32_t valptr[17] = {};
+  uint8_t syms[256] = {};
+
+  bool build(const uint8_t counts[16], const uint8_t* values, size_t nvals) {
+    if (nvals > 256) return false;
+    std::memcpy(syms, values, nvals);
+    int32_t code = 0;
+    size_t k = 0;
+    for (int bits = 1; bits <= 16; ++bits) {
+      if (counts[bits - 1] == 0) {
+        mincode[bits] = 0;
+        maxcode[bits] = -1;
+        valptr[bits] = 0;
+      } else {
+        valptr[bits] = static_cast<int32_t>(k);
+        mincode[bits] = code;
+        code += counts[bits - 1];
+        maxcode[bits] = code - 1;
+        k += counts[bits - 1];
+        if (k > nvals) return false;
+      }
+      code <<= 1;
+    }
+    valid = true;
+    return true;
+  }
+};
+
+struct JpegBits {
+  const uint8_t* data = nullptr;
+  size_t len = 0;
+  size_t pos = 0;
+  uint32_t buf = 0;
+  int nbits = 0;
+  bool eof = false;
+
+  void reset_bits() { buf = 0; nbits = 0; }
+
+  bool next_byte(uint8_t& b) {
+    if (pos >= len) { eof = true; return false; }
+    b = data[pos++];
+    if (b == 0xFF) {
+      if (pos >= len) { eof = true; return false; }
+      uint8_t nx = data[pos];
+      if (nx == 0x00) {
+        ++pos; // stuffed 0xFF byte
+      } else if (nx >= 0xD0 && nx <= 0xD7) {
+        // Restart marker encountered unexpectedly; rewind before 0xFF
+        --pos;
+        eof = true;
+        return false;
+      } else {
+        // Other marker (e.g. EOI)
+        --pos;
+        eof = true;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool get_bit(int& bit) {
+    if (nbits == 0) {
+      uint8_t b = 0;
+      if (!next_byte(b)) return false;
+      buf = b;
+      nbits = 8;
+    }
+    --nbits;
+    bit = static_cast<int>((buf >> nbits) & 1u);
+    return true;
+  }
+
+  bool get_bits(int n, int32_t& out) {
+    out = 0;
+    for (int i = 0; i < n; ++i) {
+      int b = 0;
+      if (!get_bit(b)) return false;
+      out = (out << 1) | b;
+    }
+    return true;
+  }
+
+  bool decode_huff(const JpegHuff& h, uint8_t& sym) {
+    if (!h.valid) return false;
+    int32_t code = 0;
+    for (int bits = 1; bits <= 16; ++bits) {
+      int b = 0;
+      if (!get_bit(b)) return false;
+      code = (code << 1) | b;
+      if (code <= h.maxcode[bits]) {
+        int32_t idx = h.valptr[bits] + (code - h.mincode[bits]);
+        if (idx < 0 || idx >= 256) return false;
+        sym = h.syms[idx];
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static int32_t extend_sign(int32_t v, int bits) {
+    if (bits <= 0) return 0;
+    int32_t vt = 1 << (bits - 1);
+    return (v < vt) ? (v - ((1 << bits) - 1)) : v;
+  }
+};
+
+inline uint8_t jpeg_clamp_u8(float v) {
+  int iv = static_cast<int>(std::lround(v));
+  if (iv < 0) return 0;
+  if (iv > 255) return 255;
+  return static_cast<uint8_t>(iv);
+}
+
+inline void jpeg_idct_8x8(const int32_t coeff[64], uint8_t out[64]) {
+  static float cos_tbl[8][8];
+  static bool init = false;
+  if (!init) {
+    constexpr double kPi = 3.14159265358979323846;
+    for (int x = 0; x < 8; ++x) {
+      for (int u = 0; u < 8; ++u) {
+        double cu = (u == 0) ? 0.7071067811865475 : 1.0;
+        cos_tbl[x][u] = static_cast<float>(0.5 * cu * std::cos((2.0 * x + 1.0) * u * kPi / 16.0));
+      }
+    }
+    init = true;
+  }
+  float tmp[64];
+  for (int y = 0; y < 8; ++y) {
+    for (int x = 0; x < 8; ++x) {
+      float sum = 0.0f;
+      for (int u = 0; u < 8; ++u) {
+        sum += static_cast<float>(coeff[y * 8 + u]) * cos_tbl[x][u];
+      }
+      tmp[y * 8 + x] = sum;
+    }
+  }
+  for (int x = 0; x < 8; ++x) {
+    for (int y = 0; y < 8; ++y) {
+      float sum = 0.0f;
+      for (int v = 0; v < 8; ++v) {
+        sum += tmp[v * 8 + x] * cos_tbl[y][v];
+      }
+      out[y * 8 + x] = jpeg_clamp_u8(sum + 128.0f);
+    }
+  }
+}
+
+} // namespace detail
+
+// Zero-dependency Baseline DCT JPEG (SOF0/SOF1) decoder (YCbCr 4:4:4/4:2:2/4:2:0 & Grayscale)
+inline bool parse_jpeg_bytes(const uint8_t* data, size_t len, ImageRGB& out, std::string& err) {
+  if (len < 4 || data[0] != 0xFF || data[1] != 0xD8) {
+    err = "Invalid JPEG magic";
+    return false;
+  }
+  auto rd16 = [&](size_t off) -> uint16_t {
+    return static_cast<uint16_t>((static_cast<uint16_t>(data[off]) << 8) | data[off + 1]);
+  };
+
+  uint16_t qtables[4][64] = {};
+  bool qvalid[4] = {};
+  detail::JpegHuff dc_huff[4], ac_huff[4];
+  uint16_t restart_interval = 0;
+
+  struct Comp {
+    uint8_t id = 0;
+    uint8_t hs = 1;
+    uint8_t vs = 1;
+    uint8_t qt = 0;
+    uint8_t dc = 0;
+    uint8_t ac = 0;
+    int32_t dc_pred = 0;
+  };
+  Comp comps[3];
+  int ncomp = 0;
+  uint32_t width = 0, height = 0;
+  uint8_t max_h = 1, max_v = 1;
+  bool has_sof = false;
+
+  size_t pos = 2;
+  while (pos + 1 < len) {
+    if (data[pos] != 0xFF) { ++pos; continue; }
+    while (pos < len && data[pos] == 0xFF) ++pos;
+    if (pos >= len) break;
+    uint8_t marker = data[pos++];
+    if (marker == 0xD9) break; // EOI
+    if (marker == 0x00 || (marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) continue;
+    if (pos + 2 > len) { err = "Truncated JPEG marker"; return false; }
+    uint16_t mlen = rd16(pos);
+    if (mlen < 2 || pos + mlen > len) { err = "Invalid JPEG marker length"; return false; }
+    const uint8_t* mdata = data + pos + 2;
+    size_t dlen = mlen - 2;
+    pos += mlen;
+
+    if (marker == 0xDB) { // DQT
+      size_t p = 0;
+      while (p < dlen) {
+        uint8_t pq = (mdata[p] >> 4) & 0xF;
+        uint8_t tq = mdata[p] & 0xF;
+        ++p;
+        if (tq >= 4 || (pq != 0 && pq != 1)) { err = "Invalid JPEG DQT"; return false; }
+        size_t qbytes = (pq == 0) ? 64 : 128;
+        if (p + qbytes > dlen) { err = "Truncated JPEG DQT"; return false; }
+        for (int i = 0; i < 64; ++i) {
+          qtables[tq][i] = (pq == 0) ? mdata[p + i] : static_cast<uint16_t>((static_cast<uint16_t>(mdata[p + 2 * i]) << 8) | mdata[p + 2 * i + 1]);
+        }
+        qvalid[tq] = true;
+        p += qbytes;
+      }
+    } else if (marker == 0xC4) { // DHT
+      size_t p = 0;
+      while (p < dlen) {
+        if (p + 17 > dlen) { err = "Truncated JPEG DHT"; return false; }
+        uint8_t tc = (mdata[p] >> 4) & 0xF;
+        uint8_t th = mdata[p] & 0xF;
+        ++p;
+        if (tc > 1 || th >= 4) { err = "Invalid JPEG DHT id"; return false; }
+        uint8_t counts[16];
+        size_t total = 0;
+        for (int i = 0; i < 16; ++i) { counts[i] = mdata[p++]; total += counts[i]; }
+        if (p + total > dlen) { err = "Truncated JPEG DHT symbols"; return false; }
+        bool ok = (tc == 0) ? dc_huff[th].build(counts, mdata + p, total)
+                            : ac_huff[th].build(counts, mdata + p, total);
+        if (!ok) { err = "Failed building JPEG Huffman table"; return false; }
+        p += total;
+      }
+    } else if (marker == 0xDD) { // DRI
+      if (dlen < 2) { err = "Invalid JPEG DRI"; return false; }
+      restart_interval = static_cast<uint16_t>((static_cast<uint16_t>(mdata[0]) << 8) | mdata[1]);
+    } else if (marker == 0xC0 || marker == 0xC1) { // SOF0 / SOF1
+      if (dlen < 6) { err = "Truncated JPEG SOF"; return false; }
+      uint8_t prec = mdata[0];
+      height = (static_cast<uint32_t>(mdata[1]) << 8) | mdata[2];
+      width = (static_cast<uint32_t>(mdata[3]) << 8) | mdata[4];
+      ncomp = mdata[5];
+      if (prec != 8 || width == 0 || height == 0 || (ncomp != 1 && ncomp != 3)) {
+        err = "Unsupported JPEG precision/components (only 8-bit Grayscale or YCbCr supported)";
+        return false;
+      }
+      if (dlen < static_cast<size_t>(6 + ncomp * 3)) { err = "Truncated JPEG SOF components"; return false; }
+      max_h = 1; max_v = 1;
+      for (int c = 0; c < ncomp; ++c) {
+        comps[c].id = mdata[6 + c * 3];
+        comps[c].hs = (mdata[6 + c * 3 + 1] >> 4) & 0xF;
+        comps[c].vs = mdata[6 + c * 3 + 1] & 0xF;
+        comps[c].qt = mdata[6 + c * 3 + 2];
+        if (comps[c].hs == 0 || comps[c].hs > 2 || comps[c].vs == 0 || comps[c].vs > 2 || comps[c].qt >= 4) {
+          err = "Unsupported JPEG sampling factor or DQT id";
+          return false;
+        }
+        if (comps[c].hs > max_h) max_h = comps[c].hs;
+        if (comps[c].vs > max_v) max_v = comps[c].vs;
+      }
+      has_sof = true;
+    } else if (marker == 0xC2) {
+      err = "Progressive JPEG (SOF2) is not supported by zero-dependency decoder; use Baseline JPEG or PNG";
+      return false;
+    } else if (marker == 0xDA) { // SOS
+      if (!has_sof) { err = "JPEG SOS before SOF"; return false; }
+      if (dlen < 1) { err = "Truncated JPEG SOS"; return false; }
+      int ns = mdata[0];
+      if (ns != ncomp || dlen < static_cast<size_t>(1 + ns * 2 + 3)) {
+        err = "Unsupported JPEG multi-scan SOS";
+        return false;
+      }
+      for (int i = 0; i < ns; ++i) {
+        uint8_t cid = mdata[1 + i * 2];
+        uint8_t td = (mdata[1 + i * 2 + 1] >> 4) & 0xF;
+        uint8_t ta = mdata[1 + i * 2 + 1] & 0xF;
+        if (td >= 4 || ta >= 4) { err = "Invalid JPEG SOS table id"; return false; }
+        bool found = false;
+        for (int c = 0; c < ncomp; ++c) {
+          if (comps[c].id == cid) { comps[c].dc = td; comps[c].ac = ta; found = true; break; }
+        }
+        if (!found) { err = "Unknown JPEG component in SOS"; return false; }
+      }
+      for (int c = 0; c < ncomp; ++c) {
+        if (!qvalid[comps[c].qt] || !dc_huff[comps[c].dc].valid || !ac_huff[comps[c].ac].valid) {
+          err = "Missing JPEG DQT/DHT table for component";
+          return false;
+        }
+        comps[c].dc_pred = 0;
+      }
+
+      const uint32_t mcu_w = static_cast<uint32_t>(max_h) * 8;
+      const uint32_t mcu_h = static_cast<uint32_t>(max_v) * 8;
+      const uint32_t mcus_x = (width + mcu_w - 1) / mcu_w;
+      const uint32_t mcus_y = (height + mcu_h - 1) / mcu_h;
+
+      out.width = width;
+      out.height = height;
+      out.rgb.assign(static_cast<size_t>(width) * height * 3, 0);
+
+      detail::JpegBits br;
+      br.data = data;
+      br.len = len;
+      br.pos = pos;
+
+      uint32_t mcu_count = 0;
+      uint8_t mcu_planes[3][16 * 16]; // max 2x2 blocks per component
+
+      for (uint32_t my = 0; my < mcus_y; ++my) {
+        for (uint32_t mx = 0; mx < mcus_x; ++mx) {
+          if (restart_interval > 0 && mcu_count > 0 && (mcu_count % restart_interval) == 0) {
+            br.reset_bits();
+            br.eof = false;
+            // Advance to RST0..RST7 marker
+            while (br.pos + 1 < br.len) {
+              if (br.data[br.pos] == 0xFF && br.data[br.pos + 1] >= 0xD0 && br.data[br.pos + 1] <= 0xD7) {
+                br.pos += 2;
+                break;
+              }
+              ++br.pos;
+            }
+            for (int c = 0; c < ncomp; ++c) comps[c].dc_pred = 0;
+          }
+
+          for (int c = 0; c < ncomp; ++c) {
+            const int cw = comps[c].hs * 8;
+            for (int by = 0; by < comps[c].vs; ++by) {
+              for (int bx = 0; bx < comps[c].hs; ++bx) {
+                int32_t coeff[64] = {};
+                uint8_t s = 0;
+                if (!br.decode_huff(dc_huff[comps[c].dc], s)) { err = "JPEG DC decode error"; return false; }
+                int32_t diff = 0;
+                if (s > 0) {
+                  if (s > 15 || !br.get_bits(s, diff)) { err = "JPEG DC bits error"; return false; }
+                  diff = detail::JpegBits::extend_sign(diff, s);
+                }
+                comps[c].dc_pred += diff;
+                coeff[0] = comps[c].dc_pred * static_cast<int32_t>(qtables[comps[c].qt][0]);
+
+                int k = 1;
+                while (k < 64) {
+                  uint8_t rs = 0;
+                  if (!br.decode_huff(ac_huff[comps[c].ac], rs)) { err = "JPEG AC decode error"; return false; }
+                  if (rs == 0x00) break; // EOB
+                  int run = (rs >> 4) & 0xF;
+                  int sz = rs & 0xF;
+                  if (rs == 0xF0) { k += 16; continue; } // ZRL
+                  k += run;
+                  if (k >= 64) { err = "JPEG AC run overflow"; return false; }
+                  int32_t acv = 0;
+                  if (sz > 0) {
+                    if (sz > 15 || !br.get_bits(sz, acv)) { err = "JPEG AC bits error"; return false; }
+                    acv = detail::JpegBits::extend_sign(acv, sz);
+                  }
+                  coeff[detail::kJpegZigZag[k]] = acv * static_cast<int32_t>(qtables[comps[c].qt][k]);
+                  ++k;
+                }
+
+                uint8_t blk[64];
+                detail::jpeg_idct_8x8(coeff, blk);
+                for (int y = 0; y < 8; ++y) {
+                  std::memcpy(mcu_planes[c] + (by * 8 + y) * cw + bx * 8, blk + y * 8, 8);
+                }
+              }
+            }
+          }
+
+          // Write MCU pixels to RGB output
+          for (uint32_t py = 0; py < mcu_h; ++py) {
+            uint32_t iy = my * mcu_h + py;
+            if (iy >= height) break;
+            for (uint32_t px = 0; px < mcu_w; ++px) {
+              uint32_t ix = mx * mcu_w + px;
+              if (ix >= width) break;
+              size_t oidx = (static_cast<size_t>(iy) * width + ix) * 3;
+              if (ncomp == 1) {
+                uint8_t yv = mcu_planes[0][py * (comps[0].hs * 8) + px];
+                out.rgb[oidx] = yv;
+                out.rgb[oidx + 1] = yv;
+                out.rgb[oidx + 2] = yv;
+              } else {
+                uint32_t y_x = (px * comps[0].hs) / max_h;
+                uint32_t y_y = (py * comps[0].vs) / max_v;
+                uint32_t cb_x = (px * comps[1].hs) / max_h;
+                uint32_t cb_y = (py * comps[1].vs) / max_v;
+                uint32_t cr_x = (px * comps[2].hs) / max_h;
+                uint32_t cr_y = (py * comps[2].vs) / max_v;
+                float Y  = static_cast<float>(mcu_planes[0][y_y  * (comps[0].hs * 8) + y_x]);
+                float Cb = static_cast<float>(mcu_planes[1][cb_y * (comps[1].hs * 8) + cb_x]) - 128.0f;
+                float Cr = static_cast<float>(mcu_planes[2][cr_y * (comps[2].hs * 8) + cr_x]) - 128.0f;
+                out.rgb[oidx + 0] = detail::jpeg_clamp_u8(Y + 1.402f * Cr);
+                out.rgb[oidx + 1] = detail::jpeg_clamp_u8(Y - 0.344136f * Cb - 0.714136f * Cr);
+                out.rgb[oidx + 2] = detail::jpeg_clamp_u8(Y + 1.772f * Cb);
+              }
+            }
+          }
+          ++mcu_count;
+        }
+      }
+      return true;
+    }
+  }
+  err = "JPEG missing SOS scan data";
+  return false;
+}
+
+// Qwen2.5-VL / Pixtral aspect-ratio preserving smart resize aligned to factor (patch_size * spatial_merge)
+inline void smart_resize_dims(uint32_t src_w, uint32_t src_h, uint32_t factor,
+                              uint32_t min_pixels, uint32_t max_pixels,
+                              uint32_t& out_w, uint32_t& out_h) {
+  if (factor == 0) factor = 1;
+  if (src_w == 0) src_w = factor;
+  if (src_h == 0) src_h = factor;
+  auto round_f = [&](double v) -> uint32_t {
+    uint32_t r = static_cast<uint32_t>(std::llround(v / static_cast<double>(factor))) * factor;
+    return (r < factor) ? factor : r;
+  };
+  uint32_t w = round_f(static_cast<double>(src_w));
+  uint32_t h = round_f(static_cast<double>(src_h));
+  uint64_t area = static_cast<uint64_t>(w) * h;
+  if (max_pixels > 0 && area > max_pixels) {
+    double beta = std::sqrt((static_cast<double>(src_w) * src_h) / static_cast<double>(max_pixels));
+    w = static_cast<uint32_t>(std::floor(static_cast<double>(src_w) / (beta * factor))) * factor;
+    h = static_cast<uint32_t>(std::floor(static_cast<double>(src_h) / (beta * factor))) * factor;
+    if (w < factor) w = factor;
+    if (h < factor) h = factor;
+  } else if (min_pixels > 0 && area < min_pixels) {
+    double beta = std::sqrt(static_cast<double>(min_pixels) / (static_cast<double>(src_w) * src_h));
+    w = static_cast<uint32_t>(std::ceil(static_cast<double>(src_w) * beta / factor)) * factor;
+    h = static_cast<uint32_t>(std::ceil(static_cast<double>(src_h) * beta / factor)) * factor;
+    if (w < factor) w = factor;
+    if (h < factor) h = factor;
+  }
+  out_w = w;
+  out_h = h;
+}
+
 inline bool load_image_from_memory(const uint8_t* data, size_t len, ImageRGB& out, std::string& err) {
+  if (len >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
+    return parse_jpeg_bytes(data, len, out, err);
+  }
   if (len >= 8 && data[0] == 137 && data[1] == 80 && data[2] == 78 && data[3] == 71) {
     return parse_png_bytes(data, len, out, err);
   }

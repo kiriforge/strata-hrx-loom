@@ -1294,6 +1294,124 @@ def _ppm_to_png_rgba(ppm_bytes: bytes) -> bytes:
     idat = _zlib.compress(bytes(raw), 9)
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
+
+def _ppm_to_jpeg(ppm_bytes: bytes) -> bytes:
+    """Pure stdlib+numpy Baseline 4:4:4 Q=100 (all-1 DQT) JPEG encoder for zero-dep verification."""
+    nl1 = ppm_bytes.index(b"\n")
+    nl2 = ppm_bytes.index(b"\n", nl1 + 1)
+    nl3 = ppm_bytes.index(b"\n", nl2 + 1)
+    w, h = map(int, ppm_bytes[nl1 + 1 : nl2].decode("ascii").split())
+    rgb = np.frombuffer(ppm_bytes[nl3 + 1 :], dtype=np.uint8).reshape(h, w, 3).astype(np.float64)
+    # Pad to multiples of 8
+    pw, ph = (w + 7) & ~7, (h + 7) & ~7
+    if pw != w or ph != h:
+        rgb = np.pad(rgb, ((0, ph - h), (0, pw - w), (0, 0)), mode="edge")
+    # RGB -> YCbCr (BT.601, level-shifted by -128)
+    R, G, B = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    Y  =  0.299 * R + 0.587 * G + 0.114 * B - 128.0
+    Cb = -0.168736 * R - 0.331264 * G + 0.5 * B
+    Cr =  0.5 * R - 0.418688 * G - 0.081312 * B
+    # 8x8 forward DCT basis
+    idx = np.arange(8, dtype=np.float64)
+    dct_m = np.cos((2.0 * idx[None, :] + 1.0) * idx[:, None] * np.pi / 16.0) * 0.5
+    dct_m[0, :] *= np.sqrt(0.5)
+    zz = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
+    # Standard Annex K Luminance DC & AC Huffman tables (reused for all 3 components)
+    dc_bits = bytes([0,1,5,1,1,1,1,1,1,0,0,0,0,0,0,0])
+    dc_vals = bytes([0,1,2,3,4,5,6,7,8,9,10,11])
+    ac_bits = bytes([0,2,1,3,3,2,4,3,5,5,4,4,0,0,1,125])
+    ac_vals = bytes([
+        0x01,0x02,0x03,0x00,0x04,0x11,0x05,0x12,0x21,0x31,0x41,0x06,0x13,0x51,0x61,0x07,
+        0x22,0x71,0x14,0x32,0x81,0x91,0xa1,0x08,0x23,0x42,0xb1,0xc1,0x15,0x52,0xd1,0xf0,
+        0x24,0x33,0x62,0x72,0x82,0x09,0x0a,0x16,0x17,0x18,0x19,0x1a,0x25,0x26,0x27,0x28,
+        0x29,0x2a,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,0x49,
+        0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,0x69,
+        0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x83,0x84,0x85,0x86,0x87,0x88,0x89,
+        0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,
+        0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,
+        0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xe1,0xe2,
+        0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+        0xf9,0xfa
+    ])
+    def _build_enc(bits, vals):
+        tbl = {}
+        code, k = 0, 0
+        for bl in range(1, 17):
+            for _ in range(bits[bl - 1]):
+                tbl[vals[k]] = (code, bl)
+                code += 1
+                k += 1
+            code <<= 1
+        return tbl
+    dc_enc = _build_enc(dc_bits, dc_vals)
+    ac_enc = _build_enc(ac_bits, ac_vals)
+    scan = bytearray()
+    bbuf, bcnt = 0, 0
+    def _put(val, nbits):
+        nonlocal bbuf, bcnt
+        for i in range(nbits - 1, -1, -1):
+            bbuf = (bbuf << 1) | ((val >> i) & 1)
+            bcnt += 1
+            if bcnt == 8:
+                scan.append(bbuf)
+                if bbuf == 0xFF:
+                    scan.append(0x00)
+                bbuf, bcnt = 0, 0
+    def _vli(v):
+        if v == 0:
+            return 0, 0
+        av = abs(v)
+        sz = av.bit_length()
+        return sz, (v if v > 0 else v + (1 << sz) - 1)
+    planes = [Y, Cb, Cr]
+    dc_prev = [0, 0, 0]
+    for by in range(0, ph, 8):
+        for bx in range(0, pw, 8):
+            for c in range(3):
+                blk = planes[c][by : by + 8, bx : bx + 8]
+                coeff = np.rint(dct_m @ blk @ dct_m.T).astype(np.int32).reshape(64)
+                dc = int(coeff[0])
+                diff = dc - dc_prev[c]
+                dc_prev[c] = dc
+                sz, bits_v = _vli(diff)
+                hc, hl = dc_enc[sz]
+                _put(hc, hl)
+                if sz > 0:
+                    _put(bits_v, sz)
+                zrun = 0
+                for k in range(1, 64):
+                    v = int(coeff[zz[k]])
+                    if v == 0:
+                        zrun += 1
+                    else:
+                        while zrun >= 16:
+                            hc, hl = ac_enc[0xF0]
+                            _put(hc, hl)
+                            zrun -= 16
+                        sz, bits_v = _vli(v)
+                        hc, hl = ac_enc[(zrun << 4) | sz]
+                        _put(hc, hl)
+                        _put(bits_v, sz)
+                        zrun = 0
+                if zrun > 0:
+                    hc, hl = ac_enc[0x00]
+                    _put(hc, hl)
+    if bcnt > 0:
+        _put((1 << (8 - bcnt)) - 1, 8 - bcnt)
+    out = bytearray(b"\xFF\xD8")
+    # DQT (id=0, all-1s)
+    out += b"\xFF\xDB" + struct.pack(">HB", 67, 0) + bytes([1] * 64)
+    # SOF0 (8-bit, 3 comp, 4:4:4)
+    out += b"\xFF\xC0" + struct.pack(">HBHHB", 17, 8, h, w, 3)
+    out += bytes([1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0])
+    # DHT DC0 & AC0
+    out += b"\xFF\xC4" + struct.pack(">HB", 3 + 16 + len(dc_vals), 0x00) + dc_bits + dc_vals
+    out += b"\xFF\xC4" + struct.pack(">HB", 3 + 16 + len(ac_vals), 0x10) + ac_bits + ac_vals
+    # SOS
+    out += b"\xFF\xDA" + struct.pack(">HB", 12, 3) + bytes([1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0])
+    out += scan + b"\xFF\xD9"
+    return bytes(out)
+
 ALL_MODELS = [
     ("synth_q40_iq4nl_q3k", 175),
     ("synth_mistral3_yarn", 112),
@@ -1366,6 +1484,13 @@ def main() -> int:
                     with open(ip, "wb") as imgf:
                         imgf.write(png_bytes)
                     image_paths.append(ip)
+                elif is_rope2d and idx == 0:
+                    # Phase 12: verify native Baseline JPEG decoding end-to-end against FP32 reference
+                    jpg_bytes = _ppm_to_jpeg(pb)
+                    ip = os.path.join(work_dir, f"{mname}_img{idx}.jpg")
+                    with open(ip, "wb") as imgf:
+                        imgf.write(jpg_bytes)
+                    image_paths.append(ip)
                 else:
                     ip = os.path.join(work_dir, f"{mname}_img{idx}.ppm")
                     with open(ip, "wb") as imgf:
@@ -1373,7 +1498,11 @@ def main() -> int:
                     image_paths.append(ip)
                 if is_siglip2:
                     import base64 as _b64
-                    png_b64_uris.append("data:image/png;base64," + _b64.b64encode(_ppm_to_png_rgba(pb)).decode("ascii"))
+                    if idx == 1:
+                        # Phase 12: verify data:image/jpeg;base64,... URI live in serve-stdio cache test
+                        png_b64_uris.append("data:image/jpeg;base64," + _b64.b64encode(_ppm_to_jpeg(pb)).decode("ascii"))
+                    else:
+                        png_b64_uris.append("data:image/png;base64," + _b64.b64encode(_ppm_to_png_rgba(pb)).decode("ascii"))
             fsize_kb = (os.path.getsize(gguf_path) + os.path.getsize(mmproj_path)) / 1024.0
             ref_steps, ref_ids = run_fp32_reference(cfg, weights, prompt_ids, n_decode_steps=1, vision_embeds=ref_vis_emb)
         else:

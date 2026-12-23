@@ -5976,7 +5976,7 @@ int main(int argc, char** argv) {
           "  --json-out <file.json>  Save structured metrics & token IDs for verify_gate.py\n"
           "  --dump-logits <file>    Dump raw FP32 logits (prefill + decode steps) for synthetic GPU verification\n"
           "  --mmproj <file.gguf>    Multimodal vision projector GGUF (Zero-VRAM-Steal AMD streaming ViT, 0 B permanent VRAM)\n"
-          "  --image <file|data-uri> Input image (PNG/PPM/BMP/RGB or data:...;base64,); repeatable for multi-image\n"
+          "  --image <file|data-uri> Input image (JPEG/PNG/PPM/BMP/RGB or data:...;base64,); repeatable for multi-image\n"
           "  --dump-vision-embd <f>  Dump encoded FP32 vision embeddings [n_tok, dim] to binary file\n"
           "  --version               Print version and exit\n"
           "Env toggles: STRATA_HRX_KERNEL_DIR STRATA_HRX_LOOM_BIN_DIR STRATA_HRX_BARRIER_SCOPE=1 STRATA_HRX_BARRIER_MODE=2 STRATA_HRX_MMAP=1 STRATA_HRX_PROFILE=1 STRATA_HRX_PROFILE_T4=1\n");
