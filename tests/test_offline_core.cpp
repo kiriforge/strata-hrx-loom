@@ -4,12 +4,14 @@
 #include "../speculative_gate.hpp"
 #include "../dense_transformer.hpp"
 #include "../dflash_drafter.hpp"
+#include "../kv_prefix_cache.hpp"
 #include "../suffix_drafter.hpp"
 #include "../repack_r4.hpp"
 
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
@@ -791,6 +793,200 @@ static void test_dflash_suffix_and_repack_r4() {
   std::printf("[PASS] test_dflash_suffix_and_repack_r4\n");
 }
 
+static void test_kv_prefix_cache_and_fp8() {
+  using namespace strata::cache;
+  namespace fs = std::filesystem;
+
+  // 1) Multi-slot LRU eviction + longest prefix match
+  PrefixFingerprint env{};
+  init_fingerprint_magic(env);
+  env.model_size_bytes = 123456789ULL;
+  env.model_name_hash = fnv64_str("test.gguf");
+  env.arch_hash = fnv64_str("gemma3");
+  env.n_layer = 4;
+  env.n_kv = 2;
+  env.head_dim = 128;
+  env.kv_type = 2;
+  env.max_seq = 4096;
+  env.layer_caps_hash = 0xCAFEBABE12345678ULL;
+
+  KvPrefixCache cache;
+  cache.configure(/*max_slots=*/2, "", env);
+  std::vector<int32_t> tA = {1, 2, 3};
+  std::vector<int32_t> tB = {10, 20, 30};
+  std::vector<int32_t> tC = {1, 2, 3, 4, 5};
+  cache.store_slot(tA, "A", std::vector<uint8_t>(16, 0xAA), false);
+  cache.store_slot(tB, "B", std::vector<uint8_t>(16, 0xBB), false);
+  assert(cache.slot_count() == 2);
+
+  // Access A to refresh its LRU timestamp; then storing C must evict B, keeping A and C.
+  int sidx = -1;
+  bool dhit = false;
+  const PrefixSlot* hA = cache.find_longest_prefix({1, 2, 3, 99}, sidx, dhit);
+  assert(hA && !dhit && hA->token_ids == tA && sidx == 0);
+  cache.store_slot(tC, "C", std::vector<uint8_t>(24, 0xCC), false);
+  assert(cache.slot_count() == 2);
+  // B was evicted
+  assert(cache.find_longest_prefix({10, 20, 30, 40}, sidx, dhit) == nullptr);
+  // Longest match among A([1,2,3]) and C([1,2,3,4,5]) for query [1,2,3,4,5,6] must be C
+  const PrefixSlot* hC = cache.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit);
+  assert(hC && !dhit && hC->token_ids == tC);
+  // Exact-equal query [1,2,3,4,5] cannot reuse C (needs >=1 suffix token), falls back to A
+  const PrefixSlot* hExact = cache.find_longest_prefix({1, 2, 3, 4, 5}, sidx, dhit);
+  assert(hExact && !dhit && hExact->token_ids == tA);
+
+  // 2) Atomic disk persistence round-trip + fingerprint mismatch + corruption rejection
+  fs::path tmp_dir = fs::temp_directory_path() / "hrx_kv_prefix_cache_test_tmp";
+  std::error_code ec;
+  fs::remove_all(tmp_dir, ec);
+  {
+    KvPrefixCache writer;
+    writer.configure(2, tmp_dir.string(), env);
+    std::vector<uint8_t> blob = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    assert(writer.store_slot(tC, "C", std::move(blob), /*persist_to_disk=*/true) >= 0);
+  }
+  {
+    // Valid reload
+    KvPrefixCache reader;
+    reader.configure(2, tmp_dir.string(), env);
+    const PrefixSlot* h = reader.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit);
+    assert(h && dhit && h->from_disk && h->token_ids == tC && h->kv_blob.size() == 12);
+    assert(h->kv_blob[0] == 1 && h->kv_blob[11] == 12);
+    // Second query hits RAM (disk_hit == false)
+    const PrefixSlot* h2 = reader.find_longest_prefix({1, 2, 3, 4, 5, 7}, sidx, dhit);
+    assert(h2 && !dhit && h2->token_ids == tC);
+  }
+  {
+    // Fingerprint mismatch (different model_size_bytes / kv_type / layer_caps_hash) must reject
+    PrefixFingerprint bad_env = env;
+    bad_env.model_size_bytes += 1;
+    KvPrefixCache reader_bad1;
+    reader_bad1.configure(2, tmp_dir.string(), bad_env);
+    assert(reader_bad1.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit) == nullptr);
+
+    bad_env = env;
+    bad_env.kv_type = 1;
+    KvPrefixCache reader_bad2;
+    reader_bad2.configure(2, tmp_dir.string(), bad_env);
+    assert(reader_bad2.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit) == nullptr);
+
+    bad_env = env;
+    bad_env.layer_caps_hash ^= 1ULL;
+    KvPrefixCache reader_bad3;
+    reader_bad3.configure(2, tmp_dir.string(), bad_env);
+    assert(reader_bad3.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit) == nullptr);
+  }
+  {
+    // Corrupt 1 byte of blob -> FNV64 mismatch must reject
+    fs::path entry_path;
+    for (const auto& ent : fs::directory_iterator(tmp_dir, ec)) {
+      if (ent.path().extension() == ".hrxkv") { entry_path = ent.path(); break; }
+    }
+    assert(!entry_path.empty());
+    std::vector<uint8_t> raw;
+    {
+      std::ifstream ifs(entry_path, std::ios::binary);
+      raw.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    }
+    assert(raw.size() > sizeof(PrefixFingerprint) + 4);
+    raw.back() ^= 0x01u;
+    {
+      std::ofstream ofs(entry_path, std::ios::binary | std::ios::trunc);
+      ofs.write(reinterpret_cast<const char*>(raw.data()), (std::streamsize)raw.size());
+    }
+    KvPrefixCache reader_corrupt;
+    reader_corrupt.configure(2, tmp_dir.string(), env);
+    assert(reader_corrupt.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit) == nullptr);
+
+    // Truncated file must reject
+    {
+      std::ofstream ofs(entry_path, std::ios::binary | std::ios::trunc);
+      ofs.write(reinterpret_cast<const char*>(raw.data()), 16);
+    }
+    KvPrefixCache reader_trunc;
+    reader_trunc.configure(2, tmp_dir.string(), env);
+    assert(reader_trunc.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit) == nullptr);
+  }
+  fs::remove_all(tmp_dir, ec);
+
+  // 2b) LCP partial prefix reuse (RAM hit + disk reload + min_prefix threshold + overflow guard)
+  {
+    fs::path lcp_dir = fs::temp_directory_path() / "hrx_kv_prefix_lcp_test_tmp";
+    fs::remove_all(lcp_dir, ec);
+    std::vector<int32_t> sys_a(20);
+    for (int i = 0; i < 20; ++i) sys_a[i] = 100 + i;
+    std::vector<int32_t> p_q1 = sys_a;
+    p_q1.insert(p_q1.end(), {901, 902, 903, 904, 905});
+    std::vector<int32_t> p_q3 = sys_a;
+    p_q3.insert(p_q3.end(), {801, 802, 803, 804, 805, 806});
+    std::vector<int32_t> p_short = {100, 101, 102, 103, 777};
+
+    {
+      KvPrefixCache lcp_cache;
+      lcp_cache.configure(4, lcp_dir.string(), env);
+      assert(lcp_cache.store_slot(p_q1, "sys_a+Q1", std::vector<uint8_t>(200, 0x5A), true) == 0);
+      size_t lcp_len = 0;
+      const PrefixSlot* h_ram = lcp_cache.find_longest_common_prefix(p_q3, sidx, lcp_len, dhit, 16);
+      assert(h_ram && !dhit && sidx == 0 && lcp_len == 20 && h_ram->token_ids == p_q1);
+      // Below min_prefix_tokens (4 < 16) must miss
+      assert(lcp_cache.find_longest_common_prefix(p_short, sidx, lcp_len, dhit, 16) == nullptr);
+      // Identical prompt capped at pids.size() - 1
+      const PrefixSlot* h_same = lcp_cache.find_longest_common_prefix(p_q1, sidx, lcp_len, dhit, 16);
+      assert(h_same && !dhit && lcp_len == p_q1.size() - 1);
+    }
+    {
+      KvPrefixCache lcp_reader;
+      lcp_reader.configure(4, lcp_dir.string(), env);
+      size_t lcp_len = 0;
+      const PrefixSlot* h_disk = lcp_reader.find_longest_common_prefix(p_q3, sidx, lcp_len, dhit, 16);
+      assert(h_disk && dhit && h_disk->from_disk && lcp_len == 20 && h_disk->token_ids == p_q1);
+      assert(h_disk->kv_blob.size() == 200 && h_disk->kv_blob[0] == 0x5A);
+    }
+    {
+      // Truncated file with wrapped uint64_t blob_bytes must reject safely
+      fs::path entry_path;
+      for (const auto& ent : fs::directory_iterator(lcp_dir, ec)) {
+        if (ent.path().extension() == ".hrxkv") { entry_path = ent.path(); break; }
+      }
+      assert(!entry_path.empty());
+      std::vector<uint8_t> raw;
+      {
+        std::ifstream ifs(entry_path, std::ios::binary);
+        raw.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+      }
+      raw.resize(sizeof(PrefixFingerprint) + 8);
+      PrefixFingerprint fp{};
+      std::memcpy(&fp, raw.data(), sizeof(fp));
+      uint64_t tok_bytes = (uint64_t)fp.valid_tokens * sizeof(int32_t);
+      fp.blob_bytes = (uint64_t)raw.size() - (sizeof(PrefixFingerprint) + tok_bytes);
+      std::memcpy(raw.data(), &fp, sizeof(fp));
+      {
+        std::ofstream ofs(entry_path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(raw.data()), (std::streamsize)raw.size());
+      }
+      KvPrefixCache lcp_ovf;
+      lcp_ovf.configure(4, lcp_dir.string(), env);
+      size_t lcp_len = 0;
+      assert(lcp_ovf.find_longest_common_prefix(p_q3, sidx, lcp_len, dhit, 16) == nullptr);
+    }
+    fs::remove_all(lcp_dir, ec);
+  }
+
+  // 3) Round 10 FP8 WMMA selector boundary checks
+  using E = strata::dt::DenseTransformerEngine;
+  assert(E::is_wmma_fp8_ok(12, 6656, 19968, 512));
+  assert(E::is_wmma_fp8_ok(21, 6656, 19968, 128));
+  assert(E::is_wmma_fp8_ok(18, 6656, 6656, 512));
+  assert(!E::is_wmma_fp8_ok(12, 6656, 19968, 16));   // M=16 verify stays FP16
+  assert(!E::is_wmma_fp8_ok(12, 6656, 19968, 64));   // M<128 rejected
+  assert(!E::is_wmma_fp8_ok(14, 6656, 19968, 512));  // Q6_K unsupported
+  assert(!E::is_wmma_fp8_ok(22, 6656, 19968, 512));  // IQ2_S unsupported
+  assert(!E::is_wmma_fp8_ok(8, 6656, 19968, 512));   // Q8_0 unsupported
+  assert(!E::is_wmma_fp8_ok(12, 640, 19968, 512));   // cols % 256 != 0
+  assert(!E::is_wmma_fp8_ok(12, 6656, 32, 512));     // rows < 64
+  std::printf("[PASS] test_kv_prefix_cache_and_fp8\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -804,6 +1000,7 @@ int main() {
   test_kv_cache_helpers();
   test_dflash2_selector_and_accept();
   test_dflash_suffix_and_repack_r4();
+  test_kv_prefix_cache_and_fp8();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

@@ -9,6 +9,7 @@
 
 #include "hrx_hal_runtime.h"
 #include "ggml_quant_tables_all.h"
+#include "kv_prefix_cache.hpp"
 #include "repack_r4.hpp"
 
 #include <algorithm>
@@ -1041,6 +1042,7 @@ struct DenseTransformerEngine {
   // v1.2 Batch Prefill lazy buffers & command buffers
   bool pf_initialized = false;
   bool pf_use_i8 = false;
+  bool pf_use_fp8 = false;
   int pf_max_m = 0;
   hrx_hal_buffer_t* pf_x = nullptr;
   hrx_hal_buffer_t* pf_xn = nullptr;
@@ -1058,6 +1060,11 @@ struct DenseTransformerEngine {
   hrx_hal_buffer_t* pf_x_f16 = nullptr;
   hrx_hal_buffer_t* pf_qdim_f16 = nullptr;
   hrx_hal_buffer_t* pf_ff_f16 = nullptr;
+  hrx_hal_buffer_t* pf_x_f8 = nullptr;
+  hrx_hal_buffer_t* pf_qdim_f8 = nullptr;
+  hrx_hal_buffer_t* pf_ff_f8 = nullptr;
+  hrx_hal_buffer_t* pf_x_scale = nullptr;
+  hrx_hal_buffer_t* pf_x_sum32 = nullptr;
   hrx_hal_buffer_t* pf_meta = nullptr;
   hrx_hal_cmdbuf_t* pf_full_cmd = nullptr;
   std::vector<DispatchItem> pf_full_items;
@@ -2096,6 +2103,96 @@ struct DenseTransformerEngine {
     hrx_hal_buffer_upload(rt, b_pos, &z, sizeof(z), err, sizeof(err));
   }
 
+  uint64_t compute_layer_caps_hash() const noexcept {
+    return strata::cache::fnv64_int_vec(layer_kv_cap);
+  }
+
+  // Minimum KV capacity across all layers (equals swa_window when SWA layers exist, else max_seq).
+  // Any prefix with valid_tokens <= min_layer_kv_cap() is guaranteed free of SWA ring wrap-around.
+  uint32_t min_layer_kv_cap() const noexcept {
+    if (layer_kv_cap.empty()) return 0u;
+    int mn = layer_kv_cap[0];
+    for (int cap : layer_kv_cap) {
+      if (cap < mn) mn = cap;
+    }
+    return (mn > 0) ? (uint32_t)mn : 0u;
+  }
+
+  size_t kv_prefix_bytes(uint32_t valid_tokens) const noexcept {
+    if (valid_tokens == 0) return 0;
+    size_t row_b = kv_row_bytes(kv_type, cfg.kv_dim);
+    if (row_b == 0) return 0;
+    return (size_t)cfg.n_layer * 2ULL * (size_t)valid_tokens * row_b;
+  }
+
+  // Export KV cache rows [0, valid_tokens) across all layers into a contiguous blob.
+  // Returns false safely if valid_tokens==0 or any layer is a wrapped SWA ring (cap < valid_tokens).
+  bool export_kv_prefix(std::vector<uint8_t>& out, uint32_t valid_tokens) const {
+    if (valid_tokens == 0 || layers.size() != cfg.n_layer || layer_kv_cap.size() != cfg.n_layer) return false;
+    size_t row_b = kv_row_bytes(kv_type, cfg.kv_dim);
+    if (row_b == 0) return false;
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      if (layer_kv_cap[l] < (int)valid_tokens) return false;
+      if (!layers[l].kcache || !layers[l].vcache) return false;
+    }
+    size_t half_b = (size_t)valid_tokens * row_b;
+    size_t total_b = (size_t)cfg.n_layer * 2ULL * half_b;
+    out.resize(total_b);
+    char err[256] = {};
+    size_t off = 0;
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      if (hrx_hal_buffer_download(rt, layers[l].kcache, out.data() + off, half_b, err, sizeof(err)) != 0) {
+        out.clear();
+        return false;
+      }
+      off += half_b;
+      if (hrx_hal_buffer_download(rt, layers[l].vcache, out.data() + off, half_b, err, sizeof(err)) != 0) {
+        out.clear();
+        return false;
+      }
+      off += half_b;
+    }
+    return true;
+  }
+
+  // Restore KV cache rows [0, restore_tokens) across all layers from a blob that stores
+  // [0, stored_valid_tokens) per layer (supports LCP partial prefix reuse without format changes).
+  bool import_kv_prefix_partial(const std::vector<uint8_t>& in,
+                                uint32_t stored_valid_tokens,
+                                uint32_t restore_tokens) {
+    if (stored_valid_tokens == 0 || restore_tokens == 0 || restore_tokens > stored_valid_tokens) return false;
+    if (layers.size() != cfg.n_layer || layer_kv_cap.size() != cfg.n_layer) return false;
+    size_t row_b = kv_row_bytes(kv_type, cfg.kv_dim);
+    if (row_b == 0) return false;
+    size_t stored_half_b = (size_t)stored_valid_tokens * row_b;
+    size_t restore_half_b = (size_t)restore_tokens * row_b;
+    size_t total_b = (size_t)cfg.n_layer * 2ULL * stored_half_b;
+    if (in.size() != total_b) return false;
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      // Ensure the stored blob itself was captured without SWA ring wrap-around.
+      if (layer_kv_cap[l] < (int)stored_valid_tokens) return false;
+      if (!layers[l].kcache || !layers[l].vcache) return false;
+    }
+    char err[256] = {};
+    size_t off = 0;
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      if (hrx_hal_buffer_upload_slice(rt, layers[l].kcache, 0, in.data() + off, restore_half_b, err, sizeof(err)) != 0) {
+        return false;
+      }
+      off += stored_half_b;
+      if (hrx_hal_buffer_upload_slice(rt, layers[l].vcache, 0, in.data() + off, restore_half_b, err, sizeof(err)) != 0) {
+        return false;
+      }
+      off += stored_half_b;
+    }
+    return true;
+  }
+
+  // Restore KV cache rows [0, valid_tokens) across all layers from a previously exported blob.
+  bool import_kv_prefix(const std::vector<uint8_t>& in, uint32_t valid_tokens) {
+    return import_kv_prefix_partial(in, valid_tokens, valid_tokens);
+  }
+
   void read_embed_row_raw(int32_t tok, std::vector<float>& out, bool apply_unit_norm_and_scale) {
     out.resize(cfg.n_embd);
     const auto& ti = tmeta.at("token_embd.weight");
@@ -2686,10 +2783,16 @@ struct DenseTransformerEngine {
     hrx_hal_buffer_t* x_f16 = nullptr;
     hrx_hal_buffer_t* qdim_f16 = nullptr;
     hrx_hal_buffer_t* ff_f16 = nullptr;
+    hrx_hal_buffer_t* x_f8 = nullptr;
+    hrx_hal_buffer_t* qdim_f8 = nullptr;
+    hrx_hal_buffer_t* ff_f8 = nullptr;
+    hrx_hal_buffer_t* x_scale = nullptr;
+    hrx_hal_buffer_t* x_sum32 = nullptr;
     hrx_hal_buffer_t* meta = nullptr;
     int max_m = 0;
     bool force_dp4a = false;
     bool force_i8 = false;
+    bool force_fp8 = false;
     hrx_hal_buffer_t* df_feats_f16 = nullptr;
     const std::vector<hrx_hal_buffer_t*>* df_pack_meta = nullptr;
     bool allow_w1 = false;
@@ -2867,6 +2970,65 @@ struct DenseTransformerEngine {
       return std::string(e) == "1";
     }
     return false; // opt-in A/B toggle for INT8 WMMA prefill (~195 TOPS)
+  }
+
+  static bool use_pf_wmma_fp8() {
+    if (const char* e = std::getenv("STRATA_HRX_PF_WMMA_FP8")) {
+      return std::string(e) == "1";
+    }
+    return false; // opt-in A/B toggle for FP8 E4M3 WMMA prefill (RDNA4 gfx12)
+  }
+
+  static bool is_wmma_fp8_ok(uint32_t type, uint64_t cols, uint64_t rows, int m_cap) {
+    if (m_cap < 128 || rows < 64 || (cols % 256) != 0) return false;
+    return type == 12 || type == 21 || type == 18; // q4_k, iq3_s, iq3_xxs
+  }
+
+  void emit_wf_f16_to_f8(std::vector<DispatchItem>& list, uint32_t cols, int m_cap,
+                         hrx_hal_buffer_t* x_f16, hrx_hal_buffer_t* x_f8,
+                         hrx_hal_buffer_t* x_scale, hrx_hal_buffer_t* x_sum32,
+                         hrx_hal_buffer_t* meta_buf) {
+    std::ostringstream c;
+    c << "config.def @wf.rows = " << cols << " : index\n"
+      << "config.def @wf.cols = " << cols << " : index\n"
+      << "config.def @wf.bpr32 = " << std::max<uint32_t>(1, cols / 32) << " : index\n"
+      << "config.def @wf.bpr256 = " << std::max<uint32_t>(1, cols / 256) << " : index\n"
+      << "config.def @wf.max_m = " << m_cap << " : index\n"
+      << "config.def @wf.wg = 256 : index\n";
+    push(list, get_kernel("prefill_wmma_fp8_gfx12.loom", c.str(), "wf_f16_to_f8_batch"),
+         {x_f16, x_f8, x_scale, x_sum32, meta_buf});
+  }
+
+  void emit_pf_wmma_fp8_gemm(std::vector<DispatchItem>& list, const DenseTensorDesc& ti,
+                             hrx_hal_buffer_t* wb, hrx_hal_buffer_t* x_f8,
+                             hrx_hal_buffer_t* x_scale, hrx_hal_buffer_t* x_sum32,
+                             hrx_hal_buffer_t* y_f32, hrx_hal_buffer_t* meta_buf, int m_cap) {
+    uint64_t cols = ti.dims[0];
+    uint64_t rows = ti.dims[1];
+    uint64_t m_tiles128 = ((uint64_t)m_cap + 127) / 128;
+    uint64_t n_tiles128 = (rows + 127) / 128;
+    const char* suf = (m_cap >= 128 && rows >= 128 && (m_tiles128 * n_tiles128) >= 128)
+                          ? "_128x128"
+                          : "_64x64";
+    std::ostringstream c;
+    c << "config.def @wf.rows = " << rows << " : index\n"
+      << "config.def @wf.cols = " << cols << " : index\n"
+      << "config.def @wf.bpr32 = " << std::max<uint64_t>(1, cols / 32) << " : index\n"
+      << "config.def @wf.bpr256 = " << std::max<uint64_t>(1, cols / 256) << " : index\n"
+      << "config.def @wf.max_m = " << m_cap << " : index\n"
+      << "config.def @wf.wg = 256 : index\n";
+    if (ti.type == 12) {
+      push(list, get_kernel("prefill_wmma_fp8_gfx12.loom", c.str(), std::string("wmma_fp8_gemm_q4_k") + suf),
+           {wb, x_f8, x_scale, x_sum32, y_f32, meta_buf});
+    } else if (ti.type == 21) {
+      if (!b_iq3s_grid) b_iq3s_grid = upload_new_vram(kIq3sGridU32, sizeof(kIq3sGridU32));
+      push(list, get_kernel("prefill_wmma_fp8_gfx12.loom", c.str(), std::string("wmma_fp8_gemm_iq3_s") + suf),
+           {wb, b_iq3s_grid, x_f8, x_scale, y_f32, meta_buf});
+    } else if (ti.type == 18) {
+      if (!b_iq3xxs_grid) b_iq3xxs_grid = upload_new_vram(kIq3xxsGridU32, sizeof(kIq3xxsGridU32));
+      push(list, get_kernel("prefill_wmma_fp8_gfx12.loom", c.str(), std::string("wmma_fp8_gemm_iq3_xxs") + suf),
+           {wb, b_iq3xxs_grid, x_f8, x_scale, y_f32, meta_buf});
+    }
   }
 
   static bool allow_pf_i8_128x128() {
@@ -3270,9 +3432,12 @@ struct DenseTransformerEngine {
     s.attn_out = pf_attn_out; s.attn_gate = pf_attn_gate;
     s.proj_out = pf_proj_out; s.ff_gate = pf_ff_gate; s.ff_up = pf_ff_up;
     s.x_f16 = pf_x_f16; s.qdim_f16 = pf_qdim_f16; s.ff_f16 = pf_ff_f16;
+    s.x_f8 = pf_x_f8; s.qdim_f8 = pf_qdim_f8; s.ff_f8 = pf_ff_f8;
+    s.x_scale = pf_x_scale; s.x_sum32 = pf_x_sum32;
     s.meta = pf_meta;
     s.max_m = pf_max_m;
     s.force_i8 = pf_use_i8;
+    s.force_fp8 = pf_use_fp8;
     s.df_feats_f16 = df_enabled ? df_pf_feats_f16 : nullptr;
     s.df_pack_meta = df_enabled ? &df_pack_meta_pf : nullptr;
     return s;
@@ -3450,17 +3615,33 @@ struct DenseTransformerEngine {
       }
       bool prev_fused_prenorm = (l > 0 && is_wmma_pf_layer(l - 1) && layers[l - 1].post_ffn_norm != nullptr);
       bool next_fuse_prenorm = (l + 1 < cfg.n_layer && is_wmma_pf_layer(l + 1) && lw.post_ffn_norm != nullptr);
+      bool fp8_layer = (s.force_fp8 && s.max_m >= 128 && s.x_f8 && s.qdim_f8 && s.ff_f8 && s.x_scale && s.x_sum32);
+      auto fp8_ok = [&](const DenseTensorDesc& d, bool is_rp) {
+        return fp8_layer && !is_rp && is_wmma_fp8_ok(d.type, d.dims[0], d.dims[1], s.max_m);
+      };
       if (!prev_fused_prenorm) {
         push(list, k_norm_f16, {s.x, lw.attn_norm, s.x_f16, b_params_norm, s.meta});
       }
-      emit_pf_wmma_gemm_for_m(list, tq, wq, s.x_f16, s.q, s.meta, s.max_m, (wq == lw.wq) && ((lw.rp_mask & (1u << 0)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+      bool rp_q = (wq == lw.wq) && ((lw.rp_mask & (1u << 0)) != 0);
+      bool rp_k = (wk == lw.wk) && ((lw.rp_mask & (1u << 1)) != 0);
+      bool rp_v = (wv == lw.wv) && ((lw.rp_mask & (1u << 2)) != 0);
+      bool rp_gt = wgate && (wgate == lw.wgate) && ((lw.rp_mask & (1u << 4)) != 0);
+      bool qkv_any_fp8 = fp8_ok(tq, rp_q) || fp8_ok(tk, rp_k) || fp8_ok(tv, rp_v) ||
+                         (wgate && fp8_ok(tmeta.at(pfx + "attn_gate.weight"), rp_gt));
+      if (qkv_any_fp8) emit_wf_f16_to_f8(list, cfg.n_embd, s.max_m, s.x_f16, s.x_f8, s.x_scale, s.x_sum32, s.meta);
+      if (fp8_ok(tq, rp_q)) emit_pf_wmma_fp8_gemm(list, tq, wq, s.x_f8, s.x_scale, s.x_sum32, s.q, s.meta, s.max_m);
+      else emit_pf_wmma_gemm_for_m(list, tq, wq, s.x_f16, s.q, s.meta, s.max_m, rp_q, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       if (lw.bq) push(list, get_kernel("prefill_dense_ops.loom", base_pd_cfg_for_m(s.max_m, cfg.q_dim), "pd_add_bias_batch"), {s.q, lw.bq, s.meta});
-      emit_pf_wmma_gemm_for_m(list, tk, wk, s.x_f16, s.k, s.meta, s.max_m, (wk == lw.wk) && ((lw.rp_mask & (1u << 1)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+      if (fp8_ok(tk, rp_k)) emit_pf_wmma_fp8_gemm(list, tk, wk, s.x_f8, s.x_scale, s.x_sum32, s.k, s.meta, s.max_m);
+      else emit_pf_wmma_gemm_for_m(list, tk, wk, s.x_f16, s.k, s.meta, s.max_m, rp_k, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       if (lw.bk) push(list, get_kernel("prefill_dense_ops.loom", base_pd_cfg_for_m(s.max_m, cfg.kv_dim), "pd_add_bias_batch"), {s.k, lw.bk, s.meta});
-      emit_pf_wmma_gemm_for_m(list, tv, wv, s.x_f16, s.v, s.meta, s.max_m, (wv == lw.wv) && ((lw.rp_mask & (1u << 2)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+      if (fp8_ok(tv, rp_v)) emit_pf_wmma_fp8_gemm(list, tv, wv, s.x_f8, s.x_scale, s.x_sum32, s.v, s.meta, s.max_m);
+      else emit_pf_wmma_gemm_for_m(list, tv, wv, s.x_f16, s.v, s.meta, s.max_m, rp_v, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       if (lw.bv) push(list, get_kernel("prefill_dense_ops.loom", base_pd_cfg_for_m(s.max_m, cfg.kv_dim), "pd_add_bias_batch"), {s.v, lw.bv, s.meta});
       if (wgate) {
-        emit_pf_wmma_gemm_for_m(list, tmeta.at(pfx + "attn_gate.weight"), wgate, s.x_f16, s.attn_gate, s.meta, s.max_m, (wgate == lw.wgate) && ((lw.rp_mask & (1u << 4)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+        const auto& tgate = tmeta.at(pfx + "attn_gate.weight");
+        if (fp8_ok(tgate, rp_gt)) emit_pf_wmma_fp8_gemm(list, tgate, wgate, s.x_f8, s.x_scale, s.x_sum32, s.attn_gate, s.meta, s.max_m);
+        else emit_pf_wmma_gemm_for_m(list, tgate, wgate, s.x_f16, s.attn_gate, s.meta, s.max_m, rp_gt, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       }
       bool has_qk = (lw.q_norm != nullptr && lw.k_norm != nullptr);
       hrx_hal_buffer_t* qn = has_qk ? lw.q_norm : lw.attn_norm;
@@ -3482,7 +3663,13 @@ struct DenseTransformerEngine {
         push(list, get_kernel("prefill_dense_ops.loom", pc, "pd_apply_attn_gate_f16_batch"),
              {s.qdim_f16, s.attn_gate, s.meta});
       }
-      emit_pf_wmma_gemm_for_m(list, to, wo, s.qdim_f16, s.proj_out, s.meta, s.max_m, (wo == lw.wo) && ((lw.rp_mask & (1u << 3)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+      bool rp_o = (wo == lw.wo) && ((lw.rp_mask & (1u << 3)) != 0);
+      if (fp8_ok(to, rp_o)) {
+        emit_wf_f16_to_f8(list, cfg.q_dim, s.max_m, s.qdim_f16, s.qdim_f8, s.x_scale, s.x_sum32, s.meta);
+        emit_pf_wmma_fp8_gemm(list, to, wo, s.qdim_f8, s.x_scale, s.x_sum32, s.proj_out, s.meta, s.max_m);
+      } else {
+        emit_pf_wmma_gemm_for_m(list, to, wo, s.qdim_f16, s.proj_out, s.meta, s.max_m, rp_o, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+      }
       if (lw.post_attn_norm) {
         push(list, k_post_res_pre_f16, {s.x, s.proj_out, lw.post_attn_norm, lw.ffn_norm, s.x_f16, b_params_post_pre_norm, s.meta});
       } else {
@@ -3492,11 +3679,22 @@ struct DenseTransformerEngine {
       bool rp_g16 = (wg == lw.wg) && ((lw.rp_mask & (1u << 5)) != 0);
       bool rp_u16 = (wu == lw.wu) && ((lw.rp_mask & (1u << 6)) != 0);
       if (!emit_vf_gu_fused(list, s, tg, tu, wg, wu, rp_g16, rp_u16)) {
-        emit_pf_wmma_gemm_for_m(list, tg, wg, s.x_f16, s.ff_gate, s.meta, s.max_m, rp_g16, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
-        emit_pf_wmma_gemm_for_m(list, tu, wu, s.x_f16, s.ff_up, s.meta, s.max_m, rp_u16, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+        if (fp8_ok(tg, rp_g16) || fp8_ok(tu, rp_u16)) {
+          emit_wf_f16_to_f8(list, cfg.n_embd, s.max_m, s.x_f16, s.x_f8, s.x_scale, s.x_sum32, s.meta);
+        }
+        if (fp8_ok(tg, rp_g16)) emit_pf_wmma_fp8_gemm(list, tg, wg, s.x_f8, s.x_scale, s.x_sum32, s.ff_gate, s.meta, s.max_m);
+        else emit_pf_wmma_gemm_for_m(list, tg, wg, s.x_f16, s.ff_gate, s.meta, s.max_m, rp_g16, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+        if (fp8_ok(tu, rp_u16)) emit_pf_wmma_fp8_gemm(list, tu, wu, s.x_f8, s.x_scale, s.x_sum32, s.ff_up, s.meta, s.max_m);
+        else emit_pf_wmma_gemm_for_m(list, tu, wu, s.x_f16, s.ff_up, s.meta, s.max_m, rp_u16, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
         push(list, k_act_f16, {s.ff_gate, s.ff_up, s.ff_f16, s.meta});
       }
-      emit_pf_wmma_gemm_for_m(list, td, wd, s.ff_f16, s.proj_out, s.meta, s.max_m, (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0), s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+      bool rp_d = (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0);
+      if (fp8_ok(td, rp_d)) {
+        emit_wf_f16_to_f8(list, cfg.n_ff, s.max_m, s.ff_f16, s.ff_f8, s.x_scale, s.x_sum32, s.meta);
+        emit_pf_wmma_fp8_gemm(list, td, wd, s.ff_f8, s.x_scale, s.x_sum32, s.proj_out, s.meta, s.max_m);
+      } else {
+        emit_pf_wmma_gemm_for_m(list, td, wd, s.ff_f16, s.proj_out, s.meta, s.max_m, rp_d, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
+      }
       if (next_fuse_prenorm) {
         push(list, k_post_res_pre_f16, {s.x, s.proj_out, lw.post_ffn_norm, layers[l + 1].attn_norm, s.x_f16, b_params_post_pre_norm, s.meta});
       } else if (lw.post_ffn_norm) {
@@ -3642,6 +3840,7 @@ struct DenseTransformerEngine {
     add_mut(pf_x); add_mut(pf_xn); add_mut(pf_q8_embd); add_mut(pf_q8_qdim); add_mut(pf_q8_ff);
     add_mut(pf_q); add_mut(pf_k); add_mut(pf_v); add_mut(pf_attn_out); add_mut(pf_attn_gate); add_mut(pf_proj_out);
     add_mut(pf_ff_gate); add_mut(pf_ff_up); add_mut(pf_x_f16); add_mut(pf_qdim_f16); add_mut(pf_ff_f16);
+    add_mut(pf_x_f8); add_mut(pf_qdim_f8); add_mut(pf_ff_f8); add_mut(pf_x_scale); add_mut(pf_x_sum32);
     add_mut(df_pf_feats_f16); add_mut(df_ver_feats_f16);
     add_mut(vf_x); add_mut(vf_xn); add_mut(vf_q8_embd); add_mut(vf_q8_qdim); add_mut(vf_q8_ff);
     add_mut(vf_attn_out); add_mut(vf_x_f16); add_mut(vf_q); add_mut(vf_k); add_mut(vf_v);
@@ -3686,7 +3885,10 @@ struct DenseTransformerEngine {
       if (sym == "df_argmax_rows") return {it.bufs[1]};
       if (sym == "pf_quantize_f32_to_q8_1_batch") return {it.bufs[1]};
       if (sym == "wmma_f32_to_f16_batch") return {it.bufs[1]};
-      if ((sym.rfind("wmma_gemm_", 0) == 0 || sym.rfind("wmma_i8_gemm_", 0) == 0 || sym.rfind("pf_gemm_", 0) == 0 || sym.rfind("pf_gemm16_", 0) == 0) && it.bufs.size() >= 2) {
+      if (sym == "wf_f16_to_f8_batch") return {it.bufs[1], it.bufs[2], it.bufs[3]};
+      if ((sym.rfind("wmma_gemm_", 0) == 0 || sym.rfind("wmma_i8_gemm_", 0) == 0 ||
+           sym.rfind("wmma_fp8_gemm_", 0) == 0 || sym.rfind("pf_gemm_", 0) == 0 ||
+           sym.rfind("pf_gemm16_", 0) == 0) && it.bufs.size() >= 2) {
         return {it.bufs[it.bufs.size() - 2]};
       }
       // Fallback: conservatively treat all mutable bindings as written.
@@ -4065,9 +4267,12 @@ struct DenseTransformerEngine {
       }
     }
     pf_use_i8 = (use_pf_wmma && use_pf_wmma_i8() && pf_max_m >= 64 && hrx_hal_runtime_is_gfx12(rt) != 0);
+    pf_use_fp8 = (!pf_use_i8 && use_pf_wmma && use_pf_wmma_fp8() && pf_max_m >= 128 && hrx_hal_runtime_is_gfx12(rt) != 0);
     if (pf_use_i8 && log_fp) {
       const char* tile = (allow_pf_i8_128x128() && pf_max_m >= 128) ? "128x128" : "128x64";
       std::fprintf(log_fp, "[DT-PF] prefill mode=WMMA-I8-%s (M=%d)\n", tile, pf_max_m);
+    } else if (pf_use_fp8 && log_fp) {
+      std::fprintf(log_fp, "[DT-PF] prefill mode=WMMA-FP8-E4M3 (M=%d)\n", pf_max_m);
     }
     pf_x = alloc_vram(M * (size_t)cfg.n_embd * 4, false);
     if (!pf_all_wmma || pf_use_i8) {
@@ -4088,6 +4293,14 @@ struct DenseTransformerEngine {
       pf_x_f16 = alloc_vram(M * (size_t)cfg.n_embd * 2, false);
       pf_qdim_f16 = alloc_vram(M * (size_t)cfg.q_dim * 2, false);
       pf_ff_f16 = alloc_vram(M * (size_t)cfg.n_ff * 2, false);
+      if (pf_use_fp8) {
+        pf_x_f8 = alloc_vram(M * (size_t)cfg.n_embd, false);
+        pf_qdim_f8 = alloc_vram(M * (size_t)cfg.q_dim, false);
+        pf_ff_f8 = alloc_vram(M * (size_t)cfg.n_ff, false);
+        pf_x_scale = alloc_vram(M * 4, false);
+        size_t max_bpr32 = std::max<size_t>({(size_t)cfg.n_embd / 32, (size_t)cfg.q_dim / 32, (size_t)cfg.n_ff / 32, 1ULL});
+        pf_x_sum32 = alloc_vram(M * max_bpr32 * 4, false);
+      }
     }
     pf_meta = alloc_vram(4 * 4, true);
     ensure_dflash_pf_buffers();

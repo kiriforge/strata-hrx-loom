@@ -4427,7 +4427,9 @@ static int run_dense_transformer(GgufFile& model,
                                  const std::string& dflash_path,
                                  int dflash_block,
                                  const std::string& suffix_mode,
-                                 const std::string& iq_repack_mode) {
+                                 const std::string& iq_repack_mode,
+                                 int prefix_slots,
+                                 const std::string& prefix_cache_dir) {
   hrx_hal_runtime_t* rt = nullptr;
   char err[512] = {};
   if (hrx_hal_runtime_create(device_uri.c_str(), &rt, err, sizeof(err)) != 0) {
@@ -4687,6 +4689,25 @@ static int run_dense_transformer(GgufFile& model,
       std::vector<int32_t> cache_tokens;
       std::string cache_text;
       bool cache_valid = false;
+      int active_gpu_slot = -1;
+      const bool use_multi_prefix = (prefix_slots >= 2) || !prefix_cache_dir.empty();
+      strata::cache::KvPrefixCache kv_cache;
+      if (use_multi_prefix) {
+        strata::cache::PrefixFingerprint env_fp{};
+        strata::cache::init_fingerprint_magic(env_fp);
+        std::error_code fsec;
+        uint64_t msz = std::filesystem::file_size(std::filesystem::path(model_path), fsec);
+        env_fp.model_size_bytes = fsec ? 0ULL : msz;
+        env_fp.model_name_hash = strata::cache::fnv64_str(std::filesystem::path(model_path).filename().string());
+        env_fp.arch_hash = strata::cache::fnv64_str(dc.arch);
+        env_fp.n_layer = dc.n_layer;
+        env_fp.n_kv = dc.n_head_kv;
+        env_fp.head_dim = dc.head_dim;
+        env_fp.kv_type = (uint32_t)eng.kv_type;
+        env_fp.max_seq = (uint32_t)dc.max_seq;
+        env_fp.layer_caps_hash = eng.compute_layer_caps_hash();
+        kv_cache.configure(prefix_slots, prefix_cache_dir, env_fp);
+      }
       constexpr size_t kMaxLineBytes = 16ULL * 1024 * 1024;
       std::string line;
       auto read_line = [&](std::string& dst, bool& too_long) -> bool {
@@ -4776,15 +4797,62 @@ static int run_dense_transformer(GgufFile& model,
           rng.seed(s);
         }
 
-        bool cache_hit = cache_valid && !cache_tokens.empty() &&
-                         pids.size() > cache_tokens.size() &&
-                         (reused_raw || std::equal(cache_tokens.begin(), cache_tokens.end(), pids.begin()));
-        size_t prefix_cached = cache_hit ? cache_tokens.size() : 0;
+        constexpr size_t kMinLcpTokens = 16;
+        bool gpu_exact_hit = cache_valid && !cache_tokens.empty() &&
+                             pids.size() > cache_tokens.size() &&
+                             (reused_raw || std::equal(cache_tokens.begin(), cache_tokens.end(), pids.begin()));
+        bool cache_hit = gpu_exact_hit;
+        size_t prefix_cached = gpu_exact_hit ? cache_tokens.size() : 0;
+        int prefix_slot = gpu_exact_hit ? active_gpu_slot : -1;
+        int prefix_disk_hit = 0;
+
+        // Check in-place GPU KV LCP rollback when no SWA ring wrap-around has occurred.
+        size_t gpu_lcp = 0;
+        if (!gpu_exact_hit && !dflash_active && cache_valid && !cache_tokens.empty() &&
+            pids.size() >= 2 && cache_tokens.size() <= (size_t)eng.min_layer_kv_cap()) {
+          size_t cand_lcp = std::min(strata::cache::longest_common_prefix_len(cache_tokens, pids),
+                                     pids.size() - 1);
+          if (cand_lcp >= kMinLcpTokens) {
+            gpu_lcp = cand_lcp;
+          }
+        }
+
+        if (!gpu_exact_hit && use_multi_prefix && !dflash_active) {
+          int slot_idx = -1;
+          size_t lcp_len = 0;
+          bool disk_hit = false;
+          // Only overwrite resident GPU KV if a RAM/disk slot provides a strictly longer LCP.
+          const size_t min_needed = std::max(kMinLcpTokens, gpu_lcp + 1);
+          const auto* hit = kv_cache.find_longest_common_prefix(pids, slot_idx, lcp_len, disk_hit, min_needed);
+          if (hit && eng.import_kv_prefix_partial(hit->kv_blob,
+                                                  (uint32_t)hit->token_ids.size(),
+                                                  (uint32_t)lcp_len)) {
+            cache_tokens.assign(hit->token_ids.begin(), hit->token_ids.begin() + (std::ptrdiff_t)lcp_len);
+            cache_text = (lcp_len == hit->token_ids.size()) ? hit->raw_text : std::string();
+            cache_valid = true;
+            cache_hit = true;
+            prefix_cached = lcp_len;
+            prefix_slot = slot_idx;
+            active_gpu_slot = slot_idx;
+            prefix_disk_hit = disk_hit ? 1 : 0;
+          }
+        }
+        if (!cache_hit && gpu_lcp >= kMinLcpTokens) {
+          // Reuse resident GPU KV prefix [0, gpu_lcp) in place with zero H2D transfer.
+          cache_tokens.resize(gpu_lcp);
+          cache_text.clear();
+          cache_valid = true;
+          cache_hit = true;
+          prefix_cached = gpu_lcp;
+          prefix_slot = active_gpu_slot;
+          prefix_disk_hit = 0;
+        }
         if (!cache_hit) {
           eng.reset_states();
           cache_tokens.clear();
           cache_text.clear();
           cache_valid = false;
+          active_gpu_slot = -1;
         }
 
         int32_t next_tok = 0;
@@ -4809,6 +4877,14 @@ static int run_dense_transformer(GgufFile& model,
         if (req_temp > 0.0f) next_tok = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
         cache_text = rp;
         cache_valid = true;
+        if (use_multi_prefix && !dflash_active && rem_pp >= 1 && !cache_tokens.empty()) {
+          std::vector<uint8_t> pf_blob;
+          if (eng.export_kv_prefix(pf_blob, (uint32_t)cache_tokens.size())) {
+            bool persist = (!prefix_cache_dir.empty() && (prefix_cached == 0 || rem_pp >= 16));
+            int stored_slot = kv_cache.store_slot(cache_tokens, rp, std::move(pf_blob), persist);
+            if (stored_slot >= 0) active_gpu_slot = stored_slot;
+          }
+        }
         double ttft_ms = now_ms() - t0;
 
         std::string accum;
@@ -4932,14 +5008,23 @@ static int run_dense_transformer(GgufFile& model,
           if (dflash_active) cache_valid = false; // keep DFlash KV strictly synced
         }
         cache_valid = cache_valid && !hit_custom_stop && ((int)cache_tokens.size() < dc.max_seq - 8);
-        if (!cache_valid) cache_text.clear();
+        if (!cache_valid) {
+          cache_text.clear();
+          active_gpu_slot = -1;
+        } else if (use_multi_prefix && !dflash_active && emitted > 0 && !cache_tokens.empty()) {
+          std::vector<uint8_t> turn_blob;
+          if (eng.export_kv_prefix(turn_blob, (uint32_t)cache_tokens.size())) {
+            int turn_slot = kv_cache.store_slot(cache_tokens, cache_text, std::move(turn_blob), /*persist_to_disk=*/false);
+            if (turn_slot >= 0) active_gpu_slot = turn_slot;
+          }
+        }
         double decode_ms = now_ms() - td0;
         double tps = decode_ms > 0.0 ? (1000.0 * emitted / decode_ms) : 0.0;
         double acc_rate = df_total_drafted > 0 ? (100.0 * df_total_acc / df_total_drafted) : 0.0;
         const char* stop_reason = hit_custom_stop ? "stop" : (hit_stop ? "eos" : "length");
         std::fprintf(json_fp,
-                     "{\"event\":\"done\",\"prompt_tokens\":%zu,\"generated_tokens\":%d,\"prefix_cached\":%zu,\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"tps\":%.2f,\"accept_rate\":%.2f,\"dflash_rounds\":%d,\"suffix_hits\":%d,\"finish_reason\":\"%s\",\"stop_reason\":\"%s\"}\n",
-                     pids.size(), emitted, prefix_cached, ttft_ms, decode_ms, tps, acc_rate, df_rounds, df_suffix_hits,
+                     "{\"event\":\"done\",\"prompt_tokens\":%zu,\"generated_tokens\":%d,\"prefix_cached\":%zu,\"prefix_slot\":%d,\"prefix_disk_hit\":%d,\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"tps\":%.2f,\"accept_rate\":%.2f,\"dflash_rounds\":%d,\"suffix_hits\":%d,\"finish_reason\":\"%s\",\"stop_reason\":\"%s\"}\n",
+                     pids.size(), emitted, prefix_cached, prefix_slot, prefix_disk_hit, ttft_ms, decode_ms, tps, acc_rate, df_rounds, df_suffix_hits,
                      hit_stop ? "stop" : "length", stop_reason);
         std::fflush(json_fp);
       }
@@ -5316,6 +5401,8 @@ int main(int argc, char** argv) {
   int dflash_block = 0;
   std::string suffix_mode = "auto";
   std::string iq_repack_mode = "0";
+  int prefix_slots = 1;
+  std::string prefix_cache_dir;
   float temperature = 0.0f;
   float top_p = 1.0f;
   int top_k = 0;
@@ -5368,6 +5455,12 @@ int main(int argc, char** argv) {
   }
   if (const char* env_rp = std::getenv("STRATA_HRX_IQ_REPACK")) {
     if (env_rp[0] != '\0') iq_repack_mode = env_rp;
+  }
+  if (const char* env_ps = std::getenv("STRATA_HRX_PREFIX_SLOTS")) {
+    if (env_ps[0] != '\0') prefix_slots = std::max(1, std::atoi(env_ps));
+  }
+  if (const char* env_pcd = std::getenv("STRATA_HRX_PREFIX_CACHE_DIR")) {
+    if (env_pcd[0] != '\0') prefix_cache_dir = env_pcd;
   }
   if (const char* env_pc = std::getenv("STRATA_HRX_PREFILL_CHUNK")) {
     if (env_pc[0] != '\0') prefill_chunk = std::atoi(env_pc);
@@ -5491,6 +5584,8 @@ int main(int argc, char** argv) {
     }
     else if (a == "--no-suffix") { use_suffix = false; suffix_mode = "0"; }
     else if (a == "--iq-repack" && i + 1 < args.size()) iq_repack_mode = args[++i];
+    else if (a == "--prefix-slots" && i + 1 < args.size()) prefix_slots = std::max(1, std::atoi(args[++i].c_str()));
+    else if (a == "--prefix-cache-dir" && i + 1 < args.size()) prefix_cache_dir = args[++i];
     else if (a == "--exact-kv") mtp_exact_kv = true;
     else if (a == "--bench-synth") bench_synth = true;
     else if (a == "--no-oracle") check_oracle = false;
@@ -5582,7 +5677,8 @@ int main(int argc, char** argv) {
                                    prompt_text, prompt_ids, has_prompt_ids, max_tokens,
                                    temperature, top_p, top_k, seed, json_out,
                                    kv_type_str, kv_offload_str, dflash_path, dflash_block,
-                                   suffix_mode, iq_repack_mode);
+                                   suffix_mode, iq_repack_mode,
+                                   prefix_slots, prefix_cache_dir);
     if (serve_stdio && json_fp && json_fp != stdout) std::fclose(json_fp);
     return rc;
   }
