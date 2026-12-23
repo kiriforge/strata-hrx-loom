@@ -1873,6 +1873,33 @@ static void test_vision_marker_interleave() {
   std::printf("[PASS] test_vision_marker_interleave\n");
 }
 
+static void test_vision_png_decoder() {
+  // 2x2 RGBA PNG (row0=None, row1=Sub, zlib level=9)
+  // Pixels: (12,34,56), (200,150,100), (77,88,99), (255,0,128)
+  static const uint8_t kPng2x2[] = { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xb6, 0x0d, 0x24, 0x00, 0x00, 0x00, 0x1b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xe0, 0x51, 0xb2, 0xf8, 0x7f, 0x62, 0x5a, 0xca, 0x7f, 0x46, 0xdf, 0x88, 0xe4, 0xff, 0x9b, 0x56, 0xc8, 0x32, 0x00, 0x00, 0x44, 0xca, 0x07, 0xa6, 0x6f, 0x19, 0xf8, 0xe5, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82 };
+  strata::vision::ImageRGB img;
+  std::string err;
+  assert(strata::vision::parse_png_bytes(kPng2x2, sizeof(kPng2x2), img, err));
+  assert(img.width == 2 && img.height == 2 && img.rgb.size() == 12);
+  assert(img.rgb[0] == 12 && img.rgb[1] == 34 && img.rgb[2] == 56);
+  assert(img.rgb[3] == 200 && img.rgb[4] == 150 && img.rgb[5] == 100);
+  assert(img.rgb[6] == 77 && img.rgb[7] == 88 && img.rgb[8] == 99);
+  assert(img.rgb[9] == 255 && img.rgb[10] == 0 && img.rgb[11] == 128);
+
+  // Also test data:image/png;base64,... end-to-end via load_image_file
+  const std::string uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAG0lEQVR42mPgUbL4f2Jayn9G34jk/5tWyDIAAETKB6ZvGfjlAAAAAElFTkSuQmCC";
+  strata::vision::ImageRGB img2;
+  assert(strata::vision::load_image_file(uri, img2, err));
+  assert(img2.width == 2 && img2.height == 2 && img2.rgb == img.rgb);
+
+  // Invalid PNG magic must fail cleanly
+  static const uint8_t kBad[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 };
+  strata::vision::ImageRGB bad_img;
+  assert(!strata::vision::parse_png_bytes(kBad, sizeof(kBad), bad_img, err));
+
+  std::printf("[PASS] test_vision_png_decoder\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1902,6 +1929,7 @@ int main() {
   test_vision_2d_rope_and_base64_image();
   test_vision_embed_cache_and_multi_image();
   test_vision_marker_interleave();
+  test_vision_png_decoder();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

@@ -5975,12 +5975,9 @@ int main(int argc, char** argv) {
           "  --no-oracle             Skip top-5 logit download after prompt\n"
           "  --json-out <file.json>  Save structured metrics & token IDs for verify_gate.py\n"
           "  --dump-logits <file>    Dump raw FP32 logits (prefill + decode steps) for synthetic GPU verification\n"
-          "  --mmproj <file.gguf>    Multimodal vision projector GGUF (Zero-VRAM-Steal AMD streaming ViT)\n"
-          "  --image <file|data-uri> Input image (PPM/BMP/RGB or data:...;base64,); repeatable for multi-image\n"
+          "  --mmproj <file.gguf>    Multimodal vision projector GGUF (Zero-VRAM-Steal AMD streaming ViT, 0 B permanent VRAM)\n"
+          "  --image <file|data-uri> Input image (PNG/PPM/BMP/RGB or data:...;base64,); repeatable for multi-image\n"
           "  --dump-vision-embd <f>  Dump encoded FP32 vision embeddings [n_tok, dim] to binary file\n"
-          "  --mmproj <path.gguf>    Multimodal vision projector GGUF (AMD streaming GPU, 0 B permanent VRAM)\n"
-          "  --image <path>          Input image for vision encoder (PPM P6, 24/32-bit BMP, or square raw RGB)\n"
-          "  --dump-vision-embd <f>  Dump projected FP32 vision embeddings for verification\n"
           "  --version               Print version and exit\n"
           "Env toggles: STRATA_HRX_KERNEL_DIR STRATA_HRX_LOOM_BIN_DIR STRATA_HRX_BARRIER_SCOPE=1 STRATA_HRX_BARRIER_MODE=2 STRATA_HRX_MMAP=1 STRATA_HRX_PROFILE=1 STRATA_HRX_PROFILE_T4=1\n");
       return 0;

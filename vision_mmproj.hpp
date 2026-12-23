@@ -349,7 +349,385 @@ inline bool decode_base64(const std::string& b64, std::vector<uint8_t>& out) {
   return !out.empty();
 }
 
+
+// Minimal RFC 1951 DEFLATE decompressor + 8-bit PNG decoder (zero external dependencies).
+// Supports non-interlaced 8-bit PNG color types: 0 (Gray), 2 (RGB), 3 (Palette), 4 (GrayA), 6 (RGBA),
+// all 5 PNG scanline filters (None/Sub/Up/Average/Paeth), and stored/fixed/dynamic DEFLATE blocks.
+namespace detail {
+
+struct BitReader {
+  const uint8_t* data = nullptr;
+  size_t len = 0;
+  size_t byte_pos = 0;
+  uint32_t bit_buf = 0;
+  int bit_cnt = 0;
+
+  bool ensure(int n) {
+    while (bit_cnt < n) {
+      if (byte_pos >= len) return false;
+      bit_buf |= static_cast<uint32_t>(data[byte_pos++]) << bit_cnt;
+      bit_cnt += 8;
+    }
+    return true;
+  }
+
+  bool read_bits(int n, uint32_t& out) {
+    if (n == 0) { out = 0; return true; }
+    if (!ensure(n)) return false;
+    out = bit_buf & ((1u << n) - 1u);
+    bit_buf >>= n;
+    bit_cnt -= n;
+    return true;
+  }
+
+  void align_byte() {
+    int drop = bit_cnt & 7;
+    bit_buf >>= drop;
+    bit_cnt -= drop;
+  }
+
+  bool read_bytes(uint8_t* dst, size_t n) {
+    align_byte();
+    while (n > 0 && bit_cnt >= 8) {
+      *dst++ = static_cast<uint8_t>(bit_buf & 0xFFu);
+      bit_buf >>= 8;
+      bit_cnt -= 8;
+      --n;
+    }
+    if (byte_pos + n > len) return false;
+    if (n > 0) {
+      std::memcpy(dst, data + byte_pos, n);
+      byte_pos += n;
+    }
+    return true;
+  }
+};
+
+struct HuffTable {
+  static constexpr int kMaxBits = 15;
+  int count[kMaxBits + 1] = {};
+  std::vector<uint16_t> symbols;
+
+  bool build(const uint8_t* lengths, int num_syms) {
+    std::memset(count, 0, sizeof(count));
+    for (int i = 0; i < num_syms; ++i) {
+      if (lengths[i] > kMaxBits) return false;
+      count[lengths[i]]++;
+    }
+    count[0] = 0;
+    int offs[kMaxBits + 1] = {};
+    int total = 0;
+    for (int b = 1; b <= kMaxBits; ++b) {
+      offs[b] = total;
+      total += count[b];
+    }
+    symbols.assign(static_cast<size_t>(total), 0);
+    for (int i = 0; i < num_syms; ++i) {
+      if (lengths[i] != 0) {
+        symbols[static_cast<size_t>(offs[lengths[i]]++)] = static_cast<uint16_t>(i);
+      }
+    }
+    return true;
+  }
+
+  bool decode(BitReader& br, uint16_t& sym) const {
+    int code = 0;
+    int first = 0;
+    int index = 0;
+    for (int len = 1; len <= kMaxBits; ++len) {
+      uint32_t bit = 0;
+      if (!br.read_bits(1, bit)) return false;
+      code = (code << 1) | static_cast<int>(bit);
+      int cnt = count[len];
+      if (code - cnt < first) {
+        sym = symbols[static_cast<size_t>(index + (code - first))];
+        return true;
+      }
+      index += cnt;
+      first = (first + cnt) << 1;
+    }
+    return false;
+  }
+};
+
+inline bool zlib_inflate(const uint8_t* data, size_t len, std::vector<uint8_t>& out, size_t max_out) {
+  if (len < 6) return false;
+  uint8_t cmf = data[0], flg = data[1];
+  if ((cmf & 0x0Fu) != 8u || (((static_cast<uint32_t>(cmf) << 8) | flg) % 31u) != 0u) return false;
+  size_t off = (flg & 0x20u) ? 6u : 2u;
+  if (off >= len) return false;
+
+  BitReader br{data + off, len - off, 0, 0, 0};
+  out.clear();
+
+  static const uint16_t kLenBase[29] = {
+      3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+      35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+  static const uint8_t kLenExtra[29] = {
+      0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+      3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+  static const uint16_t kDistBase[30] = {
+      1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+      257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+  static const uint8_t kDistExtra[30] = {
+      0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+      7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+  static const uint8_t kClOrder[19] = {
+      16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+
+  uint32_t bfinal = 0;
+  do {
+    uint32_t btype = 0;
+    if (!br.read_bits(1, bfinal) || !br.read_bits(2, btype)) return false;
+    if (btype == 0) {
+      uint8_t hdr[4] = {};
+      if (!br.read_bytes(hdr, 4)) return false;
+      uint16_t blen = static_cast<uint16_t>(hdr[0] | (static_cast<uint16_t>(hdr[1]) << 8));
+      uint16_t nlen = static_cast<uint16_t>(hdr[2] | (static_cast<uint16_t>(hdr[3]) << 8));
+      if (static_cast<uint16_t>(blen ^ 0xFFFFu) != nlen) return false;
+      if (out.size() + blen > max_out) return false;
+      size_t cur = out.size();
+      out.resize(cur + blen);
+      if (blen > 0 && !br.read_bytes(out.data() + cur, blen)) return false;
+    } else if (btype == 1 || btype == 2) {
+      HuffTable lit_tbl, dist_tbl;
+      if (btype == 1) {
+        uint8_t ll[288] = {};
+        for (int i = 0; i <= 143; ++i) ll[i] = 8;
+        for (int i = 144; i <= 255; ++i) ll[i] = 9;
+        for (int i = 256; i <= 279; ++i) ll[i] = 7;
+        for (int i = 280; i <= 287; ++i) ll[i] = 8;
+        uint8_t dl[32];
+        std::memset(dl, 5, sizeof(dl));
+        if (!lit_tbl.build(ll, 288) || !dist_tbl.build(dl, 32)) return false;
+      } else {
+        uint32_t hlit = 0, hdist = 0, hclen = 0;
+        if (!br.read_bits(5, hlit) || !br.read_bits(5, hdist) || !br.read_bits(4, hclen)) return false;
+        int n_lit = static_cast<int>(hlit) + 257;
+        int n_dist = static_cast<int>(hdist) + 1;
+        int n_cl = static_cast<int>(hclen) + 4;
+        if (n_lit > 286 || n_dist > 30) return false;
+        uint8_t cl_lens[19] = {};
+        for (int i = 0; i < n_cl; ++i) {
+          uint32_t v = 0;
+          if (!br.read_bits(3, v)) return false;
+          cl_lens[kClOrder[i]] = static_cast<uint8_t>(v);
+        }
+        HuffTable cl_tbl;
+        if (!cl_tbl.build(cl_lens, 19)) return false;
+        std::vector<uint8_t> all_lens(static_cast<size_t>(n_lit + n_dist), 0);
+        int idx = 0;
+        while (idx < n_lit + n_dist) {
+          uint16_t sym = 0;
+          if (!cl_tbl.decode(br, sym)) return false;
+          if (sym < 16) {
+            all_lens[static_cast<size_t>(idx++)] = static_cast<uint8_t>(sym);
+          } else if (sym == 16) {
+            if (idx == 0) return false;
+            uint32_t rep = 0;
+            if (!br.read_bits(2, rep)) return false;
+            int cnt = static_cast<int>(rep) + 3;
+            uint8_t prev = all_lens[static_cast<size_t>(idx - 1)];
+            if (idx + cnt > n_lit + n_dist) return false;
+            for (int r = 0; r < cnt; ++r) all_lens[static_cast<size_t>(idx++)] = prev;
+          } else if (sym == 17) {
+            uint32_t rep = 0;
+            if (!br.read_bits(3, rep)) return false;
+            int cnt = static_cast<int>(rep) + 3;
+            if (idx + cnt > n_lit + n_dist) return false;
+            for (int r = 0; r < cnt; ++r) all_lens[static_cast<size_t>(idx++)] = 0;
+          } else if (sym == 18) {
+            uint32_t rep = 0;
+            if (!br.read_bits(7, rep)) return false;
+            int cnt = static_cast<int>(rep) + 11;
+            if (idx + cnt > n_lit + n_dist) return false;
+            for (int r = 0; r < cnt; ++r) all_lens[static_cast<size_t>(idx++)] = 0;
+          } else {
+            return false;
+          }
+        }
+        if (!lit_tbl.build(all_lens.data(), n_lit) ||
+            !dist_tbl.build(all_lens.data() + n_lit, n_dist)) return false;
+      }
+
+      for (;;) {
+        uint16_t sym = 0;
+        if (!lit_tbl.decode(br, sym)) return false;
+        if (sym < 256) {
+          if (out.size() >= max_out) return false;
+          out.push_back(static_cast<uint8_t>(sym));
+        } else if (sym == 256) {
+          break;
+        } else {
+          int li = static_cast<int>(sym) - 257;
+          if (li < 0 || li >= 29) return false;
+          uint32_t lex = 0;
+          if (!br.read_bits(kLenExtra[li], lex)) return false;
+          size_t mlen = static_cast<size_t>(kLenBase[li]) + lex;
+          uint16_t dsym = 0;
+          if (!dist_tbl.decode(br, dsym) || dsym >= 30) return false;
+          uint32_t dex = 0;
+          if (!br.read_bits(kDistExtra[dsym], dex)) return false;
+          size_t dist = static_cast<size_t>(kDistBase[dsym]) + dex;
+          if (dist == 0 || dist > out.size() || out.size() + mlen > max_out) return false;
+          for (size_t k = 0; k < mlen; ++k) {
+            out.push_back(out[out.size() - dist]);
+          }
+        }
+      }
+    } else {
+      return false;
+    }
+  } while (!bfinal);
+  return true;
+}
+
+inline uint8_t paeth_pred(int a, int b, int c) {
+  int p = a + b - c;
+  int pa = std::abs(p - a);
+  int pb = std::abs(p - b);
+  int pc = std::abs(p - c);
+  if (pa <= pb && pa <= pc) return static_cast<uint8_t>(a);
+  if (pb <= pc) return static_cast<uint8_t>(b);
+  return static_cast<uint8_t>(c);
+}
+
+}  // namespace detail
+
+inline bool parse_png_bytes(const uint8_t* data, size_t len, ImageRGB& out, std::string& err) {
+  static const uint8_t kSig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+  if (len < 33 || std::memcmp(data, kSig, 8) != 0) {
+    err = "Not a PNG image";
+    return false;
+  }
+  auto rd_be32 = [&](size_t o) -> uint32_t {
+    return (static_cast<uint32_t>(data[o]) << 24) |
+           (static_cast<uint32_t>(data[o + 1]) << 16) |
+           (static_cast<uint32_t>(data[o + 2]) << 8) |
+           static_cast<uint32_t>(data[o + 3]);
+  };
+  uint32_t w = 0, h = 0;
+  uint8_t bit_depth = 0, color_type = 0, comp = 0, flt = 0, interlace = 0;
+  bool got_ihdr = false;
+  std::vector<uint8_t> idat;
+  std::vector<uint8_t> plte;
+
+  size_t pos = 8;
+  while (pos + 12 <= len) {
+    uint32_t clen = rd_be32(pos);
+    const char* ctype = reinterpret_cast<const char*>(data + pos + 4);
+    if (pos + 12u + static_cast<size_t>(clen) > len) {
+      err = "Truncated PNG chunk";
+      return false;
+    }
+    const uint8_t* cdata = data + pos + 8;
+    if (std::memcmp(ctype, "IHDR", 4) == 0 && clen >= 13) {
+      w = rd_be32(pos + 8);
+      h = rd_be32(pos + 12);
+      bit_depth = cdata[8];
+      color_type = cdata[9];
+      comp = cdata[10];
+      flt = cdata[11];
+      interlace = cdata[12];
+      got_ihdr = true;
+    } else if (std::memcmp(ctype, "PLTE", 4) == 0) {
+      plte.assign(cdata, cdata + clen);
+    } else if (std::memcmp(ctype, "IDAT", 4) == 0) {
+      idat.insert(idat.end(), cdata, cdata + clen);
+    } else if (std::memcmp(ctype, "IEND", 4) == 0) {
+      break;
+    }
+    pos += 12u + static_cast<size_t>(clen);
+  }
+  if (!got_ihdr || w == 0 || h == 0 || w > 16384 || h > 16384 ||
+      bit_depth != 8 || comp != 0 || flt != 0 || interlace != 0) {
+    err = "Unsupported PNG header (only non-interlaced 8-bit PNG supported)";
+    return false;
+  }
+  uint32_t bpp = 0;
+  if (color_type == 0 || color_type == 3) bpp = 1;
+  else if (color_type == 4) bpp = 2;
+  else if (color_type == 2) bpp = 3;
+  else if (color_type == 6) bpp = 4;
+  else {
+    err = "Unsupported PNG color type";
+    return false;
+  }
+  if (color_type == 3 && plte.size() < 3) {
+    err = "PNG palette missing PLTE chunk";
+    return false;
+  }
+
+  const size_t stride = static_cast<size_t>(w) * bpp;
+  const size_t expected_raw = static_cast<size_t>(h) * (stride + 1u);
+  std::vector<uint8_t> raw;
+  if (!detail::zlib_inflate(idat.data(), idat.size(), raw, expected_raw + 64u) ||
+      raw.size() < expected_raw) {
+    err = "Failed to inflate PNG IDAT stream";
+    return false;
+  }
+
+  std::vector<uint8_t> recon(static_cast<size_t>(h) * stride, 0);
+  for (uint32_t y = 0; y < h; ++y) {
+    const uint8_t* src_row = raw.data() + static_cast<size_t>(y) * (stride + 1u);
+    uint8_t ftype = src_row[0];
+    const uint8_t* in_p = src_row + 1;
+    uint8_t* cur = recon.data() + static_cast<size_t>(y) * stride;
+    const uint8_t* prev = (y > 0) ? (recon.data() + static_cast<size_t>(y - 1u) * stride) : nullptr;
+    for (size_t i = 0; i < stride; ++i) {
+      int a = (i >= bpp) ? cur[i - bpp] : 0;
+      int b = prev ? prev[i] : 0;
+      int c = (prev && i >= bpp) ? prev[i - bpp] : 0;
+      int v = in_p[i];
+      if (ftype == 0) cur[i] = static_cast<uint8_t>(v);
+      else if (ftype == 1) cur[i] = static_cast<uint8_t>((v + a) & 0xFF);
+      else if (ftype == 2) cur[i] = static_cast<uint8_t>((v + b) & 0xFF);
+      else if (ftype == 3) cur[i] = static_cast<uint8_t>((v + ((a + b) >> 1)) & 0xFF);
+      else if (ftype == 4) cur[i] = static_cast<uint8_t>((v + detail::paeth_pred(a, b, c)) & 0xFF);
+      else { err = "Invalid PNG scanline filter"; return false; }
+    }
+  }
+
+  out.width = w;
+  out.height = h;
+  out.rgb.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+  for (uint32_t y = 0; y < h; ++y) {
+    const uint8_t* sp = recon.data() + static_cast<size_t>(y) * stride;
+    uint8_t* dp = out.rgb.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
+    for (uint32_t x = 0; x < w; ++x) {
+      if (color_type == 2) {
+        dp[x * 3 + 0] = sp[x * 3 + 0];
+        dp[x * 3 + 1] = sp[x * 3 + 1];
+        dp[x * 3 + 2] = sp[x * 3 + 2];
+      } else if (color_type == 6) {
+        dp[x * 3 + 0] = sp[x * 4 + 0];
+        dp[x * 3 + 1] = sp[x * 4 + 1];
+        dp[x * 3 + 2] = sp[x * 4 + 2];
+      } else if (color_type == 0) {
+        uint8_t g = sp[x];
+        dp[x * 3 + 0] = g; dp[x * 3 + 1] = g; dp[x * 3 + 2] = g;
+      } else if (color_type == 4) {
+        uint8_t g = sp[x * 2];
+        dp[x * 3 + 0] = g; dp[x * 3 + 1] = g; dp[x * 3 + 2] = g;
+      } else {
+        size_t pi = static_cast<size_t>(sp[x]) * 3u;
+        if (pi + 2 < plte.size()) {
+          dp[x * 3 + 0] = plte[pi + 0];
+          dp[x * 3 + 1] = plte[pi + 1];
+          dp[x * 3 + 2] = plte[pi + 2];
+        } else {
+          dp[x * 3 + 0] = dp[x * 3 + 1] = dp[x * 3 + 2] = 0;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 inline bool load_image_from_memory(const uint8_t* data, size_t len, ImageRGB& out, std::string& err) {
+  if (len >= 8 && data[0] == 137 && data[1] == 80 && data[2] == 78 && data[3] == 71) {
+    return parse_png_bytes(data, len, out, err);
+  }
   if (len >= 2 && data[0] == 'P' && data[1] == '6') {
     return parse_ppm_p6_bytes(data, len, out, err);
   }
@@ -367,7 +745,7 @@ inline bool load_image_from_memory(const uint8_t* data, size_t len, ImageRGB& ou
       return true;
     }
   }
-  err = "Unsupported image format (use PPM P6, uncompressed 24/32-bit BMP, or square raw .rgb)";
+  err = "Unsupported image format (use 8-bit PNG, PPM P6, uncompressed 24/32-bit BMP, or square raw .rgb)";
   return false;
 }
 

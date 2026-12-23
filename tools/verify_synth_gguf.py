@@ -1240,6 +1240,60 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
     return kv, tensors, [ppm_bytes], encode_rgb_ref(rgb)
 
 
+
+def _ppm_to_png_rgba(ppm_bytes: bytes) -> bytes:
+    """Convert binary PPM P6 bytes into a valid 8-bit RGBA PNG exercising all 5 scanline filters."""
+    import zlib as _zlib
+    # Parse P6 header: "P6\n<w> <h>\n255\n<rgb>"
+    nl1 = ppm_bytes.index(b"\n")
+    nl2 = ppm_bytes.index(b"\n", nl1 + 1)
+    nl3 = ppm_bytes.index(b"\n", nl2 + 1)
+    w, h = map(int, ppm_bytes[nl1 + 1 : nl2].decode("ascii").split())
+    rgb = ppm_bytes[nl3 + 1 :]
+    assert len(rgb) == w * h * 3
+    stride = w * 4
+    raw = bytearray()
+    prev = bytes(stride)
+    for y in range(h):
+        cur = bytearray(stride)
+        for x in range(w):
+            si = (y * w + x) * 3
+            di = x * 4
+            cur[di] = rgb[si]
+            cur[di + 1] = rgb[si + 1]
+            cur[di + 2] = rgb[si + 2]
+            cur[di + 3] = 255
+        ft = y % 5
+        raw.append(ft)
+        if ft == 0:
+            raw.extend(cur)
+        elif ft == 1:
+            for i in range(stride):
+                a = cur[i - 4] if i >= 4 else 0
+                raw.append((cur[i] - a) & 0xFF)
+        elif ft == 2:
+            for i in range(stride):
+                raw.append((cur[i] - prev[i]) & 0xFF)
+        elif ft == 3:
+            for i in range(stride):
+                a = cur[i - 4] if i >= 4 else 0
+                raw.append((cur[i] - ((a + prev[i]) >> 1)) & 0xFF)
+        else:
+            for i in range(stride):
+                a = cur[i - 4] if i >= 4 else 0
+                b = prev[i]
+                c = prev[i - 4] if i >= 4 else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                raw.append((cur[i] - pr) & 0xFF)
+        prev = bytes(cur)
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", _zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    idat = _zlib.compress(bytes(raw), 9)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
 ALL_MODELS = [
     ("synth_q40_iq4nl_q3k", 175),
     ("synth_mistral3_yarn", 112),
@@ -1303,11 +1357,23 @@ def main() -> int:
                 siglip2_proj=is_siglip2)
             mmproj_path = os.path.join(work_dir, f"{mname}_mmproj.gguf")
             write_gguf(mmproj_path, v_kv, v_tensors)
+            png_b64_uris = []
             for idx, pb in enumerate(ppm_list):
-                ip = os.path.join(work_dir, f"{mname}_img{idx}.ppm")
-                with open(ip, "wb") as imgf:
-                    imgf.write(pb)
-                image_paths.append(ip)
+                if is_siglip2 and idx == 0:
+                    # Phase 11: verify native 8-bit PNG decoding end-to-end against FP32 reference
+                    png_bytes = _ppm_to_png_rgba(pb)
+                    ip = os.path.join(work_dir, f"{mname}_img{idx}.png")
+                    with open(ip, "wb") as imgf:
+                        imgf.write(png_bytes)
+                    image_paths.append(ip)
+                else:
+                    ip = os.path.join(work_dir, f"{mname}_img{idx}.ppm")
+                    with open(ip, "wb") as imgf:
+                        imgf.write(pb)
+                    image_paths.append(ip)
+                if is_siglip2:
+                    import base64 as _b64
+                    png_b64_uris.append("data:image/png;base64," + _b64.b64encode(_ppm_to_png_rgba(pb)).decode("ascii"))
             fsize_kb = (os.path.getsize(gguf_path) + os.path.getsize(mmproj_path)) / 1024.0
             ref_steps, ref_ids = run_fp32_reference(cfg, weights, prompt_ids, n_decode_steps=1, vision_embeds=ref_vis_emb)
         else:
@@ -1371,8 +1437,10 @@ def main() -> int:
             scmd = [args.exe, "--model", gguf_path, "--mmproj", mmproj_path, "--serve-stdio", "--kv-type", "f16", "--prefill-chunk", str(args.prefill_chunk)]
             if args.device:
                 scmd.extend(["--device", args.device])
-            req1 = _json.dumps({"cmd": "generate", "prompt": "A <image> B <image> C", "images": image_paths, "max_tokens": 2, "temp": 0})
-            req2 = _json.dumps({"cmd": "generate", "prompt": "A <image> B <image> C", "images": image_paths, "max_tokens": 2, "temp": 0})
+            # Phase 11: mix real .png file + data:image/png;base64,... URI in serve-stdio cache test
+            stdio_imgs = [image_paths[0], png_b64_uris[1]] if len(png_b64_uris) == 2 else image_paths
+            req1 = _json.dumps({"cmd": "generate", "prompt": "A <image> B <image> C", "images": stdio_imgs, "max_tokens": 2, "temp": 0})
+            req2 = _json.dumps({"cmd": "generate", "prompt": "A <image> B <image> C", "images": stdio_imgs, "max_tokens": 2, "temp": 0})
             req3 = _json.dumps({"cmd": "quit"})
             sproc = subprocess.run(scmd, input=req1 + "\n" + req2 + "\n" + req3 + "\n", capture_output=True, text=True)
             dones = []
