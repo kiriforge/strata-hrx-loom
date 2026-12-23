@@ -4504,7 +4504,7 @@ static int run_dense_transformer(GgufFile& model,
                                  const std::string& prefix_cache_dir,
                                  const std::string& dump_logits_path,
                                  const std::string& mmproj_path,
-                                 const std::string& image_path,
+                                 const std::vector<std::string>& image_paths,
                                  const std::string& dump_vision_embd_path) {
   hrx_hal_runtime_t* rt = nullptr;
   char err[512] = {};
@@ -4871,6 +4871,7 @@ static int run_dense_transformer(GgufFile& model,
         return any;
       };
       strata::vision::VisionMmprojEngine serve_vis;
+      strata::vision::VisionEmbedCache serve_vis_cache(8);
       bool serve_vis_ready = false;
       if (!mmproj_path.empty()) {
         std::string verr;
@@ -4912,9 +4913,13 @@ static int run_dense_transformer(GgufFile& model,
         }
         std::string rp;
         json_get_str(line, "prompt", rp);
-        std::string req_image;
-        if (!json_get_str(line, "image", req_image)) {
-          json_get_str(line, "image_path", req_image);
+        std::vector<std::string> req_images;
+        if (!strata::vision::parse_json_str_array(line, "images", req_images)) {
+          std::string req_image;
+          if (!json_get_str(line, "image", req_image)) {
+            json_get_str(line, "image_path", req_image);
+          }
+          if (!req_image.empty()) req_images.push_back(std::move(req_image));
         }
         int req_max = std::max(1, std::min(dc.max_seq - 8, json_get_int(line, "max_tokens", 256)));
         float req_temp = (float)json_get_double(line, "temperature", json_get_double(line, "temp", (double)temperature));
@@ -5022,8 +5027,8 @@ static int run_dense_transformer(GgufFile& model,
         double t0 = now_ms();
         size_t serve_pf_tokens = pids.size();
         size_t rem_pp = pids.size() - prefix_cached;
-        bool use_df_req = (dflash_active && req_temp <= 0.0f && req_image.empty());
-        if (!req_image.empty()) {
+        bool use_df_req = (dflash_active && req_temp <= 0.0f && req_images.empty());
+        if (!req_images.empty()) {
           if (!serve_vis_ready) {
             std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"--mmproj required for image requests\"}\n");
             std::fflush(json_fp);
@@ -5038,7 +5043,8 @@ static int run_dense_transformer(GgufFile& model,
           std::vector<float> vis_embeds;
           uint32_t vis_n_tok = 0, vis_dim = 0;
           double vis_gpu_us = 0.0;
-          if (!serve_vis.encode_image_streaming(rt, kernel_dir, req_image, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp) ||
+          uint32_t vis_cache_hits = 0;
+          if (!serve_vis.encode_images_streaming(rt, kernel_dir, req_images, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp, &serve_vis_cache, &vis_cache_hits) ||
               vis_dim != dc.n_embd) {
             std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"vision streaming encode failed or dim mismatch\"}\n");
             std::fflush(json_fp);
@@ -5091,7 +5097,7 @@ static int run_dense_transformer(GgufFile& model,
           cache_text = rp;
           cache_valid = true;
         }
-        if (req_image.empty() && use_multi_prefix && !dflash_active && rem_pp >= 1 && !cache_tokens.empty()) {
+        if (req_images.empty() && use_multi_prefix && !dflash_active && rem_pp >= 1 && !cache_tokens.empty()) {
           std::vector<uint8_t> pf_blob;
           if (eng.export_kv_prefix(pf_blob, (uint32_t)cache_tokens.size())) {
             bool persist = (!prefix_cache_dir.empty() && (prefix_cached == 0 || rem_pp >= 16));
@@ -5359,7 +5365,7 @@ static int run_dense_transformer(GgufFile& model,
             hrx_hal_runtime_destroy(rt);
             return 1;
           }
-        } else if (!mmproj_path.empty() && !image_path.empty()) {
+        } else if (!mmproj_path.empty() && !image_paths.empty()) {
           strata::vision::VisionMmprojEngine vis;
           std::string verr;
           if (!vis.load_metadata(mmproj_path, verr)) {
@@ -5371,7 +5377,7 @@ static int run_dense_transformer(GgufFile& model,
           uint32_t vis_n_tok = 0, vis_dim = 0;
           double vis_gpu_us = 0.0;
           double tv0 = now_ms();
-          if (!vis.encode_image_streaming(rt, kernel_dir, image_path, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp)) {
+          if (!vis.encode_images_streaming(rt, kernel_dir, image_paths, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp)) {
             hrx_hal_runtime_destroy(rt);
             return 1;
           }
@@ -5381,8 +5387,8 @@ static int run_dense_transformer(GgufFile& model,
             hrx_hal_runtime_destroy(rt);
             return 1;
           }
-          std::printf("[VISION] encoded %s -> %u image tokens x %u dim (%.2f ms wall, %.2f ms GPU, 0 B VRAM retained)\n",
-                      image_path.c_str(), vis_n_tok, vis_dim, vis_ms, vis_gpu_us / 1000.0);
+          std::printf("[VISION] encoded %zu image(s) -> %u image tokens x %u dim (%.2f ms wall, %.2f ms GPU, 0 B VRAM retained)\n",
+                      image_paths.size(), vis_n_tok, vis_dim, vis_ms, vis_gpu_us / 1000.0);
           if (!dump_vision_embd_path.empty()) {
             FILE* vfp = std::fopen(dump_vision_embd_path.c_str(), "wb");
             if (vfp) {
@@ -5767,7 +5773,7 @@ int main(int argc, char** argv) {
   std::string json_out;
   std::string dump_logits_path;
   std::string mmproj_path;
-  std::string image_path;
+  std::vector<std::string> image_paths;
   std::string dump_vision_embd_path;
   std::string prompt_text;
   std::string prompt_file;
@@ -5961,7 +5967,7 @@ int main(int argc, char** argv) {
     else if (a == "--json-out" && i + 1 < args.size()) json_out = args[++i];
     else if (a == "--dump-logits" && i + 1 < args.size()) dump_logits_path = args[++i];
     else if (a == "--mmproj" && i + 1 < args.size()) mmproj_path = args[++i];
-    else if (a == "--image" && i + 1 < args.size()) image_path = args[++i];
+    else if (a == "--image" && i + 1 < args.size()) image_paths.push_back(args[++i]);
     else if (a == "--dump-vision-embd" && i + 1 < args.size()) dump_vision_embd_path = args[++i];
     else if (a == "--dp4a") use_dp4a = true;
     else if (a == "--dp4a-all") { use_dp4a = true; use_dp4a_all = true; }
@@ -6082,7 +6088,7 @@ int main(int argc, char** argv) {
                                    kv_type_str, kv_offload_str, dflash_path, dflash_block, dflash_vram_mode_str,
                                    suffix_mode, iq_repack_mode,
                                    prefix_slots, prefix_cache_dir, dump_logits_path,
-                                   mmproj_path, image_path, dump_vision_embd_path);
+                                   mmproj_path, image_paths, dump_vision_embd_path);
     if (serve_stdio && json_fp && json_fp != stdout) std::fclose(json_fp);
     return rc;
   }

@@ -1041,13 +1041,15 @@ def _apply_rope_2d_f32(x: np.ndarray, grid: int, n_head: int, hd: int, cls_skip:
 
 
 def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, use_gelu: bool = True,
-                           use_rmsnorm: bool = False, use_swiglu: bool = False, use_2d_rope: bool = False):
+                           use_rmsnorm: bool = False, use_swiglu: bool = False, use_2d_rope: bool = False,
+                           has_class_embd: bool = True, siglip2_proj: bool = False, img_seed_offset: int = 0):
     rng = np.random.default_rng(seed)
     img_sz = 32
     ps = 8 if spatial_merge == 2 else 16
     grid = img_sz // ps
     n_patches = grid * grid
-    n_tok = n_patches + 1  # + class_embd
+    cls_skip = 1 if has_class_embd else 0
+    n_tok = n_patches + cls_skip
     pdim = 3 * ps * ps     # 768
     d_vis = 64
     d_ff = 128
@@ -1058,14 +1060,17 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
     mean = [0.48145466, 0.4578275, 0.40821073]
     std = [0.26862954, 0.26130258, 0.27577711]
 
-    # Synthetic 32x32 RGB image
-    rgb = np.zeros((img_sz, img_sz, 3), dtype=np.uint8)
-    for y in range(img_sz):
-        for x in range(img_sz):
-            rgb[y, x, 0] = (x * 7 + y * 3 + 17) % 256
-            rgb[y, x, 1] = (x * 5 + y * 11 + 53) % 256
-            rgb[y, x, 2] = (x * 13 + y * 2 + 97) % 256
-    ppm_bytes = f"P6\n{img_sz} {img_sz}\n255\n".encode("ascii") + rgb.tobytes()
+    # Synthetic 32x32 RGB image(s)
+    def make_rgb_ppm(off: int):
+        arr = np.zeros((img_sz, img_sz, 3), dtype=np.uint8)
+        for y in range(img_sz):
+            for x in range(img_sz):
+                arr[y, x, 0] = (x * 7 + y * 3 + 17 + off * 41) % 256
+                arr[y, x, 1] = (x * 5 + y * 11 + 53 + off * 29) % 256
+                arr[y, x, 2] = (x * 13 + y * 2 + 97 + off * 67) % 256
+        return arr, f"P6\n{img_sz} {img_sz}\n255\n".encode("ascii") + arr.tobytes()
+
+    rgb, ppm_bytes = make_rgb_ppm(img_seed_offset)
 
     kv = [
         ("general.architecture", GGUF_TYPE_STRING, "clip"),
@@ -1115,7 +1120,8 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
     tensors.append(("v.patch_embd.weight", [ps, ps, 3, d_vis], qt_p, raw_p))
     weights["v.patch_embd.weight"] = deq_p
     add_f32("v.patch_embd.bias", (d_vis,), scale=0.02)
-    add_f32("v.class_embd", (d_vis,), scale=0.05)
+    if has_class_embd:
+        add_f32("v.class_embd", (d_vis,), scale=0.05)
     if not use_2d_rope:
         add_f32("v.position_embd.weight", (n_tok, d_vis), scale=0.04)
 
@@ -1145,78 +1151,93 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
     if not use_rmsnorm:
         add_f32("v.post_ln.bias", (d_vis,), scale=0.02)
 
-    # 2-layer MLP projector (mm.0 F16 + GELU + mm.2 F32 -> llm_n_embd)
     proj_in_dim = (4 * d_vis) if spatial_merge == 2 else d_vis
-    add_mat("mm.0.weight", GGML_F16, llm_n_embd, proj_in_dim, scale=0.06)
-    add_f32("mm.0.bias", (llm_n_embd,), scale=0.02)
-    add_mat("mm.2.weight", GGML_F32, llm_n_embd, llm_n_embd, scale=0.06)
-    add_f32("mm.2.bias", (llm_n_embd,), scale=0.02)
+    if siglip2_proj:
+        # Gemma 3/4 SigLIP-2 projector: mm.soft_emb_norm (RMSNorm) + mm.input_projection
+        add_f32("mm.soft_emb_norm.weight", (proj_in_dim,), scale=0.05, bias=1.0)
+        add_mat("mm.input_projection.weight", GGML_F16, llm_n_embd, proj_in_dim, scale=0.06)
+        add_f32("mm.input_projection.bias", (llm_n_embd,), scale=0.02)
+    else:
+        # 2-layer MLP projector (mm.0 F16 + GELU + mm.2 F32 -> llm_n_embd)
+        add_mat("mm.0.weight", GGML_F16, llm_n_embd, proj_in_dim, scale=0.06)
+        add_f32("mm.0.bias", (llm_n_embd,), scale=0.02)
+        add_mat("mm.2.weight", GGML_F32, llm_n_embd, llm_n_embd, scale=0.06)
+        add_f32("mm.2.bias", (llm_n_embd,), scale=0.02)
 
-    # Exact FP32 ViT reference
-    patches = np.zeros((n_patches, pdim), dtype=np.float32)
-    for py in range(grid):
-        for px in range(grid):
-            pidx = py * grid + px
-            for c in range(3):
-                for dy in range(ps):
-                    for dx in range(ps):
-                        val = float(rgb[py * ps + dy, px * ps + dx, c]) / 255.0
-                        patches[pidx, (c * ps + dy) * ps + dx] = (val - mean[c]) / std[c]
+    # Exact FP32 ViT reference helper (reusable for multi-image)
+    def encode_rgb_ref(rgb_arr: np.ndarray) -> np.ndarray:
+        patches = np.zeros((n_patches, pdim), dtype=np.float32)
+        for py in range(grid):
+            for px in range(grid):
+                pidx = py * grid + px
+                for c in range(3):
+                    for dy in range(ps):
+                        for dx in range(ps):
+                            val = float(rgb_arr[py * ps + dy, px * ps + dx, c]) / 255.0
+                            patches[pidx, (c * ps + dy) * ps + dx] = (val - mean[c]) / std[c]
 
-    pe = patches @ weights["v.patch_embd.weight"].T + weights["v.patch_embd.bias"]
-    x = np.vstack([weights["v.class_embd"][None, :], pe]).astype(np.float32)
-    if not use_2d_rope:
-        x = x + weights["v.position_embd.weight"]
+        pe = patches @ weights["v.patch_embd.weight"].T + weights["v.patch_embd.bias"]
+        x = np.vstack([weights["v.class_embd"][None, :], pe]).astype(np.float32) if has_class_embd else pe.astype(np.float32)
+        if not use_2d_rope:
+            x = x + weights["v.position_embd.weight"]
 
-    scale_att = np.float32(1.0 / math.sqrt(float(hd)))
-    for l in range(n_layer):
-        p = f"v.blk.{l}."
-        xn = (_rms_norm_f32(x, weights[p + "ln1.weight"], eps) if use_rmsnorm
-              else _layer_norm_f32(x, weights[p + "ln1.weight"], weights[p + "ln1.bias"], eps))
-        q = xn @ weights[p + "attn_q.weight"].T + weights[p + "attn_q.bias"]
-        k = xn @ weights[p + "attn_k.weight"].T + weights[p + "attn_k.bias"]
-        v = xn @ weights[p + "attn_v.weight"].T + weights[p + "attn_v.bias"]
-        if use_2d_rope:
-            q = _apply_rope_2d_f32(q, grid, n_head, hd, cls_skip=1, theta=10000.0)
-            k = _apply_rope_2d_f32(k, grid, n_head, hd, cls_skip=1, theta=10000.0)
-        qh = q.reshape(n_tok, n_head, hd).transpose(1, 0, 2)
-        kh = k.reshape(n_tok, n_head, hd).transpose(1, 0, 2)
-        vh = v.reshape(n_tok, n_head, hd).transpose(1, 0, 2)
-        scores = np.matmul(qh, kh.transpose(0, 2, 1)) * scale_att
-        scores = scores - np.max(scores, axis=-1, keepdims=True)
-        probs = np.exp(scores)
-        probs = probs / np.sum(probs, axis=-1, keepdims=True)
-        att = np.matmul(probs, vh).transpose(1, 0, 2).reshape(n_tok, d_vis)
-        x = x + (att @ weights[p + "attn_out.weight"].T + weights[p + "attn_out.bias"])
+        scale_att = np.float32(1.0 / math.sqrt(float(hd)))
+        for l in range(n_layer):
+            p = f"v.blk.{l}."
+            xn = (_rms_norm_f32(x, weights[p + "ln1.weight"], eps) if use_rmsnorm
+                  else _layer_norm_f32(x, weights[p + "ln1.weight"], weights[p + "ln1.bias"], eps))
+            q = xn @ weights[p + "attn_q.weight"].T + weights[p + "attn_q.bias"]
+            k = xn @ weights[p + "attn_k.weight"].T + weights[p + "attn_k.bias"]
+            v = xn @ weights[p + "attn_v.weight"].T + weights[p + "attn_v.bias"]
+            if use_2d_rope:
+                q = _apply_rope_2d_f32(q, grid, n_head, hd, cls_skip=cls_skip, theta=10000.0)
+                k = _apply_rope_2d_f32(k, grid, n_head, hd, cls_skip=cls_skip, theta=10000.0)
+            qh = q.reshape(n_tok, n_head, hd).transpose(1, 0, 2)
+            kh = k.reshape(n_tok, n_head, hd).transpose(1, 0, 2)
+            vh = v.reshape(n_tok, n_head, hd).transpose(1, 0, 2)
+            scores = np.matmul(qh, kh.transpose(0, 2, 1)) * scale_att
+            scores = scores - np.max(scores, axis=-1, keepdims=True)
+            probs = np.exp(scores)
+            probs = probs / np.sum(probs, axis=-1, keepdims=True)
+            att = np.matmul(probs, vh).transpose(1, 0, 2).reshape(n_tok, d_vis)
+            x = x + (att @ weights[p + "attn_out.weight"].T + weights[p + "attn_out.bias"])
 
-        xn2 = (_rms_norm_f32(x, weights[p + "ln2.weight"], eps) if use_rmsnorm
-               else _layer_norm_f32(x, weights[p + "ln2.weight"], weights[p + "ln2.bias"], eps))
-        ff_up = xn2 @ weights[p + "ffn_up.weight"].T + weights[p + "ffn_up.bias"]
-        if use_swiglu:
-            ff_gate = xn2 @ weights[p + "ffn_gate.weight"].T + weights[p + "ffn_gate.bias"]
-            ff = _swiglu_f32(ff_gate, ff_up)
-        else:
-            ff = gelu_tanh(ff_up) if use_gelu else _quick_gelu(ff_up)
-        x = x + (ff @ weights[p + "ffn_down.weight"].T + weights[p + "ffn_down.bias"])
+            xn2 = (_rms_norm_f32(x, weights[p + "ln2.weight"], eps) if use_rmsnorm
+                   else _layer_norm_f32(x, weights[p + "ln2.weight"], weights[p + "ln2.bias"], eps))
+            ff_up = xn2 @ weights[p + "ffn_up.weight"].T + weights[p + "ffn_up.bias"]
+            if use_swiglu:
+                ff_gate = xn2 @ weights[p + "ffn_gate.weight"].T + weights[p + "ffn_gate.bias"]
+                ff = _swiglu_f32(ff_gate, ff_up)
+            else:
+                ff = gelu_tanh(ff_up) if use_gelu else _quick_gelu(ff_up)
+            x = x + (ff @ weights[p + "ffn_down.weight"].T + weights[p + "ffn_down.bias"])
 
-    x = (_rms_norm_f32(x, weights["v.post_ln.weight"], eps) if use_rmsnorm
-         else _layer_norm_f32(x, weights["v.post_ln.weight"], weights["v.post_ln.bias"], eps))
-    if spatial_merge == 2:
-        og = grid // 2
-        patches_only = x[1:].reshape(grid, grid, d_vis)
-        merged = np.zeros((og * og, 4 * d_vis), dtype=np.float32)
-        for oy in range(og):
-            for ox in range(og):
-                ot = oy * og + ox
-                for sy in range(2):
-                    for sx in range(2):
-                        sub = sy * 2 + sx
-                        merged[ot, sub * d_vis:(sub + 1) * d_vis] = patches_only[oy * 2 + sy, ox * 2 + sx]
-        x = merged
-    h = gelu_tanh(x @ weights["mm.0.weight"].T + weights["mm.0.bias"])
-    vis_embeds = (h @ weights["mm.2.weight"].T + weights["mm.2.bias"]).astype(np.float32)
+        x = (_rms_norm_f32(x, weights["v.post_ln.weight"], eps) if use_rmsnorm
+             else _layer_norm_f32(x, weights["v.post_ln.weight"], weights["v.post_ln.bias"], eps))
+        if spatial_merge == 2:
+            og = grid // 2
+            patches_only = x[cls_skip:].reshape(grid, grid, d_vis)
+            merged = np.zeros((og * og, 4 * d_vis), dtype=np.float32)
+            for oy in range(og):
+                for ox in range(og):
+                    ot = oy * og + ox
+                    for sy in range(2):
+                        for sx in range(2):
+                            sub = sy * 2 + sx
+                            merged[ot, sub * d_vis:(sub + 1) * d_vis] = patches_only[oy * 2 + sy, ox * 2 + sx]
+            x = merged
+        if siglip2_proj:
+            x = _rms_norm_f32(x, weights["mm.soft_emb_norm.weight"], eps)
+            return (x @ weights["mm.input_projection.weight"].T + weights["mm.input_projection.bias"]).astype(np.float32)
+        h = gelu_tanh(x @ weights["mm.0.weight"].T + weights["mm.0.bias"])
+        return (h @ weights["mm.2.weight"].T + weights["mm.2.bias"]).astype(np.float32)
 
-    return kv, tensors, ppm_bytes, vis_embeds
+    if siglip2_proj:
+        rgb2, ppm_bytes2 = make_rgb_ppm(img_seed_offset + 1)
+        vis_embeds = np.vstack([encode_rgb_ref(rgb), encode_rgb_ref(rgb2)]).astype(np.float32)
+        return kv, tensors, [ppm_bytes, ppm_bytes2], vis_embeds
+
+    return kv, tensors, [ppm_bytes], encode_rgb_ref(rgb)
 
 
 ALL_MODELS = [
@@ -1232,6 +1253,7 @@ ALL_MODELS = [
     ("synth_vlm_merge2x2_qgelu", 197),
     ("synth_vlm_qwen25vl_swiglu", 208),
     ("synth_vlm_qwen25vl_rope2d", 225),
+    ("synth_vlm_gemma_siglip2_multi", 245),
 ]
 
 
@@ -1260,27 +1282,32 @@ def main() -> int:
 
     for mname, seed in ALL_MODELS:
         mmproj_path = ""
-        image_path = ""
+        image_paths = []
         ref_vis_emb = None
-        if mname in ("synth_vlm_mmproj", "synth_vlm_merge2x2_qgelu", "synth_vlm_qwen25vl_swiglu", "synth_vlm_qwen25vl_rope2d"):
+        if mname in ("synth_vlm_mmproj", "synth_vlm_merge2x2_qgelu", "synth_vlm_qwen25vl_swiglu", "synth_vlm_qwen25vl_rope2d", "synth_vlm_gemma_siglip2_multi"):
             cfg, kv, tensors, weights = build_synth_model("synth_q40_iq4nl_q3k", seed)
             gguf_path = os.path.join(work_dir, f"{mname}_llm.gguf")
             write_gguf(gguf_path, kv, tensors)
-            is_merge = mname in ("synth_vlm_merge2x2_qgelu", "synth_vlm_qwen25vl_swiglu", "synth_vlm_qwen25vl_rope2d")
+            is_merge = mname in ("synth_vlm_merge2x2_qgelu", "synth_vlm_qwen25vl_swiglu", "synth_vlm_qwen25vl_rope2d", "synth_vlm_gemma_siglip2_multi")
             is_q25 = mname in ("synth_vlm_qwen25vl_swiglu", "synth_vlm_qwen25vl_rope2d")
             is_rope2d = (mname == "synth_vlm_qwen25vl_rope2d")
-            v_kv, v_tensors, ppm_bytes, ref_vis_emb = build_synth_vlm_mmproj(
+            is_siglip2 = (mname == "synth_vlm_gemma_siglip2_multi")
+            v_kv, v_tensors, ppm_list, ref_vis_emb = build_synth_vlm_mmproj(
                 cfg["n_embd"], seed + 1000,
                 spatial_merge=(2 if is_merge else 1),
-                use_gelu=(not is_merge),
+                use_gelu=(is_siglip2 or not is_merge),
                 use_rmsnorm=is_q25,
                 use_swiglu=is_q25,
-                use_2d_rope=is_rope2d)
+                use_2d_rope=is_rope2d,
+                has_class_embd=(not is_siglip2),
+                siglip2_proj=is_siglip2)
             mmproj_path = os.path.join(work_dir, f"{mname}_mmproj.gguf")
-            image_path = os.path.join(work_dir, f"{mname}_img.ppm")
             write_gguf(mmproj_path, v_kv, v_tensors)
-            with open(image_path, "wb") as imgf:
-                imgf.write(ppm_bytes)
+            for idx, pb in enumerate(ppm_list):
+                ip = os.path.join(work_dir, f"{mname}_img{idx}.ppm")
+                with open(ip, "wb") as imgf:
+                    imgf.write(pb)
+                image_paths.append(ip)
             fsize_kb = (os.path.getsize(gguf_path) + os.path.getsize(mmproj_path)) / 1024.0
             ref_steps, ref_ids = run_fp32_reference(cfg, weights, prompt_ids, n_decode_steps=1, vision_embeds=ref_vis_emb)
         else:
@@ -1311,7 +1338,9 @@ def main() -> int:
                 "--dump-logits", dump_path,
             ]
             if mmproj_path:
-                cmd.extend(["--mmproj", mmproj_path, "--image", image_path])
+                cmd.extend(["--mmproj", mmproj_path])
+                for ip in image_paths:
+                    cmd.extend(["--image", ip])
             if args.device:
                 cmd.extend(["--device", args.device])
             proc = subprocess.run(cmd, capture_output=True, text=True)

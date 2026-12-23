@@ -1821,6 +1821,37 @@ static void test_vision_2d_rope_and_base64_image() {
   std::printf("[PASS] test_vision_2d_rope_and_base64_image\n");
 }
 
+static void test_vision_embed_cache_and_multi_image() {
+  strata::vision::VisionEmbedCache cache(2);
+  std::vector<float> e1 = {1.0f, 2.0f, 3.0f, 4.0f};
+  std::vector<float> e2 = {5.0f, 6.0f, 7.0f, 8.0f};
+  std::vector<float> e3 = {9.0f, 10.0f, 11.0f, 12.0f};
+  uint64_t k1 = strata::vision::VisionEmbedCache::make_key("mm.gguf", "data:image/bmp;base64,AAA");
+  uint64_t k2 = strata::vision::VisionEmbedCache::make_key("mm.gguf", "data:image/bmp;base64,BBB");
+  uint64_t k3 = strata::vision::VisionEmbedCache::make_key("mm.gguf", "data:image/bmp;base64,CCC");
+  assert(k1 != k2 && k2 != k3);
+
+  cache.put(k1, e1, 2, 2);
+  cache.put(k2, e2, 2, 2);
+  // Touch k1 so k2 becomes LRU
+  std::vector<float> out;
+  uint32_t nt = 0, ld = 0;
+  assert(cache.get(k1, out, nt, ld) && nt == 2 && ld == 2 && out == e1);
+  // Insert k3 -> evicts k2, keeps k1 and k3
+  cache.put(k3, e3, 2, 2);
+  assert(!cache.get(k2, out, nt, ld));
+  assert(cache.get(k1, out, nt, ld) && out == e1);
+  assert(cache.get(k3, out, nt, ld) && out == e3);
+
+  // JSON "images" array parsing (including data URI with comma)
+  std::vector<std::string> imgs;
+  std::string line = "{\"prompt\":\"compare\",\"images\":[\"img0.ppm\",\"data:image/bmp;base64,Qk0=\"]}";
+  assert(strata::vision::parse_json_str_array(line, "images", imgs));
+  assert(imgs.size() == 2 && imgs[0] == "img0.ppm" && imgs[1] == "data:image/bmp;base64,Qk0=");
+
+  std::printf("[PASS] test_vision_embed_cache_and_multi_image\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1848,6 +1879,7 @@ int main() {
   test_vision_quick_gelu_and_spatial_merge();
   test_vision_rmsnorm_and_swiglu();
   test_vision_2d_rope_and_base64_image();
+  test_vision_embed_cache_and_multi_image();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

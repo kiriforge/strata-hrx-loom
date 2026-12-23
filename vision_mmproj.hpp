@@ -597,6 +597,117 @@ inline void apply_rope_2d_ref(float* x, const float* cos_tbl, const float* sin_t
 }
 
 // ============================================================================
+// Host-RAM Vision Embedding LRU Cache (0 B VRAM) & JSON String Array Parser
+// ============================================================================
+struct VisionEmbedCache {
+  struct Entry {
+    uint64_t key = 0;
+    uint32_t n_tokens = 0;
+    uint32_t llm_dim = 0;
+    std::vector<float> embeds;
+  };
+  size_t max_entries = 8;
+  std::vector<Entry> entries;  // back() is most-recently used
+
+  explicit VisionEmbedCache(size_t cap = 8) : max_entries(cap) {}
+
+  static uint64_t fnv1a_bytes(const void* data, size_t len, uint64_t h = 14695981039346656037ULL) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+      h ^= static_cast<uint64_t>(p[i]);
+      h *= 1099511628211ULL;
+    }
+    return h;
+  }
+
+  static uint64_t make_key(const std::string& mmproj_path, const std::string& img_ref) {
+    uint64_t h = fnv1a_bytes(mmproj_path.data(), mmproj_path.size());
+    h = fnv1a_bytes("|", 1, h);
+    h = fnv1a_bytes(img_ref.data(), img_ref.size(), h);
+    if (img_ref.rfind("data:", 0) != 0) {
+      FILE* fp = std::fopen(img_ref.c_str(), "rb");
+      if (fp) {
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        h = fnv1a_bytes(&sz, sizeof(sz), h);
+        uint8_t head[64] = {};
+        size_t nr = std::fread(head, 1, sizeof(head), fp);
+        if (nr > 0) h = fnv1a_bytes(head, nr, h);
+        std::fclose(fp);
+      }
+    }
+    return h;
+  }
+
+  bool get(uint64_t key, std::vector<float>& out_embeds, uint32_t& out_n_tok, uint32_t& out_dim) {
+    for (size_t i = 0; i < entries.size(); ++i) {
+      if (entries[i].key == key) {
+        Entry e = std::move(entries[i]);
+        entries.erase(entries.begin() + static_cast<ptrdiff_t>(i));
+        out_embeds = e.embeds;
+        out_n_tok = e.n_tokens;
+        out_dim = e.llm_dim;
+        entries.push_back(std::move(e));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void put(uint64_t key, const std::vector<float>& embeds, uint32_t n_tok, uint32_t dim) {
+    if (max_entries == 0) return;
+    for (size_t i = 0; i < entries.size(); ++i) {
+      if (entries[i].key == key) {
+        entries.erase(entries.begin() + static_cast<ptrdiff_t>(i));
+        break;
+      }
+    }
+    if (entries.size() >= max_entries) {
+      entries.erase(entries.begin());
+    }
+    entries.push_back({key, n_tok, dim, embeds});
+  }
+};
+
+inline bool parse_json_str_array(const std::string& json, const std::string& key, std::vector<std::string>& out) {
+  out.clear();
+  std::string pat = "\"" + key + "\"";
+  size_t pos = json.find(pat);
+  if (pos == std::string::npos) return false;
+  pos = json.find(':', pos + pat.size());
+  if (pos == std::string::npos) return false;
+  ++pos;
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+  if (pos >= json.size() || json[pos] != '[') return false;
+  ++pos;
+  while (pos < json.size()) {
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == ',')) ++pos;
+    if (pos >= json.size() || json[pos] == ']') break;
+    if (json[pos] != '"') return false;
+    ++pos;
+    std::string item;
+    while (pos < json.size() && json[pos] != '"') {
+      if (json[pos] == '\\' && pos + 1 < json.size()) {
+        ++pos;
+        char c = json[pos];
+        if (c == 'n') item.push_back('\n');
+        else if (c == 'r') item.push_back('\r');
+        else if (c == 't') item.push_back('\t');
+        else item.push_back(c);
+      } else {
+        item.push_back(json[pos]);
+      }
+      ++pos;
+    }
+    if (pos >= json.size() || json[pos] != '"') return false;
+    ++pos;
+    if (!item.empty()) out.push_back(std::move(item));
+  }
+  return !out.empty();
+}
+
+// ============================================================================
 // AMD Streaming GPU Vision Engine (Zero Permanent VRAM Steal)
 // ============================================================================
 struct VisionMmprojEngine {
@@ -1259,6 +1370,20 @@ struct VisionMmprojEngine {
       b_proj_in = b_merged;
     }
 
+    // Optional Gemma 3/4 SigLIP-2 projector RMSNorm (mm.soft_emb_norm.weight)
+    if (tmeta.find("mm.soft_emb_norm.weight") != tmeta.end()) {
+      std::vector<float> sn_w;
+      if (!read_tensor_f32(fp, "mm.soft_emb_norm.weight", sn_w)) { std::fclose(fp); return false; }
+      hrx_hal_buffer_t* b_sn_w = upload_raw(sn_w.data(), sn_w.size() * sizeof(float));
+      hrx_hal_buffer_t* b_sn_out = gpu.alloc(rt, static_cast<size_t>(proj_n_tok) * proj_in_d * sizeof(float));
+      hrx_hal_kernel_t* k_sn = get_k(make_cfg(proj_n_tok, proj_in_d, proj_in_d, proj_in_d), "vis_rmsnorm_f32");
+      bool ok = b_sn_w && b_sn_out && k_sn && run_k(k_sn, {b_proj_in, b_sn_w, b_sn_out, b_eps});
+      gpu.free_now(b_sn_w);
+      if (!ok) { std::fclose(fp); return false; }
+      gpu.free_now(b_proj_in);
+      b_proj_in = b_sn_out;
+    }
+
     hrx_hal_buffer_t* b_proj_out = nullptr;
     uint32_t out_dim = cfg.proj_dim;
 
@@ -1320,6 +1445,49 @@ struct VisionMmprojEngine {
                    img.width, img.height, out_n_tokens, out_llm_dim, cfg.n_layer, total_submits, total_gpu_us / 1000.0);
     }
     return true;  // ~ScopedGpu() frees ALL remaining vision VRAM buffers & kernels here
+  }
+
+  // Multi-image streaming encoder with optional host-RAM LRU cache (0 B permanent VRAM).
+  bool encode_images_streaming(hrx_hal_runtime_t* rt,
+                               const std::string& kernel_dir,
+                               const std::vector<std::string>& image_paths,
+                               std::vector<float>& out_embeds,
+                               uint32_t& out_n_tokens,
+                               uint32_t& out_llm_dim,
+                               double* out_gpu_us = nullptr,
+                               FILE* log_fp = nullptr,
+                               VisionEmbedCache* cache = nullptr,
+                               uint32_t* out_cache_hits = nullptr) const {
+    out_embeds.clear();
+    out_n_tokens = 0;
+    out_llm_dim = 0;
+    double sum_gpu_us = 0.0;
+    uint32_t hits = 0;
+    for (const auto& img_ref : image_paths) {
+      std::vector<float> single_emb;
+      uint32_t nt = 0, ld = 0;
+      uint64_t key = cache ? VisionEmbedCache::make_key(gguf_path, img_ref) : 0;
+      if (cache && cache->get(key, single_emb, nt, ld)) {
+        ++hits;
+      } else {
+        double gu = 0.0;
+        if (!encode_image_streaming(rt, kernel_dir, img_ref, single_emb, nt, ld, &gu, log_fp)) {
+          return false;
+        }
+        sum_gpu_us += gu;
+        if (cache) cache->put(key, single_emb, nt, ld);
+      }
+      if (out_llm_dim == 0) out_llm_dim = ld;
+      else if (out_llm_dim != ld) {
+        std::fprintf(stderr, "FATAL [VISION] multi-image dim mismatch (%u vs %u)\n", ld, out_llm_dim);
+        return false;
+      }
+      out_embeds.insert(out_embeds.end(), single_emb.begin(), single_emb.end());
+      out_n_tokens += nt;
+    }
+    if (out_gpu_us) *out_gpu_us = sum_gpu_us;
+    if (out_cache_hits) *out_cache_hits = hits;
+    return !image_paths.empty();
   }
 };
 
