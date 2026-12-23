@@ -4952,19 +4952,37 @@ static int run_dense_transformer(GgufFile& model,
                 df_suffix_hits++;
               }
             }
-            if (!used_suffix) {
-              drafter->draft_block(ct, cp, eng, draft_toks, nullptr);
-            } else {
-              drafter->flush_pending_inject(nullptr);
-            }
-            int n_draft = std::min<int>((int)draft_toks.size(), max_v - 1);
-            verify_toks.clear();
-            verify_toks.reserve((size_t)(1 + n_draft));
-            verify_toks.push_back(ct);
-            for (int i = 0; i < n_draft; ++i) verify_toks.push_back(draft_toks[(size_t)i]);
-            eng.verify_block_dflash(verify_toks.data(), 1 + n_draft, cp, verify_preds, nullptr, log_fp);
+            int n_draft = 0;
             int32_t bonus_tok = 0;
-            int n_acc = strata::dflash::compute_dflash_accept(draft_toks.data(), n_draft, verify_preds.data(), bonus_tok);
+            int n_acc = 0;
+            std::vector<int32_t> acc_nodes, acc_toks;
+            if (eng.is_verify_tree_enabled()) {
+              strata::dflash::DFlashTree tree;
+              if (!used_suffix) {
+                drafter->draft_tree_block(ct, cp, max_v, max_v - 1, eng, tree, nullptr);
+              } else {
+                drafter->flush_pending_inject(nullptr);
+                int nd = std::min<int>((int)draft_toks.size(), max_v - 1);
+                strata::dflash::make_dflash_chain_tree(ct, draft_toks.data(), nd, tree);
+              }
+              n_draft = std::max(0, tree.count - 1);
+              eng.verify_tree_dflash(tree.tokens, tree.depth, tree.mask, tree.count, cp, verify_preds, nullptr, log_fp);
+              n_acc = strata::dflash::verify_dflash2_tree_greedy(tree, verify_preds.data(), acc_nodes, acc_toks, bonus_tok);
+            } else {
+              if (!used_suffix) {
+                drafter->draft_block(ct, cp, eng, draft_toks, nullptr);
+              } else {
+                drafter->flush_pending_inject(nullptr);
+              }
+              n_draft = std::min<int>((int)draft_toks.size(), max_v - 1);
+              verify_toks.clear();
+              verify_toks.reserve((size_t)(1 + n_draft));
+              verify_toks.push_back(ct);
+              for (int i = 0; i < n_draft; ++i) verify_toks.push_back(draft_toks[(size_t)i]);
+              eng.verify_block_dflash(verify_toks.data(), 1 + n_draft, cp, verify_preds, nullptr, log_fp);
+              n_acc = strata::dflash::compute_dflash_accept(draft_toks.data(), n_draft, verify_preds.data(), bonus_tok);
+              acc_toks.assign(draft_toks.begin(), draft_toks.begin() + n_acc);
+            }
             df_rounds++;
             df_total_acc += n_acc;
             df_total_drafted += n_draft;
@@ -4972,7 +4990,7 @@ static int run_dense_transformer(GgufFile& model,
               int next_cur = (used_suffix && n_acc >= 4) ? (sprop.tentative_cursor + n_acc + 1) : -1;
               std::vector<int32_t> committed;
               committed.reserve((size_t)(n_acc + 1));
-              for (int i = 0; i < n_acc; ++i) committed.push_back(draft_toks[(size_t)i]);
+              for (int i = 0; i < n_acc; ++i) committed.push_back(acc_toks[(size_t)i]);
               committed.push_back(bonus_tok);
               df_suffix.commit((int)committed.size(), committed.data(), next_cur);
               if (used_suffix) df_suffix.note_suffix_outcome(n_acc);
@@ -4982,13 +5000,16 @@ static int run_dense_transformer(GgufFile& model,
             int emitted_drafts = 0;
             bool stopped_mid = false;
             for (int i = 0; i < n_acc; ++i) {
-              int32_t dt = draft_toks[(size_t)i];
+              int32_t dt = acc_toks[(size_t)i];
               if (!emit_one(dt)) { stopped_mid = true; break; }
               cache_tokens.push_back(dt);
               emitted_drafts++;
               if (emitted >= avail_max) { stopped_mid = true; break; }
             }
             int n_commit = 1 + emitted_drafts;
+            if (eng.is_verify_tree_enabled()) {
+              eng.compact_tree_state(acc_nodes.data(), n_commit, cp, nullptr);
+            }
             drafter->defer_inject_context_ver(n_commit, cp, nullptr);
             cp += n_commit;
             ct = bonus_tok;
@@ -5188,8 +5209,9 @@ static int run_dense_transformer(GgufFile& model,
         int df_total_acc = 0;
         int df_total_drafted = 0;
         int df_suffix_hits = 0;
-        double df_draft_ms = 0.0, df_verify_ms = 0.0, df_inject_ms = 0.0;
-        double df_draft_gpu_ms = 0.0, df_verify_gpu_ms = 0.0, df_inject_gpu_ms = 0.0;
+        int df_tree_branch_hits = 0;
+        double df_draft_ms = 0.0, df_verify_ms = 0.0, df_inject_ms = 0.0, df_compact_ms = 0.0;
+        double df_draft_gpu_ms = 0.0, df_verify_gpu_ms = 0.0, df_inject_gpu_ms = 0.0, df_compact_gpu_ms = 0.0;
         const bool use_df_suffix = (suffix_mode == "1") || (suffix_mode == "auto" && dflash_active);
         strata::dflash::SuffixDrafter df_suffix;
         if (use_df_suffix) {
@@ -5234,33 +5256,70 @@ static int run_dense_transformer(GgufFile& model,
                 df_suffix_hits++;
               }
             }
-            if (!used_suffix) {
-              drafter->draft_block(ct, cp, eng, draft_toks, &d_us);
-              df_draft_ms += (now_ms() - td_s);
-              df_draft_gpu_ms += d_us / 1000.0;
-            } else {
-              double ti_f = now_ms(), i_f_us = 0.0;
-              drafter->flush_pending_inject(&i_f_us);
-              if (i_f_us > 0.0) { df_inject_ms += (now_ms() - ti_f); df_inject_gpu_ms += i_f_us / 1000.0; }
-            }
-
-            int n_draft = std::min<int>((int)draft_toks.size(), max_v - 1);
-            verify_toks.clear();
-            verify_toks.reserve((size_t)(1 + n_draft));
-            verify_toks.push_back(ct);
-            for (int i = 0; i < n_draft; ++i) verify_toks.push_back(draft_toks[(size_t)i]);
-
-            double tv_s = now_ms();
-            double v_us = 0.0;
-            eng.verify_block_dflash(verify_toks.data(), 1 + n_draft, cp, verify_preds, &v_us, log_fp);
-            df_verify_ms += (now_ms() - tv_s);
-            df_verify_gpu_ms += v_us / 1000.0;
-            gpu_sum_ms += v_us / 1000.0;
-            gpu_steps++;
-
+            int n_draft = 0;
             int32_t bonus_tok = 0;
-            int n_acc = strata::dflash::compute_dflash_accept(draft_toks.data(), n_draft, verify_preds.data(), bonus_tok);
+            int n_acc = 0;
+            std::vector<int32_t> acc_nodes, acc_toks;
+            if (eng.is_verify_tree_enabled()) {
+              strata::dflash::DFlashTree tree;
+              if (!used_suffix) {
+                drafter->draft_tree_block(ct, cp, max_v, max_v - 1, eng, tree, &d_us);
+                df_draft_ms += (now_ms() - td_s);
+                df_draft_gpu_ms += d_us / 1000.0;
+              } else {
+                double ti_f = now_ms(), i_f_us = 0.0;
+                drafter->flush_pending_inject(&i_f_us);
+                if (i_f_us > 0.0) { df_inject_ms += (now_ms() - ti_f); df_inject_gpu_ms += i_f_us / 1000.0; }
+                int nd = std::min<int>((int)draft_toks.size(), max_v - 1);
+                strata::dflash::make_dflash_chain_tree(ct, draft_toks.data(), nd, tree);
+              }
+              n_draft = std::max(0, tree.count - 1);
+              double tv_s = now_ms();
+              double v_us = 0.0;
+              eng.verify_tree_dflash(tree.tokens, tree.depth, tree.mask, tree.count, cp, verify_preds, &v_us, log_fp);
+              df_verify_ms += (now_ms() - tv_s);
+              df_verify_gpu_ms += v_us / 1000.0;
+              gpu_sum_ms += v_us / 1000.0;
+              gpu_steps++;
+              n_acc = strata::dflash::verify_dflash2_tree_greedy(tree, verify_preds.data(), acc_nodes, acc_toks, bonus_tok);
+            } else {
+              if (!used_suffix) {
+                drafter->draft_block(ct, cp, eng, draft_toks, &d_us);
+                df_draft_ms += (now_ms() - td_s);
+                df_draft_gpu_ms += d_us / 1000.0;
+              } else {
+                double ti_f = now_ms(), i_f_us = 0.0;
+                drafter->flush_pending_inject(&i_f_us);
+                if (i_f_us > 0.0) { df_inject_ms += (now_ms() - ti_f); df_inject_gpu_ms += i_f_us / 1000.0; }
+              }
+
+              n_draft = std::min<int>((int)draft_toks.size(), max_v - 1);
+              verify_toks.clear();
+              verify_toks.reserve((size_t)(1 + n_draft));
+              verify_toks.push_back(ct);
+              for (int i = 0; i < n_draft; ++i) verify_toks.push_back(draft_toks[(size_t)i]);
+
+              double tv_s = now_ms();
+              double v_us = 0.0;
+              eng.verify_block_dflash(verify_toks.data(), 1 + n_draft, cp, verify_preds, &v_us, log_fp);
+              df_verify_ms += (now_ms() - tv_s);
+              df_verify_gpu_ms += v_us / 1000.0;
+              gpu_sum_ms += v_us / 1000.0;
+              gpu_steps++;
+
+              n_acc = strata::dflash::compute_dflash_accept(draft_toks.data(), n_draft, verify_preds.data(), bonus_tok);
+              acc_toks.assign(draft_toks.begin(), draft_toks.begin() + n_acc);
+            }
             int n_commit = n_acc + 1;
+
+            if (eng.is_verify_tree_enabled()) {
+              double tc_s = now_ms(), c_us = 0.0;
+              if (eng.compact_tree_state(acc_nodes.data(), n_commit, cp, &c_us)) {
+                df_tree_branch_hits++;
+                df_compact_ms += (now_ms() - tc_s);
+                df_compact_gpu_ms += c_us / 1000.0;
+              }
+            }
 
             double ti_s = now_ms();
             double i_us = 0.0;
@@ -5277,7 +5336,7 @@ static int run_dense_transformer(GgufFile& model,
               int next_cur = (used_suffix && n_acc >= 4) ? (sprop.tentative_cursor + n_acc + 1) : -1;
               std::vector<int32_t> committed;
               committed.reserve((size_t)(n_acc + 1));
-              for (int i = 0; i < n_acc; ++i) committed.push_back(draft_toks[(size_t)i]);
+              for (int i = 0; i < n_acc; ++i) committed.push_back(acc_toks[(size_t)i]);
               committed.push_back(bonus_tok);
               df_suffix.commit((int)committed.size(), committed.data(), next_cur);
               if (used_suffix) df_suffix.note_suffix_outcome(n_acc);
@@ -5286,7 +5345,7 @@ static int run_dense_transformer(GgufFile& model,
 
             bool stop_hit = false;
             for (int i = 0; i < n_acc; ++i) {
-              int32_t dt = draft_toks[(size_t)i];
+              int32_t dt = acc_toks[(size_t)i];
               gen_ids.push_back(dt);
               std::string dp = decode_piece(dt);
               gen_text += dp;
@@ -5321,11 +5380,21 @@ static int run_dense_transformer(GgufFile& model,
         double df_mean_acc = df_rounds > 0 ? ((double)(df_total_acc + df_rounds) / (double)df_rounds) : 0.0;
         double df_acc_rate = df_total_drafted > 0 ? (100.0 * df_total_acc / df_total_drafted) : 0.0;
         if (df_rounds > 0) {
-          std::printf("\n[DFLASH2] rounds=%d total_gen=%zu mean_accept=%.2f accept_rate=%.2f%% suffix_hits=%d/%d "
-                      "draft_ms=%.2f(gpu=%.2f) verify_ms=%.2f(gpu=%.2f) inject_ms=%.2f(gpu=%.2f) e2e_tps=%.2f\n",
-                      df_rounds, gen_ids.size(), df_mean_acc, df_acc_rate, df_suffix_hits, df_rounds,
-                      df_draft_ms, df_draft_gpu_ms, df_verify_ms, df_verify_gpu_ms,
-                      df_inject_ms, df_inject_gpu_ms, e2e_tps);
+          if (eng.is_verify_tree_enabled()) {
+            std::printf("\n[DFLASH2] rounds=%d total_gen=%zu mean_accept=%.2f accept_rate=%.2f%% suffix_hits=%d/%d "
+                        "tree=1 branch_hits=%d/%d compact_ms=%.2f(gpu=%.2f) "
+                        "draft_ms=%.2f(gpu=%.2f) verify_ms=%.2f(gpu=%.2f) inject_ms=%.2f(gpu=%.2f) e2e_tps=%.2f\n",
+                        df_rounds, gen_ids.size(), df_mean_acc, df_acc_rate, df_suffix_hits, df_rounds,
+                        df_tree_branch_hits, df_rounds, df_compact_ms, df_compact_gpu_ms,
+                        df_draft_ms, df_draft_gpu_ms, df_verify_ms, df_verify_gpu_ms,
+                        df_inject_ms, df_inject_gpu_ms, e2e_tps);
+          } else {
+            std::printf("\n[DFLASH2] rounds=%d total_gen=%zu mean_accept=%.2f accept_rate=%.2f%% suffix_hits=%d/%d "
+                        "draft_ms=%.2f(gpu=%.2f) verify_ms=%.2f(gpu=%.2f) inject_ms=%.2f(gpu=%.2f) e2e_tps=%.2f\n",
+                        df_rounds, gen_ids.size(), df_mean_acc, df_acc_rate, df_suffix_hits, df_rounds,
+                        df_draft_ms, df_draft_gpu_ms, df_verify_ms, df_verify_gpu_ms,
+                        df_inject_ms, df_inject_gpu_ms, e2e_tps);
+          }
         }
         size_t disp_per_tok = eng.full_items.size();
         if (disp_per_tok == 0) {

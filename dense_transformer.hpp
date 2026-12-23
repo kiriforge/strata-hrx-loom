@@ -1150,6 +1150,13 @@ struct DenseTransformerEngine {
   hrx_hal_cmdbuf_t* vf_head_cmd = nullptr;
   std::vector<DispatchItem> vf_head_items;
   std::vector<hrx_hal_dispatch_desc_t> vf_head_descs;
+  // r10d: M=16 DFlash-2 Tree Speculative Decoding state
+  bool vf_tree_enabled = false;
+  hrx_hal_buffer_t* vf_tree_info = nullptr;          // 32xi32: [depth[0..15], mask[0..15]]
+  hrx_hal_buffer_t* vf_tree_compact_meta = nullptr;  // 20xi32: [n_commit, base_pos, 0, 0, src_node[0..15]]
+  hrx_hal_cmdbuf_t* vf_tree_compact_cmd = nullptr;
+  std::vector<DispatchItem> vf_tree_compact_items;
+  std::vector<hrx_hal_dispatch_desc_t> vf_tree_compact_descs;
 
   ~DenseTransformerEngine() {
     if (full_cmd) hrx_hal_cmdbuf_destroy(full_cmd);
@@ -1164,6 +1171,7 @@ struct DenseTransformerEngine {
     if (vf_prefix_cmd) hrx_hal_cmdbuf_destroy(vf_prefix_cmd);
     for (auto* c : vf_staging_cmds) if (c) hrx_hal_cmdbuf_destroy(c);
     if (vf_head_cmd) hrx_hal_cmdbuf_destroy(vf_head_cmd);
+    if (vf_tree_compact_cmd) hrx_hal_cmdbuf_destroy(vf_tree_compact_cmd);
     for (auto& kv : kernels) hrx_hal_kernel_destroy(kv.second);
     for (auto* b : owned_buffers) hrx_hal_buffer_destroy(b);
   }
@@ -2836,19 +2844,60 @@ struct DenseTransformerEngine {
     hrx_hal_buffer_t* fa_part_o = nullptr;
     hrx_hal_buffer_t* fa_part_ml = nullptr;
     bool allow_gu_fused = false;
+    hrx_hal_buffer_t* tree_info = nullptr;
   };
 
-  // Emit WMMA FA2 causal attention (gfx12, hd in {128,256}) into s.qdim_f16, optionally Split-KV + combine.
+  static bool use_dflash_tree_env() {
+    if (const char* e = std::getenv("STRATA_HRX_DF_TREE")) {
+      return std::string(e) != "0";
+    }
+    return true;
+  }
+  bool is_verify_tree_enabled() const { return vf_tree_enabled; }
+
+  std::string base_tree_cfg(int max_m, int kv_split = 1, size_t feat_dim = 0) const {
+    std::ostringstream tc;
+    tc << "config.def @tr.n_head = " << cfg.n_head << " : index\n"
+       << "config.def @tr.n_kv = " << cfg.n_head_kv << " : index\n"
+       << "config.def @tr.head_dim = " << cfg.head_dim << " : index\n"
+       << "config.def @tr.max_seq = " << cfg.max_seq << " : index\n"
+       << "config.def @tr.max_m = " << max_m << " : index\n"
+       << "config.def @tr.kv_split = " << std::max(1, kv_split) << " : index\n";
+    if (feat_dim > 0) {
+      tc << "config.def @tr.feat_dim = " << feat_dim << " : index\n";
+    }
+    return tc.str();
+  }
+
+  // Emit WMMA FA2 causal (or tree-masked when s.tree_info != nullptr) attention into s.qdim_f16.
   void emit_wmma_fa2_attn(std::vector<DispatchItem>& list, const PfScratch& s, uint32_t l, hrx_hal_buffer_t* pa) {
     auto& lw = layers[l];
+    bool split_ok = (s.fa_kv_split > 1 && s.fa_part_o && s.fa_part_ml && s.max_m <= 32 &&
+                     (kv_type == KV_F16 || kv_type == KV_Q8_0));
+    if (s.tree_info) {
+      std::string tc = base_tree_cfg(s.max_m, split_ok ? s.fa_kv_split : 1);
+      if (split_ok) {
+        const char* sp_sym = (kv_type == KV_F16) ? "dt_tree_attn_gqa_f16_f16kv_split"
+                                                 : "dt_tree_attn_gqa_f16_q8kv_split";
+        push_gz(list, get_kernel("dflash_tree_gfx12.loom", tc, sp_sym),
+                {s.q, lw.kcache, lw.vcache, s.fa_part_o, s.fa_part_ml, pa, s.meta, s.tree_info}, (uint32_t)s.fa_kv_split);
+        push(list, get_kernel("dflash_tree_gfx12.loom", tc, "dt_tree_attn_split_combine_f16"),
+             {s.fa_part_o, s.fa_part_ml, s.qdim_f16, s.meta});
+        return;
+      }
+      const char* fa_sym = (kv_type == KV_F16) ? "dt_tree_attn_gqa_f16_f16kv"
+                         : (kv_type == KV_Q8_0) ? "dt_tree_attn_gqa_f16_q8kv"
+                         : "dt_tree_attn_gqa_f16_f32kv_ring";
+      push(list, get_kernel("dflash_tree_gfx12.loom", tc, fa_sym),
+           {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta, s.tree_info});
+      return;
+    }
     std::ostringstream ac;
     ac << "config.def @wa.n_head = " << cfg.n_head << " : index\n"
        << "config.def @wa.n_kv = " << cfg.n_head_kv << " : index\n"
        << "config.def @wa.head_dim = " << cfg.head_dim << " : index\n"
        << "config.def @wa.max_seq = " << cfg.max_seq << " : index\n"
        << "config.def @wa.max_m = " << s.max_m << " : index\n";
-    bool split_ok = (s.fa_kv_split > 1 && s.fa_part_o && s.fa_part_ml && s.max_m <= 32 &&
-                     (kv_type == KV_F16 || kv_type == KV_Q8_0));
     if (split_ok) {
       ac << "config.def @wa.kv_split = " << s.fa_kv_split << " : index\n";
       const char* sp_sym = (kv_type == KV_F16) ? "wmma_fa2_gqa_causal_f16_f16kv_split"
@@ -3513,6 +3562,17 @@ struct DenseTransformerEngine {
                              : (kv_type == KV_Q8_0) ? "pd_qknorm_rope_kv_write_batch_q8_0"
                              : "pd_qknorm_rope_kv_write_batch_f32_ring";
     auto* k_qknorm_rope = get_kernel("prefill_dense_ops.loom", pc, pf_kv_wr_sym);
+    auto emit_qknorm_rope = [&](hrx_hal_buffer_t* qn, hrx_hal_buffer_t* kn, hrx_hal_buffer_t* cs_buf) {
+      if (s.tree_info) {
+        const char* tr_wr_sym = (kv_type == KV_F16) ? "dt_tree_qknorm_rope_kv_write_f16"
+                              : (kv_type == KV_Q8_0) ? "dt_tree_qknorm_rope_kv_write_q8_0"
+                              : "dt_tree_qknorm_rope_kv_write_f32_ring";
+        push(list, get_kernel("dflash_tree_gfx12.loom", base_tree_cfg(s.max_m), tr_wr_sym),
+             {s.q, s.k, s.v, qn, kn, cs_buf, lw.kcache, lw.vcache, layer_qk_flags5[l], s.meta, s.tree_info});
+      } else {
+        push(list, k_qknorm_rope, {s.q, s.k, s.v, qn, kn, cs_buf, lw.kcache, lw.vcache, layer_qk_flags5[l], s.meta});
+      }
+    };
     auto* k_res_add = get_kernel("prefill_dense_ops.loom", pc, "pd_residual_add_batch");
     auto* k_res_rn = get_kernel("prefill_dense_ops.loom", pc, "pd_residual_rmsnorm_add_batch");
 
@@ -3688,8 +3748,7 @@ struct DenseTransformerEngine {
       hrx_hal_buffer_t* qn = has_qk ? lw.q_norm : lw.attn_norm;
       hrx_hal_buffer_t* kn = has_qk ? lw.k_norm : lw.attn_norm;
       hrx_hal_buffer_t* cs_buf = cfg.layer_is_global((int)l) ? b_cos_sin_global : b_cos_sin_swa;
-      push(list, k_qknorm_rope, {s.q, s.k, s.v, qn, kn, cs_buf, lw.kcache, lw.vcache,
-                                 layer_qk_flags5[l], s.meta});
+      emit_qknorm_rope(qn, kn, cs_buf);
       hrx_hal_buffer_t* pa = layer_attn_params4[l];
       if (hrx_hal_runtime_is_gfx12(rt) != 0 && (cfg.head_dim == 128 || cfg.head_dim == 256)) {
         emit_wmma_fa2_attn(list, s, l, pa);
@@ -3899,11 +3958,20 @@ struct DenseTransformerEngine {
       if (sym == "pd_add_bias_batch") return {it.bufs[0]};
       if (sym == "pd_splitk_reduce_f32") return {it.bufs[1]};
       if (sym == "pd_qknorm_rope_kv_write_batch" || sym == "pd_qknorm_rope_kv_write_batch_f32_ring" ||
-          sym == "pd_qknorm_rope_kv_write_batch_f16" || sym == "pd_qknorm_rope_kv_write_batch_q8_0")
+          sym == "pd_qknorm_rope_kv_write_batch_f16" || sym == "pd_qknorm_rope_kv_write_batch_q8_0" ||
+          sym == "dt_tree_qknorm_rope_kv_write_f32_ring" || sym == "dt_tree_qknorm_rope_kv_write_f16" ||
+          sym == "dt_tree_qknorm_rope_kv_write_q8_0")
         return {it.bufs[0], it.bufs[1], it.bufs[6], it.bufs[7]};
-      if (sym == "wmma_fa2_gqa_causal_f16_q8kv_split" || sym == "wmma_fa2_gqa_causal_f16_f16kv_split")
+      if (sym == "wmma_fa2_gqa_causal_f16_q8kv_split" || sym == "wmma_fa2_gqa_causal_f16_f16kv_split" ||
+          sym == "dt_tree_attn_gqa_f16_q8kv_split" || sym == "dt_tree_attn_gqa_f16_f16kv_split")
         return {it.bufs[3], it.bufs[4]};
-      if (sym == "wa_fa2_split_combine_f16") return {it.bufs[2]};
+      if (sym == "wa_fa2_split_combine_f16" || sym == "dt_tree_attn_split_combine_f16") return {it.bufs[2]};
+      if (sym == "dt_tree_attn_gqa_f16_f32kv_ring" || sym == "dt_tree_attn_gqa_f16_f16kv" ||
+          sym == "dt_tree_attn_gqa_f16_q8kv")
+        return {it.bufs[3]};
+      if (sym == "dt_tree_compact_kv_q8_0" || sym == "dt_tree_compact_kv_f16" || sym == "dt_tree_compact_kv_f32")
+        return {it.bufs[0], it.bufs[1]};
+      if (sym == "dt_tree_compact_feats_f16") return {it.bufs[0]};
       if (sym == "wmma_fa2_gqa_causal_f16" || sym == "wmma_fa2_gqa_causal_f16_f32kv_ring" ||
           sym == "wmma_fa2_gqa_causal_f16_f16kv" || sym == "wmma_fa2_gqa_causal_f16_q8kv" ||
           sym == "pd_gqa_prefill_causal_f16" || sym == "pd_gqa_prefill_causal_f16_f32kv_ring" ||
@@ -4060,9 +4128,17 @@ struct DenseTransformerEngine {
       for (uint32_t l = 0; l < cfg.n_layer; ++l) if (use_vf_gu_fused_for_layer(l)) vf_gu_layers++;
     }
     bool vf_gu = (vf_gu_layers > 0);
+    vf_tree_enabled = use_dflash_tree_env() && !vf_use_dp4a && (M > 1 && M <= 16) &&
+                      (hrx_hal_runtime_is_gfx12(rt) != 0) &&
+                      (cfg.head_dim == 128 || cfg.head_dim == 256);
+    if (vf_tree_enabled) {
+      vf_tree_info = alloc_vram(32 * 4, true);
+      vf_tree_compact_meta = alloc_vram(20 * 4, true);
+    }
     if (log_fp) {
-      std::fprintf(log_fp, "[DT-VF] opt: fa_kv_split=%d gu_fused=%d(%d/%u) wmma_16x64=%d w1=%d\n",
-                   vf_fa_kv_split, vf_gu ? 1 : 0, vf_gu_layers, cfg.n_layer, use_wmma_16x64() ? 1 : 0, vf_w1 ? 1 : 0);
+      std::fprintf(log_fp, "[DT-VF] opt: fa_kv_split=%d gu_fused=%d(%d/%u) wmma_16x64=%d w1=%d tree=%d\n",
+                   vf_fa_kv_split, vf_gu ? 1 : 0, vf_gu_layers, cfg.n_layer, use_wmma_16x64() ? 1 : 0,
+                   vf_w1 ? 1 : 0, vf_tree_enabled ? 1 : 0);
     }
     std::function<hrx_hal_buffer_t*(int, uint64_t)> get_vf_w1_meta = [&](int sk, uint64_t rows) -> hrx_hal_buffer_t* {
       uint64_t key = ((uint64_t)(uint32_t)sk << 32) | (rows & 0xFFFFFFFFULL);
@@ -4101,6 +4177,7 @@ struct DenseTransformerEngine {
     vs.fa_part_ml = vf_fa_part_ml;
     vs.allow_gu_fused = vf_gu;
     vs.df_feats_f16 = df_ver_feats_f16; vs.df_pack_meta = &df_pack_meta_ver;
+    vs.tree_info = vf_tree_enabled ? vf_tree_info : nullptr;
 
     auto emit_vf_head = [&](std::vector<DispatchItem>& list) {
       const auto& lmt = tmeta.at(lm_head_name);
@@ -4163,6 +4240,25 @@ struct DenseTransformerEngine {
       emit_vf_head(vf_head_items);
       vf_head_cmd = compile_pf_minbar(vf_head_items, vf_head_descs, "VF-HEAD", log_fp, M);
     }
+    if (vf_tree_enabled) {
+      vf_tree_compact_items.clear();
+      size_t feat_dim = n_taps * (size_t)cfg.n_embd;
+      std::string tc = base_tree_cfg(M, 1, feat_dim);
+      const char* cmp_kv_sym = (kv_type == KV_F16) ? "dt_tree_compact_kv_f16"
+                             : (kv_type == KV_Q8_0) ? "dt_tree_compact_kv_q8_0"
+                             : "dt_tree_compact_kv_f32";
+      auto* k_cmp_kv = get_kernel("dflash_tree_gfx12.loom", tc, cmp_kv_sym);
+      for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+        push(vf_tree_compact_items, k_cmp_kv,
+             {layers[l].kcache, layers[l].vcache, layer_qk_flags5[l], vf_tree_compact_meta});
+      }
+      if (df_ver_feats_f16 && feat_dim > 0) {
+        push(vf_tree_compact_items, get_kernel("dflash_tree_gfx12.loom", tc, "dt_tree_compact_feats_f16"),
+             {df_ver_feats_f16, vf_tree_compact_meta});
+      }
+      vf_tree_compact_cmd = compile_pf_minbar(vf_tree_compact_items, vf_tree_compact_descs,
+                                              "VF-TREE-COMPACT", log_fp, M);
+    }
     vf_initialized = true;
   }
 
@@ -4172,6 +4268,72 @@ struct DenseTransformerEngine {
                            std::vector<int32_t>& out_preds, double* out_gpu_us = nullptr,
                            FILE* log_fp = nullptr) {
     ensure_verify_init(log_fp);
+    if (vf_tree_enabled) {
+      int32_t depths[16] = {};
+      uint32_t masks[16] = {};
+      for (int i = 0; i < std::min(m_actual, 16); ++i) {
+        depths[i] = i;
+        masks[i] = (i == 0) ? 1u : (masks[i - 1] | (1u << (uint32_t)i));
+      }
+      verify_tree_dflash(tokens, depths, masks, m_actual, base_pos, out_preds, out_gpu_us, log_fp);
+      return;
+    }
+    verify_block_dflash_impl(tokens, m_actual, base_pos, out_preds, out_gpu_us);
+  }
+
+  void verify_tree_dflash(const int32_t* tokens, const int32_t* depths, const uint32_t* masks,
+                          int m_actual, int32_t base_pos,
+                          std::vector<int32_t>& out_preds, double* out_gpu_us = nullptr,
+                          FILE* log_fp = nullptr) {
+    ensure_verify_init(log_fp);
+    if (vf_tree_enabled && vf_tree_info) {
+      int32_t tinfo[32] = {};
+      int n = std::min(std::max(0, m_actual), 16);
+      for (int i = 0; i < n; ++i) {
+        tinfo[i] = depths[i];
+        tinfo[16 + i] = (int32_t)masks[i];
+      }
+      char err[512] = {};
+      if (hrx_hal_buffer_upload(rt, vf_tree_info, tinfo, sizeof(tinfo), err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DT-VF] upload vf_tree_info: %s\n", err);
+        std::exit(1);
+      }
+    }
+    verify_block_dflash_impl(tokens, m_actual, base_pos, out_preds, out_gpu_us);
+  }
+
+  // Compacts accepted tree path nodes a_0 < a_1 < ... < a_{n_commit-1} in-place.
+  // Fast path: returns false (0 GPU dispatches) if accepted_nodes[i] == i for all i.
+  bool compact_tree_state(const int32_t* accepted_nodes, int n_commit, int32_t base_pos,
+                          double* out_gpu_us = nullptr) {
+    if (out_gpu_us) *out_gpu_us = 0.0;
+    if (!vf_tree_enabled || !vf_tree_compact_cmd || n_commit <= 1) return false;
+    bool contiguous = true;
+    for (int i = 0; i < n_commit; ++i) {
+      if (accepted_nodes[i] != i) { contiguous = false; break; }
+    }
+    if (contiguous) return false;
+    int32_t cmeta[20] = {};
+    cmeta[0] = n_commit;
+    cmeta[1] = base_pos;
+    int n = std::min(n_commit, 16);
+    for (int i = 0; i < n; ++i) cmeta[4 + i] = accepted_nodes[i];
+    char err[512] = {};
+    if (hrx_hal_buffer_upload(rt, vf_tree_compact_meta, cmeta, sizeof(cmeta), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT-VF] upload vf_tree_compact_meta: %s\n", err);
+      std::exit(1);
+    }
+    double gu = 0.0;
+    if (hrx_hal_cmdbuf_execute(rt, vf_tree_compact_cmd, &gu, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT-VF] vf_tree_compact_cmd exec: %s\n", err);
+      std::exit(1);
+    }
+    if (out_gpu_us) *out_gpu_us = gu;
+    return true;
+  }
+
+  void verify_block_dflash_impl(const int32_t* tokens, int m_actual, int32_t base_pos,
+                                std::vector<int32_t>& out_preds, double* out_gpu_us) {
     char err[512] = {};
     vf_h_flat_buf.resize((size_t)m_actual * (size_t)cfg.n_embd);
     for (int t = 0; t < m_actual; ++t) {

@@ -165,6 +165,229 @@ inline int compute_dflash_accept(
   return n_acc;
 }
 
+// ===========================================================================
+// r10d: M=16 Dynamic Tree Speculative Decoding (zero extra GPU drafter compute)
+// ===========================================================================
+// Invariants guaranteed by build_dflash2_tree_m16 & make_dflash_chain_tree:
+//   - count in [1, 16], node 0 is always the anchor token at depth 0 (parent[0] = -1, mask[0] = 1).
+//   - Topological order: parent[i] < i for every i in [1, count-1].
+//   - Any accepted root-to-node path [a_0, a_1, ..., a_{k-1}] therefore satisfies
+//     0 = a_0 < a_1 < ... < a_{k-1} < count <= 16, hence a_i >= i for all i,
+//     making ascending in-place KV/feature compaction 100% race-free.
+struct DFlashTree {
+  int count = 0;
+  int32_t tokens[16] = {};
+  int32_t parent[16] = {};
+  int32_t depth[16] = {};
+  uint32_t mask[16] = {};
+};
+
+inline void make_dflash_chain_tree(
+    int32_t anchor_id,
+    const int32_t* draft_toks,
+    int n_draft,
+    DFlashTree& out) {
+  int n = std::min(std::max(0, n_draft), 15);
+  out.count = 1 + n;
+  out.tokens[0] = anchor_id;
+  out.parent[0] = -1;
+  out.depth[0] = 0;
+  out.mask[0] = 1u;
+  for (int i = 0; i < n; ++i) {
+    int idx = i + 1;
+    out.tokens[idx] = draft_toks[i];
+    out.parent[idx] = idx - 1;
+    out.depth[idx] = idx;
+    out.mask[idx] = out.mask[idx - 1] | (1u << (uint32_t)idx);
+  }
+}
+
+// Best-first max-cumulative-log-probability tree builder (maximizes E[accepted tokens]
+// under the DFlash-2 conditional selector distribution, using at most 15*top_k BF16 dots).
+inline void build_dflash2_tree_m16(
+    int32_t anchor_id,
+    const int32_t* cand_ids,      // [block_size * top_k]
+    const float* unary_vals,      // [block_size * top_k]
+    const float* gates,           // [block_size * rank]
+    const uint16_t* prev_bf16,    // [vocab_size * rank]
+    const uint16_t* next_bf16,    // [vocab_size * rank]
+    uint32_t block_size,
+    uint32_t top_k,
+    uint32_t rank,
+    uint32_t vocab_size,
+    bool softcap_post,
+    float final_softcap,
+    int max_nodes,
+    int max_depth,
+    float temp,
+    int max_branch,
+    DFlashTree& out) {
+  out = DFlashTree{};
+  out.count = 1;
+  out.tokens[0] = anchor_id;
+  out.parent[0] = -1;
+  out.depth[0] = 0;
+  out.mask[0] = 1u;
+
+  int node_cap = std::min(std::max(1, max_nodes), std::min<int>((int)block_size, 16));
+  int depth_cap = std::min(std::max(0, max_depth), std::min<int>((int)block_size - 1, 15));
+  if (node_cap <= 1 || depth_cap <= 0 || top_k == 0 || rank == 0 || vocab_size == 0) return;
+
+  float inv_temp = (temp > 1e-4f) ? (1.0f / temp) : 1.0f;
+  int branch_cap = std::min<int>(std::max(1, max_branch), (int)top_k);
+
+  struct FrontierCand {
+    float cum_logp;
+    int32_t parent;
+    int32_t tok;
+    int32_t depth;
+  };
+  std::vector<FrontierCand> frontier;
+  frontier.reserve((size_t)(node_cap * branch_cap));
+  float node_cum_logp[16] = {};
+  int node_children[16] = {};
+  node_cum_logp[0] = 0.0f;
+
+  std::vector<float> cond(rank, 0.0f);
+  std::vector<float> scores(top_k, 0.0f);
+
+  auto expand_node = [&](int u) {
+    int d = out.depth[u];
+    if (d >= depth_cap) return;
+    uint32_t pos = (uint32_t)(d + 1);
+    int32_t prev_tok = out.tokens[u];
+    if (prev_tok >= 0 && (uint32_t)prev_tok < vocab_size) {
+      const uint16_t* prow = prev_bf16 + (size_t)prev_tok * rank;
+      const float* grow = gates + (size_t)pos * rank;
+      for (uint32_t r = 0; r < rank; ++r) {
+        cond[r] = dt::dt_bf16_to_f32(prow[r]) * grow[r];
+      }
+    } else {
+      std::fill(cond.begin(), cond.end(), 0.0f);
+    }
+
+    const int32_t* crows = cand_ids + (size_t)pos * top_k;
+    const float* urows = unary_vals + (size_t)pos * top_k;
+    float max_s = -1e38f;
+    for (uint32_t v = 0; v < top_k; ++v) {
+      int32_t cid = crows[v];
+      float dot = 0.0f;
+      if (cid >= 0 && (uint32_t)cid < vocab_size) {
+        const uint16_t* nrow = next_bf16 + (size_t)cid * rank;
+        for (uint32_t r = 0; r < rank; ++r) {
+          dot += dt::dt_bf16_to_f32(nrow[r]) * cond[r];
+        }
+      }
+      float s = dot + urows[v];
+      if (softcap_post && final_softcap > 0.0f) {
+        s = final_softcap * std::tanh(s / final_softcap);
+      }
+      s *= inv_temp;
+      scores[v] = s;
+      if (v == 0 || s > max_s) max_s = s;
+    }
+
+    float sum_exp = 0.0f;
+    for (uint32_t v = 0; v < top_k; ++v) {
+      sum_exp += std::exp(scores[v] - max_s);
+    }
+    float log_z = max_s + std::log(std::max(sum_exp, 1e-30f));
+
+    int32_t chosen_toks[16];
+    float chosen_lp[16];
+    int n_chosen = 0;
+    for (uint32_t v = 0; v < top_k; ++v) {
+      int32_t cid = crows[v];
+      float lp = scores[v] - log_z;
+      int dup = -1;
+      for (int j = 0; j < n_chosen; ++j) {
+        if (chosen_toks[j] == cid) { dup = j; break; }
+      }
+      if (dup >= 0) {
+        if (lp > chosen_lp[dup]) chosen_lp[dup] = lp;
+        continue;
+      }
+      if (n_chosen < branch_cap) {
+        chosen_toks[n_chosen] = cid;
+        chosen_lp[n_chosen] = lp;
+        n_chosen++;
+      } else {
+        int min_j = 0;
+        for (int j = 1; j < n_chosen; ++j) {
+          if (chosen_lp[j] < chosen_lp[min_j]) min_j = j;
+        }
+        if (lp > chosen_lp[min_j]) {
+          chosen_toks[min_j] = cid;
+          chosen_lp[min_j] = lp;
+        }
+      }
+    }
+    for (int j = 0; j < n_chosen; ++j) {
+      frontier.push_back({node_cum_logp[u] + chosen_lp[j], (int32_t)u, chosen_toks[j], (int32_t)(d + 1)});
+    }
+  };
+
+  expand_node(0);
+
+  while (out.count < node_cap && !frontier.empty()) {
+    size_t best_i = 0;
+    for (size_t i = 1; i < frontier.size(); ++i) {
+      if (frontier[i].cum_logp > frontier[best_i].cum_logp) best_i = i;
+    }
+    FrontierCand best = frontier[best_i];
+    frontier[best_i] = frontier.back();
+    frontier.pop_back();
+
+    if (node_children[best.parent] >= branch_cap) continue;
+    int idx = out.count++;
+    out.tokens[idx] = best.tok;
+    out.parent[idx] = best.parent;
+    out.depth[idx] = best.depth;
+    out.mask[idx] = out.mask[best.parent] | (1u << (uint32_t)idx);
+    node_cum_logp[idx] = best.cum_logp;
+    node_children[best.parent]++;
+    expand_node(idx);
+  }
+}
+
+// Greedy lossless tree verifier (100% bit-exact with greedy single-token decoding).
+// Walks from node 0: at node u, checks if any child c has tree.tokens[c] == verify_preds[u].
+// Returns n_accept (0..tree.count-1), populates out_accepted_nodes ([0, c1, ..., ck])
+// and out_accepted_tokens ([tok(c1), ..., tok(ck)]), and sets out_bonus_tok = verify_preds[last_u].
+inline int verify_dflash2_tree_greedy(
+    const DFlashTree& tree,
+    const int32_t* verify_preds,
+    std::vector<int32_t>& out_accepted_nodes,
+    std::vector<int32_t>& out_accepted_tokens,
+    int32_t& out_bonus_tok) {
+  out_accepted_nodes.clear();
+  out_accepted_tokens.clear();
+  if (tree.count <= 0) {
+    out_bonus_tok = 0;
+    return 0;
+  }
+  int u = 0;
+  out_accepted_nodes.push_back(0);
+  while (true) {
+    int32_t pred = verify_preds[u];
+    int next_u = -1;
+    for (int c = u + 1; c < tree.count; ++c) {
+      if (tree.parent[c] == u && tree.tokens[c] == pred) {
+        next_u = c;
+        break;
+      }
+    }
+    if (next_u < 0) {
+      out_bonus_tok = pred;
+      break;
+    }
+    out_accepted_nodes.push_back(next_u);
+    out_accepted_tokens.push_back(pred);
+    u = next_u;
+  }
+  return (int)out_accepted_tokens.size();
+}
+
 // Minimal self-contained GGUF v3 reader for standalone DFlash drafter models.
 struct DFlashGguf {
   FILE* fp = nullptr;
@@ -1235,6 +1458,40 @@ struct DFlashDrafter {
                    dt::DenseTransformerEngine& target_eng,
                    std::vector<int32_t>& draft_out,
                    double* out_gpu_us = nullptr) {
+    draft_block_gpu(anchor_id, base_pos, target_eng, out_gpu_us);
+    run_selector_cpu(anchor_id, h_dr_cands_buf.data(), h_dr_unary_buf.data(), h_dr_gates_buf.data(), draft_out);
+  }
+
+  void draft_tree_block(int32_t anchor_id,
+                        int32_t base_pos,
+                        int max_nodes,
+                        int max_depth,
+                        dt::DenseTransformerEngine& target_eng,
+                        DFlashTree& tree_out,
+                        double* out_gpu_us = nullptr) {
+    draft_block_gpu(anchor_id, base_pos, target_eng, out_gpu_us);
+    float tree_temp = 1.0f;
+    if (const char* et = std::getenv("STRATA_HRX_DF_TREE_TEMP")) {
+      float v = std::strtof(et, nullptr);
+      if (v > 0.05f && v < 20.0f) tree_temp = v;
+    }
+    int max_branch = 4;
+    if (const char* eb = std::getenv("STRATA_HRX_DF_TREE_MAX_BRANCH")) {
+      int v = std::atoi(eb);
+      if (v >= 1 && v <= 16) max_branch = v;
+    }
+    build_dflash2_tree_m16(
+        anchor_id, h_dr_cands_buf.data(), h_dr_unary_buf.data(), h_dr_gates_buf.data(),
+        sel_prev_bf16.data(), sel_next_bf16.data(),
+        cfg.block_size, cfg.selector_top_k, cfg.selector_rank, cfg.vocab_size,
+        cfg.softcap_post, cfg.final_softcap,
+        max_nodes, max_depth, tree_temp, max_branch, tree_out);
+  }
+
+  void draft_block_gpu(int32_t anchor_id,
+                       int32_t base_pos,
+                       dt::DenseTransformerEngine& target_eng,
+                       double* out_gpu_us = nullptr) {
     char err[512] = {};
     int B = (int)cfg.block_size;
     uint32_t D = target_eng.cfg.n_embd;
@@ -1312,8 +1569,6 @@ struct DFlashDrafter {
         u = cap * std::tanh(u / cap);
       }
     }
-
-    run_selector_cpu(anchor_id, h_dr_cands_buf.data(), h_dr_unary_buf.data(), h_dr_gates_buf.data(), draft_out);
 
     // Run isolated op profiler AFTER downloading outputs so live selector buffers are never corrupted.
     if (!df_ops_profiled && draft_cmd && !draft_descs.empty()) {
