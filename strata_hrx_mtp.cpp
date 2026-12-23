@@ -4959,7 +4959,8 @@ static int run_dense_transformer(GgufFile& model,
             if (eng.is_verify_tree_enabled()) {
               strata::dflash::DFlashTree tree;
               if (!used_suffix) {
-                drafter->draft_tree_block(ct, cp, max_v, max_v - 1, eng, tree, nullptr);
+                int max_tree_nodes = std::min(eng.verify_max_m(), (dc.max_seq - 4) - cp);
+                drafter->draft_tree_block(ct, cp, max_tree_nodes, max_v - 1, eng, tree, nullptr);
               } else {
                 drafter->flush_pending_inject(nullptr);
                 int nd = std::min<int>((int)draft_toks.size(), max_v - 1);
@@ -5263,7 +5264,8 @@ static int run_dense_transformer(GgufFile& model,
             if (eng.is_verify_tree_enabled()) {
               strata::dflash::DFlashTree tree;
               if (!used_suffix) {
-                drafter->draft_tree_block(ct, cp, max_v, max_v - 1, eng, tree, &d_us);
+                int max_tree_nodes = std::min(eng.verify_max_m(), (dc.max_seq - 4) - cp);
+                drafter->draft_tree_block(ct, cp, max_tree_nodes, max_v - 1, eng, tree, &d_us);
                 df_draft_ms += (now_ms() - td_s);
                 df_draft_gpu_ms += d_us / 1000.0;
               } else {
@@ -5382,10 +5384,10 @@ static int run_dense_transformer(GgufFile& model,
         if (df_rounds > 0) {
           if (eng.is_verify_tree_enabled()) {
             std::printf("\n[DFLASH2] rounds=%d total_gen=%zu mean_accept=%.2f accept_rate=%.2f%% suffix_hits=%d/%d "
-                        "tree=1 branch_hits=%d/%d compact_ms=%.2f(gpu=%.2f) "
+                        "tree=1(M=%d) branch_hits=%d/%d compact_ms=%.2f(gpu=%.2f) "
                         "draft_ms=%.2f(gpu=%.2f) verify_ms=%.2f(gpu=%.2f) inject_ms=%.2f(gpu=%.2f) e2e_tps=%.2f\n",
                         df_rounds, gen_ids.size(), df_mean_acc, df_acc_rate, df_suffix_hits, df_rounds,
-                        df_tree_branch_hits, df_rounds, df_compact_ms, df_compact_gpu_ms,
+                        eng.verify_max_m(), df_tree_branch_hits, df_rounds, df_compact_ms, df_compact_gpu_ms,
                         df_draft_ms, df_draft_gpu_ms, df_verify_ms, df_verify_gpu_ms,
                         df_inject_ms, df_inject_gpu_ms, e2e_tps);
           } else {

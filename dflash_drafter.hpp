@@ -169,17 +169,18 @@ inline int compute_dflash_accept(
 // r10d: M=16 Dynamic Tree Speculative Decoding (zero extra GPU drafter compute)
 // ===========================================================================
 // Invariants guaranteed by build_dflash2_tree_m16 & make_dflash_chain_tree:
-//   - count in [1, 16], node 0 is always the anchor token at depth 0 (parent[0] = -1, mask[0] = 1).
+//   - count in [1, kMaxNodes (32)], node 0 is always the anchor token at depth 0 (parent[0] = -1, mask[0] = 1).
 //   - Topological order: parent[i] < i for every i in [1, count-1].
 //   - Any accepted root-to-node path [a_0, a_1, ..., a_{k-1}] therefore satisfies
-//     0 = a_0 < a_1 < ... < a_{k-1} < count <= 16, hence a_i >= i for all i,
+//     0 = a_0 < a_1 < ... < a_{k-1} < count <= 32, hence a_i >= i for all i,
 //     making ascending in-place KV/feature compaction 100% race-free.
 struct DFlashTree {
+  static constexpr int kMaxNodes = 32;
   int count = 0;
-  int32_t tokens[16] = {};
-  int32_t parent[16] = {};
-  int32_t depth[16] = {};
-  uint32_t mask[16] = {};
+  int32_t tokens[kMaxNodes] = {};
+  int32_t parent[kMaxNodes] = {};
+  int32_t depth[kMaxNodes] = {};
+  uint32_t mask[kMaxNodes] = {};
 };
 
 inline void make_dflash_chain_tree(
@@ -187,7 +188,7 @@ inline void make_dflash_chain_tree(
     const int32_t* draft_toks,
     int n_draft,
     DFlashTree& out) {
-  int n = std::min(std::max(0, n_draft), 15);
+  int n = std::min(std::max(0, n_draft), DFlashTree::kMaxNodes - 1);
   out.count = 1 + n;
   out.tokens[0] = anchor_id;
   out.parent[0] = -1;
@@ -229,12 +230,12 @@ inline void build_dflash2_tree_m16(
   out.depth[0] = 0;
   out.mask[0] = 1u;
 
-  int node_cap = std::min(std::max(1, max_nodes), std::min<int>((int)block_size, 16));
+  int node_cap = std::min(std::max(1, max_nodes), DFlashTree::kMaxNodes);
   int depth_cap = std::min(std::max(0, max_depth), std::min<int>((int)block_size - 1, 15));
   if (node_cap <= 1 || depth_cap <= 0 || top_k == 0 || rank == 0 || vocab_size == 0) return;
 
   float inv_temp = (temp > 1e-4f) ? (1.0f / temp) : 1.0f;
-  int branch_cap = std::min<int>(std::max(1, max_branch), (int)top_k);
+  int branch_cap = std::min<int>(std::max(1, max_branch), std::min<int>((int)top_k, 16));
 
   struct FrontierCand {
     float cum_logp;
@@ -244,8 +245,8 @@ inline void build_dflash2_tree_m16(
   };
   std::vector<FrontierCand> frontier;
   frontier.reserve((size_t)(node_cap * branch_cap));
-  float node_cum_logp[16] = {};
-  int node_children[16] = {};
+  float node_cum_logp[DFlashTree::kMaxNodes] = {};
+  int node_children[DFlashTree::kMaxNodes] = {};
   node_cum_logp[0] = 0.0f;
 
   std::vector<float> cond(rank, 0.0f);
@@ -346,7 +347,9 @@ inline void build_dflash2_tree_m16(
     out.mask[idx] = out.mask[best.parent] | (1u << (uint32_t)idx);
     node_cum_logp[idx] = best.cum_logp;
     node_children[best.parent]++;
-    expand_node(idx);
+    if (out.count < node_cap) {
+      expand_node(idx);
+    }
   }
 }
 

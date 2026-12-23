@@ -1082,6 +1082,7 @@ struct DenseTransformerEngine {
   // DFlash-2 target feature capture hooks & T=16 parallel verify graph
   bool df_enabled = false;
   int df_block_size = 0;
+  int vf_verify_m = 0;
   std::vector<int32_t> df_target_layers;
   std::unordered_map<int, int> df_layer_to_tap;
   int df_pf_feats_cap_m = 0;
@@ -1152,8 +1153,8 @@ struct DenseTransformerEngine {
   std::vector<hrx_hal_dispatch_desc_t> vf_head_descs;
   // r10d: M=16 DFlash-2 Tree Speculative Decoding state
   bool vf_tree_enabled = false;
-  hrx_hal_buffer_t* vf_tree_info = nullptr;          // 32xi32: [depth[0..15], mask[0..15]]
-  hrx_hal_buffer_t* vf_tree_compact_meta = nullptr;  // 20xi32: [n_commit, base_pos, 0, 0, src_node[0..15]]
+  hrx_hal_buffer_t* vf_tree_info = nullptr;          // 64xi32: [depth[0..31], mask[0..31]]
+  hrx_hal_buffer_t* vf_tree_compact_meta = nullptr;  // 36xi32: [n_commit, base_pos, 0, 0, src_node[0..31]]
   hrx_hal_cmdbuf_t* vf_tree_compact_cmd = nullptr;
   std::vector<DispatchItem> vf_tree_compact_items;
   std::vector<hrx_hal_dispatch_desc_t> vf_tree_compact_descs;
@@ -2794,7 +2795,7 @@ struct DenseTransformerEngine {
     os << "config.def @df.dim = " << cfg.n_embd << " : index\n"
        << "config.def @df.n_taps = " << (df_target_layers.empty() ? 1 : df_target_layers.size()) << " : index\n"
        << "config.def @df.max_m = " << max_m_cap << " : index\n"
-       << "config.def @df.block_size = " << (df_block_size > 0 ? df_block_size : 16) << " : index\n"
+       << "config.def @df.block_size = " << (max_m_cap > 0 ? max_m_cap : (df_block_size > 0 ? df_block_size : 16)) << " : index\n"
        << "config.def @df.conv_kernel = 2 : index\n"
        << "config.def @df.conv_group = 16 : index\n"
        << "config.def @df.n_head = " << cfg.n_head << " : index\n"
@@ -2853,7 +2854,15 @@ struct DenseTransformerEngine {
     }
     return true;
   }
+  static int dflash_tree_m_env(int default_m = 16) {
+    if (const char* e = std::getenv("STRATA_HRX_DF_TREE_M")) {
+      int v = std::atoi(e);
+      if (v == 16 || v == 32) return v;
+    }
+    return default_m;
+  }
   bool is_verify_tree_enabled() const { return vf_tree_enabled; }
+  int verify_max_m() const { return vf_verify_m > 0 ? vf_verify_m : df_block_size; }
 
   std::string base_tree_cfg(int max_m, int kv_split = 1, size_t feat_dim = 0) const {
     std::ostringstream tc;
@@ -2934,11 +2943,12 @@ struct DenseTransformerEngine {
       << "config.def @wd.max_m = " << s.max_m << " : index\n"
       << "config.def @wd.wg = 256 : index\n"
       << "config.def @wd.act = " << (cfg.is_geglu() ? 1 : 0) << " : index\n";
+    const char* gu_loom = (s.max_m == 32 && !rp_g) ? "wmma_32x16_gfx12.loom" : "prefill_wmma_dense_gfx12.loom";
     if (!rp_g && tg.type == 21) {
       if (!b_iq3s_grid) b_iq3s_grid = upload_new_vram(kIq3sGridU32, sizeof(kIq3sGridU32));
-      push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wg, wu, b_iq3s_grid, s.x_f16, s.ff_f16, s.meta});
+      push(list, get_kernel(gu_loom, c.str(), sym), {wg, wu, b_iq3s_grid, s.x_f16, s.ff_f16, s.meta});
     } else {
-      push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wg, wu, s.x_f16, s.ff_f16, s.meta});
+      push(list, get_kernel(gu_loom, c.str(), sym), {wg, wu, s.x_f16, s.ff_f16, s.meta});
     }
     return true;
   }
@@ -3321,9 +3331,15 @@ struct DenseTransformerEngine {
   static const char* select_vf_gu_sym(uint32_t tg, uint32_t tu, bool rp_g, bool rp_u,
                                       uint64_t cols_g, uint64_t cols_u, uint64_t rows_g, uint64_t rows_u,
                                       int m_cap, bool enable) {
-    if (!enable || m_cap != 16 || tg != tu || cols_g != cols_u || rows_g != rows_u) return nullptr;
+    if (!enable || (m_cap != 16 && m_cap != 32) || tg != tu || cols_g != cols_u || rows_g != rows_u) return nullptr;
     if ((cols_g % 256) != 0 || rows_g < 16 || (rows_g % 16) != 0) return nullptr;
     if (rp_g != rp_u) return nullptr;
+    if (m_cap == 32) {
+      if (rp_g) return nullptr;
+      if (tg == 12) return "wmma_gemm_gu_q4_k_32x16_opt_act";
+      if (tg == 21) return "wmma_gemm_gu_iq3_s_32x16_opt_act";
+      return nullptr;
+    }
     if (rp_g) {
       if (tg == 21) return "wmma_gemm_gu_rp_iq3s_16x16_opt_act";
       if (tg == 22) return "wmma_gemm_gu_rp_iq2s_16x16_opt_act";
@@ -3446,9 +3462,13 @@ struct DenseTransformerEngine {
     }
     uint64_t m_tiles128 = ((uint64_t)m_cap + 127) / 128;
     uint64_t n_tiles128 = (rows + 127) / 128;
-    const char* suf16 = (m_cap <= 32) ? resolve_wmma_16xn_suffix(ti.type, cols, rows, m_cap) : nullptr;
-    bool use_128 = (!suf16 && m_cap >= 128 && rows >= 128 && (m_tiles128 * n_tiles128) >= 128);
-    const char* suf = suf16 ? suf16 : (use_128 ? "_128x128" : "_64x64");
+    bool use_32x16 = (m_cap == 32 && hrx_hal_runtime_is_gfx12(rt) != 0 && rows >= 16 && (cols % 256) == 0 &&
+                      (ti.type == 8 || ti.type == 12 || ti.type == 13 || ti.type == 14 ||
+                       ti.type == 18 || ti.type == 21 || ti.type == 22));
+    const char* suf16 = (!use_32x16 && m_cap <= 32) ? resolve_wmma_16xn_suffix(ti.type, cols, rows, m_cap) : nullptr;
+    bool use_128 = (!use_32x16 && !suf16 && m_cap >= 128 && rows >= 128 && (m_tiles128 * n_tiles128) >= 128);
+    const char* suf = use_32x16 ? "_32x16_opt" : (suf16 ? suf16 : (use_128 ? "_128x128" : "_64x64"));
+    const char* loom_file = use_32x16 ? "wmma_32x16_gfx12.loom" : "prefill_wmma_dense_gfx12.loom";
     std::ostringstream c;
     c << "config.def @wd.rows = " << rows << " : index\n"
       << "config.def @wd.cols = " << cols << " : index\n"
@@ -3464,28 +3484,28 @@ struct DenseTransformerEngine {
       push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
     } else if (ti.type == 8) {
       std::string sym = std::string("wmma_gemm_q8_0") + suf;
-      push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+      push(list, get_kernel(loom_file, c.str(), sym), {wb, x_f16, y_f32, meta_buf});
     } else if (ti.type == 12) {
       std::string sym = std::string("wmma_gemm_q4_k") + suf;
-      push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+      push(list, get_kernel(loom_file, c.str(), sym), {wb, x_f16, y_f32, meta_buf});
     } else if (ti.type == 13) {
       std::string sym = std::string("wmma_gemm_q5_k") + suf;
-      push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+      push(list, get_kernel(loom_file, c.str(), sym), {wb, x_f16, y_f32, meta_buf});
     } else if (ti.type == 14) {
       std::string sym = std::string("wmma_gemm_q6_k") + suf;
-      push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+      push(list, get_kernel(loom_file, c.str(), sym), {wb, x_f16, y_f32, meta_buf});
     } else if (ti.type == 18) {
       if (!b_iq3xxs_grid) b_iq3xxs_grid = upload_new_vram(kIq3xxsGridU32, sizeof(kIq3xxsGridU32));
       std::string sym = std::string("wmma_gemm_iq3_xxs") + suf;
-      push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, b_iq3xxs_grid, x_f16, y_f32, meta_buf});
+      push(list, get_kernel(loom_file, c.str(), sym), {wb, b_iq3xxs_grid, x_f16, y_f32, meta_buf});
     } else if (ti.type == 21) {
       if (!b_iq3s_grid) b_iq3s_grid = upload_new_vram(kIq3sGridU32, sizeof(kIq3sGridU32));
       std::string sym = std::string("wmma_gemm_iq3_s") + suf;
-      push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, b_iq3s_grid, x_f16, y_f32, meta_buf});
+      push(list, get_kernel(loom_file, c.str(), sym), {wb, b_iq3s_grid, x_f16, y_f32, meta_buf});
     } else if (ti.type == 22) {
       if (!b_iq2s_grid) b_iq2s_grid = upload_new_vram(kIq2sGridU32, sizeof(kIq2sGridU32));
       std::string sym = std::string("wmma_gemm_iq2_s") + suf;
-      push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, b_iq2s_grid, x_f16, y_f32, meta_buf});
+      push(list, get_kernel(loom_file, c.str(), sym), {wb, b_iq2s_grid, x_f16, y_f32, meta_buf});
     } else if (ti.type == 23) {
       std::string sym = std::string("wmma_gemm_iq4_xs") + suf;
       push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, b_iq4xs_pair, x_f16, y_f32, meta_buf});
@@ -4080,14 +4100,22 @@ struct DenseTransformerEngine {
       if (sm == "wmma") vf_use_dp4a = false;
       else if (sm == "dp4a") vf_use_dp4a = (df_block_size <= 16);
     }
-    vf_use_i8 = (!vf_use_dp4a && use_wmma_i8() && df_block_size <= 16 && (df_block_size % 16) == 0);
-    if (log_fp) {
-      std::fprintf(log_fp, "[DT-VF] verify mode=%s (M=%d, wmma_16xn=%d, opt=%d, i8=%d)\n",
-                   vf_use_dp4a ? "BM16-DP4A" : (vf_use_i8 ? "WMMA-I8" : "WMMA"),
-                   df_block_size, default_wmma_16xn(),
-                   use_wmma_16x16_opt() ? 1 : 0, vf_use_i8 ? 1 : 0);
-    }
+    bool can_tree = use_dflash_tree_env() && !vf_use_dp4a &&
+                    (hrx_hal_runtime_is_gfx12(rt) != 0) &&
+                    (cfg.head_dim == 128 || cfg.head_dim == 256) &&
+                    (df_block_size > 1 && df_block_size <= 32);
     int M = df_block_size;
+    if (can_tree && df_block_size == 16) {
+      M = dflash_tree_m_env(16);
+    }
+    vf_verify_m = M;
+    vf_use_i8 = (!vf_use_dp4a && use_wmma_i8() && M <= 16 && (M % 16) == 0);
+    if (log_fp) {
+      std::fprintf(log_fp, "[DT-VF] verify mode=%s (M=%d, drafter_B=%d, wmma_32x16=%d, wmma_16xn=%d, opt=%d, i8=%d)\n",
+                   vf_use_dp4a ? "BM16-DP4A" : (vf_use_i8 ? "WMMA-I8" : "WMMA"),
+                   M, df_block_size, (M == 32 && hrx_hal_runtime_is_gfx12(rt) != 0) ? 1 : 0,
+                   default_wmma_16xn(), use_wmma_16x16_opt() ? 1 : 0, vf_use_i8 ? 1 : 0);
+    }
     size_t n_taps = df_target_layers.size();
     vf_x = alloc_vram((size_t)M * (size_t)cfg.n_embd * 4ULL, false);
     vf_x_f16 = alloc_vram((size_t)M * (size_t)cfg.n_embd * 2ULL, false);
@@ -4124,16 +4152,14 @@ struct DenseTransformerEngine {
       vf_fa_part_ml = alloc_vram((size_t)vf_fa_kv_split * (size_t)M * (size_t)cfg.n_head * 2ULL * 4ULL, false);
     }
     int vf_gu_layers = 0;
-    if (!vf_use_dp4a && M == 16 && hrx_hal_runtime_is_gfx12(rt) != 0) {
+    if (!vf_use_dp4a && (M == 16 || M == 32) && hrx_hal_runtime_is_gfx12(rt) != 0) {
       for (uint32_t l = 0; l < cfg.n_layer; ++l) if (use_vf_gu_fused_for_layer(l)) vf_gu_layers++;
     }
     bool vf_gu = (vf_gu_layers > 0);
-    vf_tree_enabled = use_dflash_tree_env() && !vf_use_dp4a && (M > 1 && M <= 16) &&
-                      (hrx_hal_runtime_is_gfx12(rt) != 0) &&
-                      (cfg.head_dim == 128 || cfg.head_dim == 256);
+    vf_tree_enabled = can_tree && (M > 1 && M <= 32);
     if (vf_tree_enabled) {
-      vf_tree_info = alloc_vram(32 * 4, true);
-      vf_tree_compact_meta = alloc_vram(20 * 4, true);
+      vf_tree_info = alloc_vram(64 * 4, true);
+      vf_tree_compact_meta = alloc_vram(36 * 4, true);
     }
     if (log_fp) {
       std::fprintf(log_fp, "[DT-VF] opt: fa_kv_split=%d gu_fused=%d(%d/%u) wmma_16x64=%d w1=%d tree=%d\n",
@@ -4269,9 +4295,9 @@ struct DenseTransformerEngine {
                            FILE* log_fp = nullptr) {
     ensure_verify_init(log_fp);
     if (vf_tree_enabled) {
-      int32_t depths[16] = {};
-      uint32_t masks[16] = {};
-      for (int i = 0; i < std::min(m_actual, 16); ++i) {
+      int32_t depths[32] = {};
+      uint32_t masks[32] = {};
+      for (int i = 0; i < std::min(m_actual, 32); ++i) {
         depths[i] = i;
         masks[i] = (i == 0) ? 1u : (masks[i - 1] | (1u << (uint32_t)i));
       }
@@ -4287,11 +4313,11 @@ struct DenseTransformerEngine {
                           FILE* log_fp = nullptr) {
     ensure_verify_init(log_fp);
     if (vf_tree_enabled && vf_tree_info) {
-      int32_t tinfo[32] = {};
-      int n = std::min(std::max(0, m_actual), 16);
+      int32_t tinfo[64] = {};
+      int n = std::min(std::max(0, m_actual), 32);
       for (int i = 0; i < n; ++i) {
         tinfo[i] = depths[i];
-        tinfo[16 + i] = (int32_t)masks[i];
+        tinfo[32 + i] = (int32_t)masks[i];
       }
       char err[512] = {};
       if (hrx_hal_buffer_upload(rt, vf_tree_info, tinfo, sizeof(tinfo), err, sizeof(err)) != 0) {
@@ -4313,10 +4339,10 @@ struct DenseTransformerEngine {
       if (accepted_nodes[i] != i) { contiguous = false; break; }
     }
     if (contiguous) return false;
-    int32_t cmeta[20] = {};
+    int32_t cmeta[36] = {};
     cmeta[0] = n_commit;
     cmeta[1] = base_pos;
-    int n = std::min(n_commit, 16);
+    int n = std::min(n_commit, 32);
     for (int i = 0; i < n; ++i) cmeta[4 + i] = accepted_nodes[i];
     char err[512] = {};
     if (hrx_hal_buffer_upload(rt, vf_tree_compact_meta, cmeta, sizeof(cmeta), err, sizeof(err)) != 0) {
@@ -4352,7 +4378,7 @@ struct DenseTransformerEngine {
     }
     if (m_actual != vf_last_meta_m_actual) {
       for (const auto& we : vf_w1_meta_list) {
-        int32_t wm[4] = {m_actual, we.sk, we.rows, df_block_size};
+        int32_t wm[4] = {m_actual, we.sk, we.rows, verify_max_m()};
         hrx_hal_buffer_upload(rt, we.buf, wm, sizeof(wm), err, sizeof(err));
       }
       int32_t n_taps = (int32_t)df_target_layers.size();
@@ -4407,8 +4433,9 @@ struct DenseTransformerEngine {
     }
     if (out_gpu_us) *out_gpu_us = gpu_us;
 
-    out_preds.resize((size_t)df_block_size);
-    if (hrx_hal_buffer_download(rt, vf_out_ids, out_preds.data(), (size_t)df_block_size * 4ULL, err, sizeof(err)) != 0) {
+    int cap_m = verify_max_m();
+    out_preds.resize((size_t)cap_m);
+    if (hrx_hal_buffer_download(rt, vf_out_ids, out_preds.data(), (size_t)cap_m * 4ULL, err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DT-VF] download vf_out_ids: %s\n", err);
       std::exit(1);
     }
@@ -4448,7 +4475,7 @@ struct DenseTransformerEngine {
         std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.p50_ms > b.p50_ms; });
         double sum_ms = 0.0;
         for (const auto& r : rows) sum_ms += r.p50_ms;
-        std::printf("\n=== [PROFILE-VF-OPS] DFLASH VERIFY (M=%d, m_actual=%d, 1w+3r, barrier_mode=1, kv_write skipped) ===\n", df_block_size, m_actual);
+        std::printf("\n=== [PROFILE-VF-OPS] DFLASH VERIFY (M=%d, m_actual=%d, 1w+3r, barrier_mode=1, kv_write skipped) ===\n", verify_max_m(), m_actual);
         for (const auto& r : rows) {
           double pct = sum_ms > 0.0 ? (100.0 * r.p50_ms / sum_ms) : 0.0;
           std::printf("  %-38s  cnt=%3zu  p50=%7.3f ms (%5.1f%%)  min=%7.3f ms\n",
