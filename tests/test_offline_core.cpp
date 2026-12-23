@@ -1238,6 +1238,114 @@ static void test_mistral3_granite_arch_and_yarn_rope() {
   std::printf("[PASS] test_mistral3_granite_arch_and_yarn_rope\n");
 }
 
+static void test_phi3_olmo2_split_and_config() {
+  using strata::dt::DenseConfig;
+  using strata::dt::DenseTensorDesc;
+  using strata::dt::is_dense_arch;
+  using strata::dt::dt_row_bytes;
+
+  assert(is_dense_arch("phi3"));
+  assert(is_dense_arch("olmo2"));
+
+  // 1. Phi-3 / Phi-4 fused QKV + fused Gate/Up zero-copy virtual tmeta split
+  {
+    DenseConfig p;
+    p.arch = "phi3";
+    p.n_layer = 2;
+    p.n_embd = 3072;
+    p.n_ff = 8192;
+    p.n_head = 32;
+    p.n_head_kv = 8;
+    p.head_dim = 96;
+    p.q_dim = 3072;
+    p.kv_dim = 768;
+    assert(p.is_phi3());
+    assert(p.use_rope_neox());
+    assert(p.layer_rope_mode(0) == 1);
+
+    uint64_t rb_q4k = 0;
+    assert(dt_row_bytes(12, p.n_embd, rb_q4k)); // Q4_K (type 12)
+    assert(rb_q4k == (3072ULL / 256ULL) * 144ULL);
+
+    std::unordered_map<std::string, DenseTensorDesc> tm;
+    for (uint32_t l = 0; l < p.n_layer; ++l) {
+      std::string pfx = "blk." + std::to_string(l) + ".";
+      DenseTensorDesc qkv;
+      qkv.name = pfx + "attn_qkv.weight";
+      qkv.dims = {p.n_embd, (uint64_t)p.q_dim + 2ULL * p.kv_dim};
+      qkv.type = 12;
+      qkv.offset = 100000ULL + l * 50000000ULL;
+      qkv.nbytes = qkv.dims[1] * rb_q4k;
+      tm[qkv.name] = qkv;
+
+      DenseTensorDesc qkv_b;
+      qkv_b.name = pfx + "attn_qkv.bias";
+      qkv_b.dims = {(uint64_t)p.q_dim + 2ULL * p.kv_dim};
+      qkv_b.type = 0;
+      qkv_b.offset = 2000ULL + l * 65536ULL;
+      qkv_b.nbytes = qkv_b.dims[0] * 4ULL;
+      tm[qkv_b.name] = qkv_b;
+
+      DenseTensorDesc fup;
+      fup.name = pfx + "ffn_up.weight";
+      fup.dims = {p.n_embd, 2ULL * p.n_ff};
+      fup.type = 12;
+      fup.offset = 20000000ULL + l * 50000000ULL;
+      fup.nbytes = fup.dims[1] * rb_q4k;
+      tm[fup.name] = fup;
+    }
+
+    DenseConfig::split_fused_qkv_and_ffn_tmeta(p, tm);
+
+    const auto& tq0 = tm.at("blk.0.attn_q.weight");
+    const auto& tk0 = tm.at("blk.0.attn_k.weight");
+    const auto& tv0 = tm.at("blk.0.attn_v.weight");
+    assert(tq0.dims[0] == 3072 && tq0.dims[1] == 3072 && tq0.offset == 100000ULL && tq0.nbytes == 3072ULL * rb_q4k);
+    assert(tk0.dims[0] == 3072 && tk0.dims[1] == 768  && tk0.offset == 100000ULL + 3072ULL * rb_q4k && tk0.nbytes == 768ULL * rb_q4k);
+    assert(tv0.dims[0] == 3072 && tv0.dims[1] == 768  && tv0.offset == 100000ULL + 3840ULL * rb_q4k && tv0.nbytes == 768ULL * rb_q4k);
+
+    const auto& bq0 = tm.at("blk.0.attn_q.bias");
+    const auto& bk0 = tm.at("blk.0.attn_k.bias");
+    const auto& bv0 = tm.at("blk.0.attn_v.bias");
+    assert(bq0.dims[0] == 3072 && bq0.offset == 2000ULL);
+    assert(bk0.dims[0] == 768  && bk0.offset == 2000ULL + 3072ULL * 4ULL);
+    assert(bv0.dims[0] == 768  && bv0.offset == 2000ULL + 3840ULL * 4ULL);
+
+    const auto& tg1 = tm.at("blk.1.ffn_gate.weight");
+    const auto& tu1 = tm.at("blk.1.ffn_up.weight");
+    assert(tg1.dims[0] == 3072 && tg1.dims[1] == 8192 && tg1.offset == 70000000ULL && tg1.nbytes == 8192ULL * rb_q4k);
+    assert(tu1.dims[0] == 3072 && tu1.dims[1] == 8192 && tu1.offset == 70000000ULL + 8192ULL * rb_q4k && tu1.nbytes == 8192ULL * rb_q4k);
+
+    // 2. LongRoPE per-dimension factor scaling
+    std::vector<float> fac(48, 1.0f);
+    fac[0] = 2.0f;
+    fac[47] = 8.0f;
+    std::vector<float> cs;
+    DenseConfig::compute_rope_cos_sin(cs, 6, 96, 10000.0f, 1.0f, "longrope", 4096, fac.data());
+    assert(cs.size() == 6ULL * 48ULL * 2ULL);
+    double ang0 = 4.0 * (1.0 / 2.0);
+    assert(std::abs((double)cs[(4ULL * 48 + 0) * 2 + 0] - std::cos(ang0)) < 1e-5);
+    assert(std::abs((double)cs[(4ULL * 48 + 0) * 2 + 1] - std::sin(ang0)) < 1e-5);
+    double ang47 = 4.0 * (std::pow(10000.0, -94.0 / 96.0) / 8.0);
+    assert(std::abs((double)cs[(4ULL * 48 + 47) * 2 + 0] - std::cos(ang47)) < 1e-5);
+    assert(std::abs((double)cs[(4ULL * 48 + 47) * 2 + 1] - std::sin(ang47)) < 1e-5);
+  }
+
+  // 3. OLMo-2 config flags (Normal RoPE + Post-Norm-only arch flag)
+  {
+    DenseConfig o;
+    o.arch = "olmo2";
+    o.n_embd = 4096;
+    o.head_dim = 128;
+    assert(o.is_olmo2());
+    assert(!o.use_rope_neox());
+    assert(o.layer_rope_mode(0) == 0);
+    assert(!o.is_geglu());
+  }
+
+  std::printf("[PASS] test_phi3_olmo2_split_and_config\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1255,6 +1363,7 @@ int main() {
   test_repack_gu_atomic_pairing_and_priority();
   test_quant_ext_q4_0_q3_k_iq4_nl();
   test_mistral3_granite_arch_and_yarn_rope();
+  test_phi3_olmo2_split_and_config();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
