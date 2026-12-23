@@ -4926,6 +4926,7 @@ static int run_dense_transformer(GgufFile& model,
             int max_v = std::min(B, (dc.max_seq - 4) - cp);
             max_v = std::min(max_v, rem + 1);
             if (max_v <= 1) {
+              drafter->flush_pending_inject(nullptr);
               int32_t fed = ct;
               ct = eng.forward_token(fed, cp++, nullptr);
               cache_tokens.push_back(fed);
@@ -4943,6 +4944,8 @@ static int run_dense_transformer(GgufFile& model,
             }
             if (!used_suffix) {
               drafter->draft_block(ct, cp, eng, draft_toks, nullptr);
+            } else {
+              drafter->flush_pending_inject(nullptr);
             }
             int n_draft = std::min<int>((int)draft_toks.size(), max_v - 1);
             verify_toks.clear();
@@ -4976,11 +4979,12 @@ static int run_dense_transformer(GgufFile& model,
               if (emitted >= avail_max) { stopped_mid = true; break; }
             }
             int n_commit = 1 + emitted_drafts;
-            drafter->inject_context_ver(n_commit, cp, nullptr);
+            drafter->defer_inject_context_ver(n_commit, cp, nullptr);
             cp += n_commit;
             ct = bonus_tok;
             if (stopped_mid) break;
           }
+          drafter->flush_pending_inject(nullptr);
           if (hit_custom_stop) cache_valid = false;
         } else {
           for (int s = 0; s < avail_max; ++s) {
@@ -5199,6 +5203,9 @@ static int run_dense_transformer(GgufFile& model,
             int max_v = std::min(B, (dc.max_seq - 4) - cp);
             max_v = std::min(max_v, rem + 1);
             if (max_v <= 1) {
+              double ti_f = now_ms(), i_f_us = 0.0;
+              drafter->flush_pending_inject(&i_f_us);
+              if (i_f_us > 0.0) { df_inject_ms += (now_ms() - ti_f); df_inject_gpu_ms += i_f_us / 1000.0; }
               double gu = 0.0;
               ct = eng.forward_token(ct, cp++, &gu);
               gpu_sum_ms += gu / 1000.0;
@@ -5221,6 +5228,10 @@ static int run_dense_transformer(GgufFile& model,
               drafter->draft_block(ct, cp, eng, draft_toks, &d_us);
               df_draft_ms += (now_ms() - td_s);
               df_draft_gpu_ms += d_us / 1000.0;
+            } else {
+              double ti_f = now_ms(), i_f_us = 0.0;
+              drafter->flush_pending_inject(&i_f_us);
+              if (i_f_us > 0.0) { df_inject_ms += (now_ms() - ti_f); df_inject_gpu_ms += i_f_us / 1000.0; }
             }
 
             int n_draft = std::min<int>((int)draft_toks.size(), max_v - 1);
@@ -5243,9 +5254,11 @@ static int run_dense_transformer(GgufFile& model,
 
             double ti_s = now_ms();
             double i_us = 0.0;
-            drafter->inject_context_ver(n_commit, cp, &i_us);
-            df_inject_ms += (now_ms() - ti_s);
-            df_inject_gpu_ms += i_us / 1000.0;
+            drafter->defer_inject_context_ver(n_commit, cp, &i_us);
+            if (i_us > 0.0) {
+              df_inject_ms += (now_ms() - ti_s);
+              df_inject_gpu_ms += i_us / 1000.0;
+            }
 
             df_rounds++;
             df_total_acc += n_acc;
@@ -5275,6 +5288,7 @@ static int run_dense_transformer(GgufFile& model,
             ct = bonus_tok;
             if (stop_hit) break;
           }
+          drafter->discard_pending_inject();
         } else {
           for (int s = 0; s < lim; ++s) {
             gen_ids.push_back(ct);

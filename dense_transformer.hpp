@@ -1130,6 +1130,13 @@ struct DenseTransformerEngine {
   uint64_t r4_vram_bytes = 0;
   std::vector<float> vf_h_flat_buf;
   std::vector<float> vf_row_buf;
+  int vf_last_meta_m_actual = -1;
+  // Direct-mapped O(1) decoded token_embd row cache (Round 10b Phase 1A)
+  static constexpr size_t EMBED_CACHE_SLOTS = 1024;
+  struct EmbedCacheEntry { int32_t tok = -1; uint8_t norm_flag = 0; bool valid = false; };
+  std::vector<EmbedCacheEntry> embed_cache_meta;
+  std::vector<float> embed_cache_data;
+  int embed_cache_env = -1; // -1=uninit, 0=off, 1=on
   hrx_hal_cmdbuf_t* vf_cmd = nullptr;
   std::vector<DispatchItem> vf_items;
   std::vector<hrx_hal_dispatch_desc_t> vf_descs;
@@ -2200,6 +2207,28 @@ struct DenseTransformerEngine {
       std::fprintf(stderr, "FATAL [DT] token id %d out of embedding bounds\n", tok);
       std::exit(1);
     }
+    if (embed_cache_env < 0) {
+      embed_cache_env = 1;
+      if (const char* ec = std::getenv("STRATA_HRX_EMBED_CACHE")) {
+        if (std::string(ec) == "0") embed_cache_env = 0;
+      }
+    }
+    size_t cache_slot = 0;
+    const uint8_t nf = apply_unit_norm_and_scale ? 1u : 0u;
+    if (embed_cache_env > 0 && cfg.n_embd > 0) {
+      const size_t need = EMBED_CACHE_SLOTS * (size_t)cfg.n_embd;
+      if (embed_cache_data.size() != need) {
+        embed_cache_meta.assign(EMBED_CACHE_SLOTS, EmbedCacheEntry{});
+        embed_cache_data.resize(need);
+      }
+      uint64_t h = (uint64_t)(uint32_t)tok * 2654435761ULL ^ (nf ? 0x9e3779b97f4a7c15ULL : 0ULL);
+      cache_slot = (size_t)(h & (EMBED_CACHE_SLOTS - 1));
+      const auto& ce = embed_cache_meta[cache_slot];
+      if (ce.valid && ce.tok == tok && ce.norm_flag == nf) {
+        std::memcpy(out.data(), embed_cache_data.data() + cache_slot * (size_t)cfg.n_embd, (size_t)cfg.n_embd * sizeof(float));
+        return;
+      }
+    }
     uint64_t row_bytes = 0;
     if (!dt_row_bytes(ti.type, cfg.n_embd, row_bytes) ||
         (ti.dims.size() >= 2 && row_bytes * ti.dims[1] > ti.nbytes)) {
@@ -2236,6 +2265,10 @@ struct DenseTransformerEngine {
       if (es != 1.0f) {
         for (float& v : out) v *= es;
       }
+    }
+    if (embed_cache_env > 0 && embed_cache_data.size() == EMBED_CACHE_SLOTS * (size_t)cfg.n_embd) {
+      std::memcpy(embed_cache_data.data() + cache_slot * (size_t)cfg.n_embd, out.data(), (size_t)cfg.n_embd * sizeof(float));
+      embed_cache_meta[cache_slot] = {tok, nf, true};
     }
   }
 
@@ -4143,14 +4176,17 @@ struct DenseTransformerEngine {
       std::fprintf(stderr, "FATAL [DT-VF] upload vf_meta: %s\n", err);
       std::exit(1);
     }
-    for (const auto& we : vf_w1_meta_list) {
-      int32_t wm[4] = {m_actual, we.sk, we.rows, df_block_size};
-      hrx_hal_buffer_upload(rt, we.buf, wm, sizeof(wm), err, sizeof(err));
-    }
-    int32_t n_taps = (int32_t)df_target_layers.size();
-    for (int32_t i = 0; i < n_taps; ++i) {
-      int32_t pm[4] = {m_actual, i, n_taps, 0};
-      hrx_hal_buffer_upload(rt, df_pack_meta_ver[(size_t)i], pm, sizeof(pm), err, sizeof(err));
+    if (m_actual != vf_last_meta_m_actual) {
+      for (const auto& we : vf_w1_meta_list) {
+        int32_t wm[4] = {m_actual, we.sk, we.rows, df_block_size};
+        hrx_hal_buffer_upload(rt, we.buf, wm, sizeof(wm), err, sizeof(err));
+      }
+      int32_t n_taps = (int32_t)df_target_layers.size();
+      for (int32_t i = 0; i < n_taps; ++i) {
+        int32_t pm[4] = {m_actual, i, n_taps, 0};
+        hrx_hal_buffer_upload(rt, df_pack_meta_ver[(size_t)i], pm, sizeof(pm), err, sizeof(err));
+      }
+      vf_last_meta_m_actual = m_actual;
     }
 
     double gpu_us = 0.0;
