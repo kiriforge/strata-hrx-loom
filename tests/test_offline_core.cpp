@@ -1445,6 +1445,78 @@ static void test_gemma4_ple_math_and_config() {
   std::printf("[PASS] test_gemma4_ple_math_and_config\n");
 }
 
+static void test_dflash_zero_vram_steal_planner() {
+  using strata::dflash::DFlashVramMode;
+  using strata::dflash::parse_dflash_vram_mode;
+  using strata::dflash::compute_dflash_spare_vram;
+  using strata::dflash::plan_dflash_placement;
+
+  DFlashVramMode m = DFlashVramMode::RESERVE;
+  assert(parse_dflash_vram_mode("zero_steal", m) && m == DFlashVramMode::ZERO_STEAL);
+  assert(parse_dflash_vram_mode("ZERO-STEAL", m) && m == DFlashVramMode::ZERO_STEAL);
+  assert(parse_dflash_vram_mode("auto", m) && m == DFlashVramMode::ZERO_STEAL);
+  assert(parse_dflash_vram_mode("GTT", m) && m == DFlashVramMode::GTT);
+  assert(parse_dflash_vram_mode("reserve", m) && m == DFlashVramMode::RESERVE);
+  assert(!parse_dflash_vram_mode("invalid_mode", m));
+
+  constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+  constexpr uint64_t kGiB = 1024ULL * kMiB;
+
+  // Target consumes 100% (or more) of budget -> zero VRAM steal
+  assert(compute_dflash_spare_vram(14ULL * kGiB, 14ULL * kGiB, DFlashVramMode::ZERO_STEAL) == 0ULL);
+  assert(compute_dflash_spare_vram(14ULL * kGiB, 15ULL * kGiB, DFlashVramMode::ZERO_STEAL) == 0ULL);
+  // Target leaves 2 GiB spare -> drafter capped at exactly 2 GiB
+  assert(compute_dflash_spare_vram(14ULL * kGiB, 12ULL * kGiB, DFlashVramMode::ZERO_STEAL) == 2ULL * kGiB);
+  // Forced GTT mode -> always 0 VRAM
+  assert(compute_dflash_spare_vram(14ULL * kGiB, 4ULL * kGiB, DFlashVramMode::GTT) == 0ULL);
+  // Legacy reserve mode -> unbounded cap (target already subtracted reserve)
+  assert(compute_dflash_spare_vram(12ULL * kGiB, 12ULL * kGiB, DFlashVramMode::RESERVE) == UINT64_MAX);
+
+  const uint64_t scratch = 96ULL * kMiB;
+  const uint64_t kv = 40ULL * kMiB;
+  const std::vector<uint64_t> weights = {100ULL * kMiB, 100ULL * kMiB, 64ULL * kMiB};
+
+  // Case A: 0 spare VRAM (full-VRAM 27B-32B target) -> 100% GTT, 0 bytes VRAM stolen
+  auto p0 = plan_dflash_placement(scratch, kv, weights, 0ULL);
+  assert(!p0.scratch_in_vram && !p0.kv_in_vram);
+  assert(p0.weight_in_vram.size() == 3 && p0.weight_in_vram[0] == 0 && p0.weight_in_vram[1] == 0 && p0.weight_in_vram[2] == 0);
+  assert(p0.planned_vram_bytes == 0ULL);
+  assert(p0.planned_gtt_bytes == scratch + kv + 264ULL * kMiB);
+
+  // Case B: 150 MiB spare -> scratch (96) + KV (40) fit in VRAM; weights spill to GTT
+  auto p1 = plan_dflash_placement(scratch, kv, weights, 150ULL * kMiB);
+  assert(p1.scratch_in_vram && p1.kv_in_vram);
+  assert(p1.weight_in_vram[0] == 0 && p1.weight_in_vram[1] == 0 && p1.weight_in_vram[2] == 0);
+  assert(p1.planned_vram_bytes == 136ULL * kMiB);
+  assert(p1.planned_vram_bytes <= 150ULL * kMiB);
+
+  // Case C: 250 MiB spare -> scratch + KV + weight[0] in VRAM; weight[1] spills; weight[2] spills (236+64 > 250)
+  auto p2 = plan_dflash_placement(scratch, kv, weights, 250ULL * kMiB);
+  assert(p2.scratch_in_vram && p2.kv_in_vram);
+  assert(p2.weight_in_vram[0] == 1 && p2.weight_in_vram[1] == 0 && p2.weight_in_vram[2] == 0);
+  assert(p2.planned_vram_bytes == 236ULL * kMiB);
+  assert(p2.planned_vram_bytes <= 250ULL * kMiB);
+
+  // Case D: 310 MiB spare -> scratch + KV + weight[0] (236) + weight[2] (64) = 300 MiB in VRAM, weight[1] (100) spills
+  auto p3 = plan_dflash_placement(scratch, kv, weights, 310ULL * kMiB);
+  assert(p3.scratch_in_vram && p3.kv_in_vram);
+  assert(p3.weight_in_vram[0] == 1 && p3.weight_in_vram[1] == 0 && p3.weight_in_vram[2] == 1);
+  assert(p3.planned_vram_bytes == 300ULL * kMiB);
+  assert(p3.planned_gtt_bytes == 100ULL * kMiB);
+
+  // Case E: Ample spare (1 GiB) & unbounded (UINT64_MAX) -> 100% VRAM, 0 GTT
+  const uint64_t ample_caps[2] = {1ULL * kGiB, UINT64_MAX};
+  for (uint64_t cap : ample_caps) {
+    auto pa = plan_dflash_placement(scratch, kv, weights, cap);
+    assert(pa.scratch_in_vram && pa.kv_in_vram);
+    assert(pa.weight_in_vram[0] == 1 && pa.weight_in_vram[1] == 1 && pa.weight_in_vram[2] == 1);
+    assert(pa.planned_vram_bytes == scratch + kv + 264ULL * kMiB);
+    assert(pa.planned_gtt_bytes == 0ULL);
+  }
+
+  std::printf("[PASS] test_dflash_zero_vram_steal_planner\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1465,6 +1537,7 @@ int main() {
   test_phi3_olmo2_split_and_config();
   test_gemma4_core_config_and_prope();
   test_gemma4_ple_math_and_config();
+  test_dflash_zero_vram_steal_planner();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

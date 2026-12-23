@@ -4482,6 +4482,7 @@ static int run_dense_transformer(GgufFile& model,
                                  const std::string& kv_offload_str,
                                  const std::string& dflash_path,
                                  int dflash_block,
+                                 const std::string& dflash_vram_mode_str,
                                  const std::string& suffix_mode,
                                  const std::string& iq_repack_mode,
                                  int prefix_slots,
@@ -4566,9 +4567,19 @@ static int run_dense_transformer(GgufFile& model,
     dmeta[kv.first] = {kv.second.name, kv.second.dims, kv.second.type, kv.second.offset, kv.second.nbytes};
   }
   uint64_t budget_bytes = resolve_vram_budget_bytes(rt, vram_budget_mb, log_fp);
-  // Reserve exact headroom for DFlash-2 drafter (weights + KV + 96 MiB scratch) when auto-sizing target VRAM
+  const uint64_t total_vram_budget_bytes = budget_bytes;
+  // Zero-VRAM-Steal DFlash policy (default: zero_steal gives 100% of VRAM budget to target model).
+  // Only legacy --dflash-vram-mode reserve subtracts drafter headroom from target budget upfront.
   const bool want_dflash = !dflash_path.empty();
-  if (want_dflash && vram_budget_mb == 0) {
+  strata::dflash::DFlashVramMode df_vram_mode = strata::dflash::DFlashVramMode::ZERO_STEAL;
+  if (!dflash_vram_mode_str.empty() &&
+      !strata::dflash::parse_dflash_vram_mode(dflash_vram_mode_str, df_vram_mode)) {
+    std::fprintf(stderr, "FATAL [DFLASH2] invalid --dflash-vram-mode '%s' (expected zero_steal|gtt|reserve)\n",
+                 dflash_vram_mode_str.c_str());
+    hrx_hal_runtime_destroy(rt);
+    return 1;
+  }
+  if (want_dflash && vram_budget_mb == 0 && df_vram_mode == strata::dflash::DFlashVramMode::RESERVE) {
     strata::dt::KvType est_kvt = strata::dt::KV_F32;
     if (!kv_type_str.empty()) strata::dt::parse_kv_type(kv_type_str, est_kvt);
     uint64_t df_reserve = strata::dflash::estimate_dflash_vram_bytes(dflash_path, est_kvt, dflash_block, (uint64_t)dc.max_seq);
@@ -4669,7 +4680,20 @@ static int run_dense_transformer(GgufFile& model,
         std::fprintf(stderr, "[WARN] [DFLASH2] requires gfx12 WMMA prefill; falling back to standard decode.\n");
       } else {
         drafter = std::make_unique<strata::dflash::DFlashDrafter>();
-        if (!drafter->load(rt, kernel_dir, dflash_path, dc, eng.kv_type, dflash_block, (uint64_t)dc.max_seq, log_fp)) {
+        const uint64_t df_vram_cap = strata::dflash::compute_dflash_spare_vram(
+            total_vram_budget_bytes, eng.total_vram_bytes, df_vram_mode);
+        if (log_fp) {
+          char cap_buf[48];
+          if (df_vram_cap == UINT64_MAX) std::snprintf(cap_buf, sizeof(cap_buf), "unbounded");
+          else std::snprintf(cap_buf, sizeof(cap_buf), "%.1f MiB", df_vram_cap / (1024.0 * 1024.0));
+          std::fprintf(log_fp,
+                       "[DFLASH2] vram_mode=%s: target_budget=%.2f GiB target_vram=%.2f GiB drafter_cap=%s\n",
+                       strata::dflash::dflash_vram_mode_name(df_vram_mode),
+                       total_vram_budget_bytes / (1024.0 * 1024.0 * 1024.0),
+                       eng.total_vram_bytes / (1024.0 * 1024.0 * 1024.0),
+                       cap_buf);
+        }
+        if (!drafter->load(rt, kernel_dir, dflash_path, dc, eng.kv_type, dflash_block, (uint64_t)dc.max_seq, log_fp, df_vram_cap)) {
           hrx_hal_runtime_destroy(rt);
           return 1;
         }
@@ -5609,6 +5633,7 @@ int main(int argc, char** argv) {
   std::string kv_offload_str = "auto";
   std::string dflash_path;
   int dflash_block = 0;
+  std::string dflash_vram_mode_str = "zero_steal";
   std::string suffix_mode = "auto";
   std::string iq_repack_mode = "auto";
   int prefix_slots = 1;
@@ -5659,6 +5684,9 @@ int main(int argc, char** argv) {
   }
   if (const char* env_dfb = std::getenv("STRATA_HRX_DFLASH_BLOCK")) {
     if (env_dfb[0] != '\0') dflash_block = std::atoi(env_dfb);
+  }
+  if (const char* env_dfvm = std::getenv("STRATA_HRX_DFLASH_VRAM_MODE")) {
+    if (env_dfvm[0] != '\0') dflash_vram_mode_str = env_dfvm;
   }
   if (const char* env_suf = std::getenv("STRATA_HRX_SUFFIX")) {
     if (env_suf[0] != '\0') suffix_mode = env_suf;
@@ -5730,6 +5758,7 @@ int main(int argc, char** argv) {
           "  --kv-offload <mode>     Dense KV cache placement: auto|vram|gtt (default: auto, env: STRATA_HRX_KV_OFFLOAD)\n"
           "  --dflash <path.gguf>    DFlash-2 block-diffusion drafter GGUF (env: STRATA_HRX_DFLASH)\n"
           "  --dflash-block <N>      Override DFlash-2 block size (default: GGUF dflash.block_size, env: STRATA_HRX_DFLASH_BLOCK)\n"
+          "  --dflash-vram-mode <m>  DFlash-2 VRAM policy: zero_steal|gtt|reserve (default: zero_steal, env: STRATA_HRX_DFLASH_VRAM_MODE)\n"
           "  --temp <F>              Sampling temperature (<=0: greedy GPU argmax/MTP; >0: T=1 nucleus sampling)\n"
           "  --temperature <F>       Alias for --temp\n"
           "  --top-p <F>             Nucleus sampling cumulative probability (default: 1.0)\n"
@@ -5766,6 +5795,7 @@ int main(int argc, char** argv) {
     else if (a == "--kv-offload" && i + 1 < args.size()) kv_offload_str = args[++i];
     else if (a == "--dflash" && i + 1 < args.size()) dflash_path = args[++i];
     else if (a == "--dflash-block" && i + 1 < args.size()) dflash_block = std::atoi(args[++i].c_str());
+    else if (a == "--dflash-vram-mode" && i + 1 < args.size()) dflash_vram_mode_str = args[++i];
     else if ((a == "--temp" || a == "--temperature") && i + 1 < args.size()) temperature = (float)std::atof(args[++i].c_str());
     else if (a == "--top-p" && i + 1 < args.size()) top_p = (float)std::atof(args[++i].c_str());
     else if (a == "--top-k" && i + 1 < args.size()) top_k = std::atoi(args[++i].c_str());
@@ -5888,7 +5918,7 @@ int main(int argc, char** argv) {
                                    serve_stdio, json_fp, log_fp,
                                    prompt_text, prompt_ids, has_prompt_ids, max_tokens,
                                    temperature, top_p, top_k, seed, json_out,
-                                   kv_type_str, kv_offload_str, dflash_path, dflash_block,
+                                   kv_type_str, kv_offload_str, dflash_path, dflash_block, dflash_vram_mode_str,
                                    suffix_mode, iq_repack_mode,
                                    prefix_slots, prefix_cache_dir, dump_logits_path);
     if (serve_stdio && json_fp && json_fp != stdout) std::fclose(json_fp);

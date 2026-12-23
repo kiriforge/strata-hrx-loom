@@ -650,6 +650,95 @@ struct DFlashGguf {
   }
 };
 
+enum class DFlashVramMode : int {
+  ZERO_STEAL = 0, // Give 100% of VRAM budget to target; place drafter only in post-target spare VRAM, spilling excess to GTT
+  GTT        = 1, // Force all drafter buffers into GTT (0 bytes VRAM)
+  RESERVE    = 2  // Legacy: subtract estimated drafter VRAM from target budget upfront
+};
+
+inline const char* dflash_vram_mode_name(DFlashVramMode m) {
+  switch (m) {
+    case DFlashVramMode::ZERO_STEAL: return "zero_steal";
+    case DFlashVramMode::GTT:        return "gtt";
+    case DFlashVramMode::RESERVE:    return "reserve";
+  }
+  return "zero_steal";
+}
+
+inline bool parse_dflash_vram_mode(const std::string& raw, DFlashVramMode& out) {
+  std::string s;
+  s.reserve(raw.size());
+  for (char c : raw) {
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    s.push_back(c);
+  }
+  if (s == "zero_steal" || s == "zero-steal" || s == "auto" || s == "spare") {
+    out = DFlashVramMode::ZERO_STEAL;
+    return true;
+  }
+  if (s == "gtt" || s == "spill" || s == "cpu") {
+    out = DFlashVramMode::GTT;
+    return true;
+  }
+  if (s == "reserve" || s == "legacy" || s == "vram") {
+    out = DFlashVramMode::RESERVE;
+    return true;
+  }
+  return false;
+}
+
+inline uint64_t compute_dflash_spare_vram(uint64_t target_budget_bytes,
+                                          uint64_t target_used_vram_bytes,
+                                          DFlashVramMode mode) {
+  if (mode == DFlashVramMode::GTT) return 0ULL;
+  if (mode == DFlashVramMode::RESERVE) return UINT64_MAX;
+  return (target_budget_bytes > target_used_vram_bytes)
+             ? (target_budget_bytes - target_used_vram_bytes)
+             : 0ULL;
+}
+
+struct DFlashPlacementPlan {
+  bool scratch_in_vram = false;
+  bool kv_in_vram = false;
+  std::vector<uint8_t> weight_in_vram; // 1 = VRAM, 0 = GTT
+  uint64_t planned_vram_bytes = 0;
+  uint64_t planned_gtt_bytes = 0;
+};
+
+// Priority placement planner for Zero-VRAM-Steal DFlash drafter:
+//   1) Runtime scratch + small norms/conv_base/selector_hidden
+//   2) Drafter KV cache
+//   3) Projection weights (fc + per-layer conv_proj/wq/wk/wv/wo/wg/wu/wd)
+// Guarantees planned_vram_bytes <= spare_vram_bytes with zero overflow.
+inline DFlashPlacementPlan plan_dflash_placement(uint64_t scratch_and_small_bytes,
+                                                 uint64_t kv_bytes,
+                                                 const std::vector<uint64_t>& weight_sizes,
+                                                 uint64_t spare_vram_bytes) {
+  DFlashPlacementPlan plan;
+  plan.weight_in_vram.assign(weight_sizes.size(), 0);
+  uint64_t rem = spare_vram_bytes;
+  auto try_take = [&](uint64_t sz) -> bool {
+    if (sz == 0ULL) return (spare_vram_bytes > 0ULL);
+    if (rem == UINT64_MAX) {
+      plan.planned_vram_bytes += sz;
+      return true;
+    }
+    if (sz <= rem) {
+      rem -= sz;
+      plan.planned_vram_bytes += sz;
+      return true;
+    }
+    plan.planned_gtt_bytes += sz;
+    return false;
+  };
+  plan.scratch_in_vram = try_take(scratch_and_small_bytes);
+  plan.kv_in_vram = try_take(kv_bytes);
+  for (size_t i = 0; i < weight_sizes.size(); ++i) {
+    plan.weight_in_vram[i] = try_take(weight_sizes[i]) ? 1u : 0u;
+  }
+  return plan;
+}
+
 // Estimate GPU VRAM required by a DFlash-2 drafter GGUF (weights excluding CPU-resident selector tables + KV + scratch).
 // Returns 0 if the GGUF header cannot be read (caller should fall back to conservative static reserve).
 inline uint64_t estimate_dflash_vram_bytes(const std::string& gguf_path,
@@ -694,6 +783,7 @@ struct DFlashDrafter {
   std::vector<hrx_hal_buffer_t*> owned_bufs;
   uint64_t vram_bytes = 0;
   uint64_t gtt_bytes = 0;
+  uint64_t vram_budget_cap = UINT64_MAX;
 
   hrx_hal_buffer_t* b_fc = nullptr;
   hrx_hal_buffer_t* b_enc_output_norm = nullptr;
@@ -721,10 +811,24 @@ struct DFlashDrafter {
   };
   std::vector<Layer> layers;
 
+  hrx_hal_buffer_t* alloc_gtt_only(size_t bytes) {
+    char err[512] = {};
+    hrx_hal_buffer_t* b = nullptr;
+    if (hrx_hal_buffer_create_spill(rt, bytes, &b, err, sizeof(err)) == 0) {
+      owned_bufs.push_back(b);
+      gtt_bytes += bytes;
+      return b;
+    }
+    std::fprintf(stderr, "FATAL [DFLASH] GTT spill alloc failed (%zu bytes): %s\n", bytes, err);
+    std::exit(1);
+  }
+
   hrx_hal_buffer_t* alloc_pref_vram(size_t bytes, bool& used_gtt) {
     char err[512] = {};
     hrx_hal_buffer_t* b = nullptr;
-    if (hrx_hal_buffer_create(rt, bytes, &b, err, sizeof(err)) == 0) {
+    const bool within_cap = (vram_budget_cap == UINT64_MAX) ||
+                            (vram_bytes <= vram_budget_cap && (uint64_t)bytes <= (vram_budget_cap - vram_bytes));
+    if (within_cap && hrx_hal_buffer_create(rt, bytes, &b, err, sizeof(err)) == 0) {
       owned_bufs.push_back(b);
       vram_bytes += bytes;
       used_gtt = false;
@@ -782,10 +886,12 @@ struct DFlashDrafter {
             dt::KvType kvt,
             int block_override,
             uint64_t max_seq,
-            FILE* log_fp) {
+            FILE* log_fp,
+            uint64_t vram_budget_bytes = UINT64_MAX) {
     rt = runtime;
     kernel_dir = kdir;
     kv_type = kvt;
+    vram_budget_cap = vram_budget_bytes;
 
     std::string err_s;
     if (!gguf.open(gguf_path, err_s)) {
@@ -833,38 +939,79 @@ struct DFlashDrafter {
       return false;
     }
 
-    // Upload GPU tensors (5 layers + fc + norms + selector_hidden)
-    std::vector<uint8_t> chunk(16ULL * 1024 * 1024);
-    b_fc = upload_tensor("fc.weight", chunk);
-    b_enc_output_norm = upload_tensor("enc.output_norm.weight", chunk);
-    b_output_norm = upload_tensor("output_norm.weight", chunk);
-    b_selector_hidden = upload_tensor("selector_hidden.weight", chunk);
-
+    // Plan priority VRAM/GTT placement within post-target spare VRAM cap (Zero-VRAM-Steal)
     kv_cap = dt::compute_kv_cap((int)max_seq, cfg.swa_window, (int)std::max<uint32_t>(cfg.block_size * 4u, 256u));
     size_t kv_half_b = (size_t)kv_cap * dt::kv_row_bytes(kv_type, cfg.kv_dim);
+    auto tensor_nbytes = [&](const std::string& name) -> uint64_t {
+      auto it = gguf.tensors.find(name);
+      return (it != gguf.tensors.end()) ? it->second.nbytes : 0ULL;
+    };
+    constexpr uint64_t kDraftScratchPad = 96ULL * 1024ULL * 1024ULL;
+    uint64_t small_bytes = tensor_nbytes("enc.output_norm.weight") +
+                           tensor_nbytes("output_norm.weight") +
+                           tensor_nbytes("selector_hidden.weight");
+    std::vector<uint64_t> large_weight_sizes;
+    large_weight_sizes.reserve(1u + (size_t)cfg.n_layer * 9u);
+    large_weight_sizes.push_back(tensor_nbytes("fc.weight"));
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      std::string pfx = "blk." + std::to_string(l) + ".";
+      small_bytes += tensor_nbytes(pfx + "attn_norm.weight") +
+                     tensor_nbytes(pfx + "ffn_norm.weight") +
+                     tensor_nbytes(pfx + "attn_q_norm.weight") +
+                     tensor_nbytes(pfx + "attn_k_norm.weight") +
+                     tensor_nbytes(pfx + "attn_conv_base") +
+                     tensor_nbytes(pfx + "ffn_conv_base");
+      large_weight_sizes.push_back(tensor_nbytes(pfx + "attn_conv_proj.weight"));
+      large_weight_sizes.push_back(tensor_nbytes(pfx + "ffn_conv_proj.weight"));
+      large_weight_sizes.push_back(tensor_nbytes(pfx + "attn_q.weight"));
+      large_weight_sizes.push_back(tensor_nbytes(pfx + "attn_k.weight"));
+      large_weight_sizes.push_back(tensor_nbytes(pfx + "attn_v.weight"));
+      large_weight_sizes.push_back(tensor_nbytes(pfx + "attn_output.weight"));
+      large_weight_sizes.push_back(tensor_nbytes(pfx + "ffn_gate.weight"));
+      large_weight_sizes.push_back(tensor_nbytes(pfx + "ffn_up.weight"));
+      large_weight_sizes.push_back(tensor_nbytes(pfx + "ffn_down.weight"));
+    }
+    uint64_t total_kv_bytes = (uint64_t)cfg.n_layer * 2ULL * (uint64_t)kv_half_b;
+    DFlashPlacementPlan plan = plan_dflash_placement(
+        small_bytes + kDraftScratchPad, total_kv_bytes, large_weight_sizes, vram_budget_cap);
+    const bool small_gtt = !plan.scratch_in_vram;
+    const bool kv_gtt = !plan.kv_in_vram;
+    size_t w_idx = 0;
+    auto next_w_gtt = [&]() -> bool {
+      bool g = (w_idx < plan.weight_in_vram.size()) ? (plan.weight_in_vram[w_idx] == 0u) : true;
+      ++w_idx;
+      return g;
+    };
+
+    // Upload GPU tensors (5 layers + fc + norms + selector_hidden)
+    std::vector<uint8_t> chunk(16ULL * 1024 * 1024);
+    b_fc = upload_tensor("fc.weight", chunk, next_w_gtt());
+    b_enc_output_norm = upload_tensor("enc.output_norm.weight", chunk, small_gtt);
+    b_output_norm = upload_tensor("output_norm.weight", chunk, small_gtt);
+    b_selector_hidden = upload_tensor("selector_hidden.weight", chunk, small_gtt);
 
     layers.resize(cfg.n_layer);
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
       std::string pfx = "blk." + std::to_string(l) + ".";
       auto& lw = layers[l];
-      lw.attn_norm = upload_tensor(pfx + "attn_norm.weight", chunk);
-      lw.ffn_norm = upload_tensor(pfx + "ffn_norm.weight", chunk);
-      lw.q_norm = upload_tensor(pfx + "attn_q_norm.weight", chunk);
-      lw.k_norm = upload_tensor(pfx + "attn_k_norm.weight", chunk);
-      lw.attn_conv_base = upload_tensor(pfx + "attn_conv_base", chunk);
-      lw.attn_conv_proj = upload_tensor(pfx + "attn_conv_proj.weight", chunk);
-      lw.ffn_conv_base = upload_tensor(pfx + "ffn_conv_base", chunk);
-      lw.ffn_conv_proj = upload_tensor(pfx + "ffn_conv_proj.weight", chunk);
-      lw.wq = upload_tensor(pfx + "attn_q.weight", chunk);
-      lw.wk = upload_tensor(pfx + "attn_k.weight", chunk);
-      lw.wv = upload_tensor(pfx + "attn_v.weight", chunk);
-      lw.wo = upload_tensor(pfx + "attn_output.weight", chunk);
-      lw.wg = upload_tensor(pfx + "ffn_gate.weight", chunk);
-      lw.wu = upload_tensor(pfx + "ffn_up.weight", chunk);
-      lw.wd = upload_tensor(pfx + "ffn_down.weight", chunk);
+      lw.attn_norm = upload_tensor(pfx + "attn_norm.weight", chunk, small_gtt);
+      lw.ffn_norm = upload_tensor(pfx + "ffn_norm.weight", chunk, small_gtt);
+      lw.q_norm = upload_tensor(pfx + "attn_q_norm.weight", chunk, small_gtt);
+      lw.k_norm = upload_tensor(pfx + "attn_k_norm.weight", chunk, small_gtt);
+      lw.attn_conv_base = upload_tensor(pfx + "attn_conv_base", chunk, small_gtt);
+      lw.attn_conv_proj = upload_tensor(pfx + "attn_conv_proj.weight", chunk, next_w_gtt());
+      lw.ffn_conv_base = upload_tensor(pfx + "ffn_conv_base", chunk, small_gtt);
+      lw.ffn_conv_proj = upload_tensor(pfx + "ffn_conv_proj.weight", chunk, next_w_gtt());
+      lw.wq = upload_tensor(pfx + "attn_q.weight", chunk, next_w_gtt());
+      lw.wk = upload_tensor(pfx + "attn_k.weight", chunk, next_w_gtt());
+      lw.wv = upload_tensor(pfx + "attn_v.weight", chunk, next_w_gtt());
+      lw.wo = upload_tensor(pfx + "attn_output.weight", chunk, next_w_gtt());
+      lw.wg = upload_tensor(pfx + "ffn_gate.weight", chunk, next_w_gtt());
+      lw.wu = upload_tensor(pfx + "ffn_up.weight", chunk, next_w_gtt());
+      lw.wd = upload_tensor(pfx + "ffn_down.weight", chunk, next_w_gtt());
       bool g = false;
-      lw.kcache = alloc_pref_vram(kv_half_b, g);
-      lw.vcache = alloc_pref_vram(kv_half_b, g);
+      lw.kcache = kv_gtt ? alloc_gtt_only(kv_half_b) : alloc_pref_vram(kv_half_b, g);
+      lw.vcache = kv_gtt ? alloc_gtt_only(kv_half_b) : alloc_pref_vram(kv_half_b, g);
     }
 
     if (log_fp) {
@@ -873,12 +1020,15 @@ struct DFlashDrafter {
         if (i) tl_s += ",";
         tl_s += std::to_string(cfg.target_layers[i]);
       }
+      char cap_s[48];
+      if (vram_budget_cap == UINT64_MAX) std::snprintf(cap_s, sizeof(cap_s), "unbounded");
+      else std::snprintf(cap_s, sizeof(cap_s), "%.1f MiB", vram_budget_cap / (1024.0 * 1024.0));
       std::fprintf(log_fp,
                    "[DFLASH2] loaded L=%u D=%u block=%u top_k=%u rank=%u mask=%d target_layers=[%s] "
-                   "kv_type=%s kv_cap=%d gpu_vram=%.1f MiB gpu_gtt=%.1f MiB cpu_sel=%.1f MiB softcap_post=%d\n",
+                   "kv_type=%s kv_cap=%d gpu_vram=%.1f MiB gpu_gtt=%.1f MiB vram_cap=%s cpu_sel=%.1f MiB softcap_post=%d\n",
                    cfg.n_layer, cfg.n_embd, cfg.block_size, cfg.selector_top_k, cfg.selector_rank,
                    cfg.mask_token_id, tl_s.c_str(), dt::kv_type_name(kv_type), kv_cap,
-                   vram_bytes / (1024.0 * 1024.0), gtt_bytes / (1024.0 * 1024.0),
+                   vram_bytes / (1024.0 * 1024.0), gtt_bytes / (1024.0 * 1024.0), cap_s,
                    (sel_prev_bf16.size() + sel_next_bf16.size()) * 2.0 / (1024.0 * 1024.0),
                    cfg.softcap_post ? 1 : 0);
     }
