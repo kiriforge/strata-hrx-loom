@@ -1943,6 +1943,19 @@ struct DenseTransformerEngine {
   // In-place lossless repack of VRAM-resident IQ2_S (22->108B), IQ3_XXS (18->136B), IQ3_S (21->136B).
   // Non-gfx12 targets repack IQ3_S only (v_perm_b32 kernels are gfx12-specific).
   // Transactionally allocates new buffer before dropping old; only delta bytes increase net VRAM.
+  static constexpr int repack_group_priority(bool is_gu_pair, uint32_t type) noexcept {
+    if (is_gu_pair && type == repack::kIq3sTypeId) return 0;
+    if (type == repack::kIq2sTypeId) return 1;
+    if (type == repack::kIq3sTypeId) return 2;
+    if (type == repack::kIq3xxsTypeId) return 3;
+    return 4;
+  }
+
+  static bool repack_can_pair_gu(uint32_t g_type, const std::vector<uint64_t>& g_dims,
+                                 uint32_t u_type, const std::vector<uint64_t>& u_dims) noexcept {
+    return g_type == u_type && g_dims.size() >= 2 && g_dims == u_dims;
+  }
+
   void repack_iq_to_r4(const std::string& mode, FILE* gguf_fp, uint64_t data_offset, FILE* log_fp) {
     if (mode == "0" || mode == "off") return;
     if (!gguf_fp || n_layers_gtt > 0 || n_layers_staging > 0) return;
@@ -2027,7 +2040,7 @@ struct DenseTransformerEngine {
       Cand cg{}, cu{};
       bool has_g = make_cand(lw, 1u << 5, tmeta.at(pfx + "ffn_gate.weight"), &lw.wg, cg);
       bool has_u = make_cand(lw, 1u << 6, tmeta.at(pfx + "ffn_up.weight"), &lw.wu, cu);
-      if (has_g && has_u && cg.desc->type == cu.desc->type && cg.desc->dims == cu.desc->dims) {
+      if (has_g && has_u && repack_can_pair_gu(cg.desc->type, cg.desc->dims, cu.desc->type, cu.desc->dims)) {
         CandGroup grp;
         grp.items.push_back(cg);
         grp.items.push_back(cu);
@@ -2051,16 +2064,9 @@ struct DenseTransformerEngine {
     //   1: IQ2_S tensors (largest first)
     //   2: single IQ3_S tensors (largest first)
     //   3: IQ3_XXS tensors (largest first)
-    auto group_priority = [](const CandGroup& g) -> int {
-      if (g.is_gu_pair && g.type == repack::kIq3sTypeId) return 0;
-      if (g.type == repack::kIq2sTypeId) return 1;
-      if (g.type == repack::kIq3sTypeId) return 2;
-      if (g.type == repack::kIq3xxsTypeId) return 3;
-      return 4;
-    };
-    std::stable_sort(groups.begin(), groups.end(), [&](const CandGroup& a, const CandGroup& b) {
-      int pa = group_priority(a);
-      int pb = group_priority(b);
+    std::stable_sort(groups.begin(), groups.end(), [](const CandGroup& a, const CandGroup& b) {
+      int pa = repack_group_priority(a.is_gu_pair, a.type);
+      int pb = repack_group_priority(b.is_gu_pair, b.type);
       if (pa != pb) return pa < pb;
       return a.sort_bytes > b.sort_bytes;
     });

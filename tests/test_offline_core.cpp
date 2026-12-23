@@ -987,6 +987,74 @@ static void test_kv_prefix_cache_and_fp8() {
   std::printf("[PASS] test_kv_prefix_cache_and_fp8\n");
 }
 
+static void test_repack_gu_atomic_pairing_and_priority() {
+  using E = strata::dt::DenseTransformerEngine;
+  namespace rp = strata::repack;
+
+  // 1) Verify-ROI priority ordering: IQ3_S gu pair < IQ2_S < single IQ3_S < IQ3_XXS < other
+  assert(E::repack_group_priority(true, rp::kIq3sTypeId) == 0);
+  assert(E::repack_group_priority(false, rp::kIq2sTypeId) == 1);
+  assert(E::repack_group_priority(true, rp::kIq2sTypeId) == 1);
+  assert(E::repack_group_priority(false, rp::kIq3sTypeId) == 2);
+  assert(E::repack_group_priority(false, rp::kIq3xxsTypeId) == 3);
+  assert(E::repack_group_priority(true, rp::kIq3xxsTypeId) == 3);
+  assert(E::repack_group_priority(false, 12u) == 4);
+
+  // 2) Gate+Up atomic pairing guard (type + 2D dims must match)
+  const std::vector<uint64_t> d_gu{4096, 12288};
+  const std::vector<uint64_t> d_other{4096, 14336};
+  const std::vector<uint64_t> d_1d{4096};
+  assert(E::repack_can_pair_gu(rp::kIq3sTypeId, d_gu, rp::kIq3sTypeId, d_gu));
+  assert(!E::repack_can_pair_gu(rp::kIq3sTypeId, d_gu, rp::kIq3xxsTypeId, d_gu));
+  assert(!E::repack_can_pair_gu(rp::kIq3sTypeId, d_gu, rp::kIq3sTypeId, d_other));
+  assert(!E::repack_can_pair_gu(rp::kIq3sTypeId, d_1d, rp::kIq3sTypeId, d_1d));
+
+  // 3) Atomic budget invariant: when remaining budget covers only 1 half of a gu pair,
+  //    the pair is skipped as a unit (never half-repacked -> rp_g == rp_u preserved),
+  //    while smaller single tensors that fit can still be accepted.
+  struct SimGroup {
+    bool is_gu_pair;
+    uint32_t type;
+    uint64_t total_delta;
+    uint64_t sort_bytes;
+    bool accepted = false;
+  };
+  std::vector<SimGroup> groups = {
+    {false, rp::kIq3xxsTypeId, 4, 200},
+    {false, rp::kIq3sTypeId,   6, 100},
+    {true,  rp::kIq3sTypeId,  16, 300}, // pair #1 (fits)
+    {true,  rp::kIq3sTypeId,  16, 280}, // pair #2 (does NOT fit in remaining 10 -> must skip atomically)
+    {false, rp::kIq2sTypeId,   8, 150}, // fits in remaining 10
+  };
+  std::stable_sort(groups.begin(), groups.end(), [](const SimGroup& a, const SimGroup& b) {
+    int pa = E::repack_group_priority(a.is_gu_pair, a.type);
+    int pb = E::repack_group_priority(b.is_gu_pair, b.type);
+    if (pa != pb) return pa < pb;
+    return a.sort_bytes > b.sort_bytes;
+  });
+  assert(groups[0].is_gu_pair && groups[0].sort_bytes == 300);
+  assert(groups[1].is_gu_pair && groups[1].sort_bytes == 280);
+  assert(groups[2].type == rp::kIq2sTypeId);
+  assert(!groups[3].is_gu_pair && groups[3].type == rp::kIq3sTypeId);
+  assert(groups[4].type == rp::kIq3xxsTypeId);
+
+  uint64_t budget = 26;
+  uint64_t used = 0;
+  for (auto& g : groups) {
+    if (used + g.total_delta <= budget) {
+      used += g.total_delta;
+      g.accepted = true;
+    }
+  }
+  assert(groups[0].accepted);  // pair #1: +16 (used=16)
+  assert(!groups[1].accepted); // pair #2: +16 > 26 -> skipped atomically!
+  assert(groups[2].accepted);  // IQ2_S:   +8  (used=24)
+  assert(!groups[3].accepted); // IQ3_S:   +6  > 26
+  assert(!groups[4].accepted); // IQ3_XXS: +4  > 26
+  assert(used == 24);
+  std::printf("[PASS] test_repack_gu_atomic_pairing_and_priority\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1001,6 +1069,7 @@ int main() {
   test_dflash2_selector_and_accept();
   test_dflash_suffix_and_repack_r4();
   test_kv_prefix_cache_and_fp8();
+  test_repack_gu_atomic_pairing_and_priority();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
