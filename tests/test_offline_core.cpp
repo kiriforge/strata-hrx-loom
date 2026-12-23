@@ -1942,6 +1942,56 @@ static void test_vision_jpeg_decoder_and_smart_resize() {
   std::printf("[PASS] test_vision_jpeg_decoder_and_smart_resize\n");
 }
 
+static void test_vision_dynamic_res_and_openai_content() {
+  // 1) OpenAI-compatible multimodal content array parsing
+  const std::string line =
+      "{\"cmd\":\"generate\",\"content\":["
+      "{\"type\":\"text\",\"text\":\"Compare \\\"A\\\":\\n\"},"
+      "{\"type\":\"image_url\",\"image_url\":{\"url\":\"img0.png\"}},"
+      "{\"type\":\"text\",\"text\":\" vs \"},"
+      "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,/9j/4AAQ\"}}"
+      "],\"max_tokens\":4}";
+  std::string prompt;
+  std::vector<std::string> imgs;
+  assert(strata::vision::parse_openai_content_array(line, prompt, imgs));
+  assert(prompt == "Compare \"A\":\n<image> vs <image>");
+  assert(imgs.size() == 2 && imgs[0] == "img0.png" && imgs[1] == "data:image/jpeg;base64,/9j/4AAQ");
+
+  // Non-content request returns false cleanly
+  std::string p2;
+  std::vector<std::string> i2;
+  assert(!strata::vision::parse_openai_content_array("{\"cmd\":\"generate\",\"prompt\":\"hi\"}", p2, i2));
+
+  // 2) Non-square patchify_rgb_grid_f32 + build_rope_2d_tables_grid (48x32, patch=8 -> grid_w=6, grid_h=4)
+  strata::vision::VisionConfig vc;
+  vc.patch_size = 8;
+  vc.image_size = 32;
+  vc.n_embd = 32;
+  vc.n_head = 4;
+  vc.head_dim = 8;
+  vc.has_class_embd = false;
+  vc.use_2d_rope = true;
+  vc.rope_theta = 10000.0f;
+  strata::vision::ImageRGB rect;
+  rect.width = 48; rect.height = 32;
+  rect.rgb.assign(48u * 32u * 3u, 128u);
+  std::vector<float> patches;
+  strata::vision::patchify_rgb_grid_f32(rect, vc, 48, 32, patches);
+  assert(patches.size() == 24u * vc.patch_dim());
+
+  std::vector<float> rcos, rsin;
+  strata::vision::build_rope_2d_tables_grid(vc, 6, 4, rcos, rsin);
+  assert(rcos.size() == 24u * 4u && rsin.size() == 24u * 4u);
+  // Token (py=0, px=5) -> index 5: y-angle=0 (cos=1, sin=0), x-angle=5 (sin != 0)
+  assert(std::fabs(rcos[5 * 4 + 0] - 1.0f) < 1e-6f && std::fabs(rsin[5 * 4 + 0]) < 1e-6f);
+  assert(std::fabs(rsin[5 * 4 + 2]) > 0.1f);
+  // Token (py=3, px=0) -> index 18: y-angle=3 (sin != 0), x-angle=0 (cos=1, sin=0)
+  assert(std::fabs(rsin[18 * 4 + 0]) > 0.1f);
+  assert(std::fabs(rcos[18 * 4 + 2] - 1.0f) < 1e-6f && std::fabs(rsin[18 * 4 + 2]) < 1e-6f);
+
+  std::printf("[PASS] test_vision_dynamic_res_and_openai_content\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1973,6 +2023,7 @@ int main() {
   test_vision_marker_interleave();
   test_vision_png_decoder();
   test_vision_jpeg_decoder_and_smart_resize();
+  test_vision_dynamic_res_and_openai_content();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

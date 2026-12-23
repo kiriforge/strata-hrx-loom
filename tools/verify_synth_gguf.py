@@ -1560,6 +1560,45 @@ def main() -> int:
                 all_ok = False
             rows.append((mname, f"{fsize_kb:.1f} KB", wm, cos0, err0, cos1, err1, top0 and top1, "PASS" if passed else "FAIL"))
 
+        # Phase 13: live non-square dynamic-resolution (48x32 JPEG -> 6x4 grid -> 6 merged tokens) on RX 9070 XT
+        if not args.self_test and mname == "synth_vlm_qwen25vl_rope2d":
+            import json as _json
+            rect_rgb = np.zeros((32, 48, 3), dtype=np.uint8)
+            rect_rgb[:, :24] = [200, 60, 40]
+            rect_rgb[:, 24:] = [40, 160, 210]
+            rect_ppm = f"P6\n48 32\n255\n".encode("ascii") + rect_rgb.tobytes()
+            rect_jpg_path = os.path.join(work_dir, f"{mname}_rect_48x32.jpg")
+            with open(rect_jpg_path, "wb") as rf:
+                rf.write(_ppm_to_jpeg(rect_ppm))
+            dcmd = [args.exe, "--model", gguf_path, "--mmproj", mmproj_path, "--serve-stdio",
+                    "--kv-type", "f16", "--prefill-chunk", str(args.prefill_chunk), "--image-max-pixels", "2048"]
+            if args.device:
+                dcmd.extend(["--device", args.device])
+            dreq1 = _json.dumps({
+                "cmd": "generate",
+                "content": [{"type": "text", "text": "Rect: "}, {"type": "image_url", "image_url": {"url": rect_jpg_path}}],
+                "max_tokens": 2, "temp": 0,
+            })
+            dreq2 = _json.dumps({"cmd": "quit"})
+            dproc = subprocess.run(dcmd, input=dreq1 + "\n" + dreq2 + "\n", capture_output=True, text=True)
+            ddones = []
+            for ln in dproc.stdout.splitlines():
+                ln = ln.strip()
+                if ln.startswith("{") and '"done"' in ln:
+                    try:
+                        obj = _json.loads(ln)
+                        if obj.get("event") == "done":
+                            ddones.append(obj)
+                    except Exception:
+                        pass
+            d_ok = (dproc.returncode == 0 and len(ddones) == 1 and
+                    ddones[0].get("vision_images") == 1 and ddones[0].get("vision_tokens") == 6)
+            if not d_ok:
+                print(f"[FAIL] vlm_dynamic_res_48x32 rc={dproc.returncode} dones={ddones}")
+                print("STDERR:", dproc.stderr[-600:])
+                all_ok = False
+            rows.append(("vlm_dynamic_res_48x32", f"{fsize_kb:.1f} KB", "dyn-res", 1.0 if d_ok else 0.0, 0.0, 1.0 if d_ok else 0.0, 0.0, d_ok, "PASS" if d_ok else "FAIL"))
+
         # Phase 10: live --serve-stdio multi-image + <image> marker + VisionEmbedCache hit verification
         if not args.self_test and mname == "synth_vlm_gemma_siglip2_multi" and len(image_paths) == 2:
             import json as _json
@@ -1570,8 +1609,20 @@ def main() -> int:
             stdio_imgs = [image_paths[0], png_b64_uris[1]] if len(png_b64_uris) == 2 else image_paths
             req1 = _json.dumps({"cmd": "generate", "prompt": "A <image> B <image> C", "images": stdio_imgs, "max_tokens": 2, "temp": 0})
             req2 = _json.dumps({"cmd": "generate", "prompt": "A <image> B <image> C", "images": stdio_imgs, "max_tokens": 2, "temp": 0})
-            req3 = _json.dumps({"cmd": "quit"})
-            sproc = subprocess.run(scmd, input=req1 + "\n" + req2 + "\n" + req3 + "\n", capture_output=True, text=True)
+            # Phase 13: 3rd turn using OpenAI-compatible multimodal "content" array (reusing same 2 images -> cache hits=2)
+            req3 = _json.dumps({
+                "cmd": "generate",
+                "content": [
+                    {"type": "text", "text": "A "},
+                    {"type": "image_url", "image_url": {"url": stdio_imgs[0]}},
+                    {"type": "text", "text": " B "},
+                    {"type": "image_url", "image_url": {"url": stdio_imgs[1]}},
+                    {"type": "text", "text": " C"},
+                ],
+                "max_tokens": 2, "temp": 0,
+            })
+            req4 = _json.dumps({"cmd": "quit"})
+            sproc = subprocess.run(scmd, input=req1 + "\n" + req2 + "\n" + req3 + "\n" + req4 + "\n", capture_output=True, text=True)
             dones = []
             for ln in sproc.stdout.splitlines():
                 ln = ln.strip()
@@ -1582,9 +1633,10 @@ def main() -> int:
                             dones.append(obj)
                     except Exception:
                         pass
-            s_ok = (sproc.returncode == 0 and len(dones) == 2 and
+            s_ok = (sproc.returncode == 0 and len(dones) == 3 and
                     dones[0].get("vision_images") == 2 and dones[0].get("vision_tokens") == 8 and dones[0].get("vision_cache_hits") == 0 and
-                    dones[1].get("vision_images") == 2 and dones[1].get("vision_tokens") == 8 and dones[1].get("vision_cache_hits") == 2)
+                    dones[1].get("vision_images") == 2 and dones[1].get("vision_tokens") == 8 and dones[1].get("vision_cache_hits") == 2 and
+                    dones[2].get("vision_images") == 2 and dones[2].get("vision_tokens") == 8 and dones[2].get("vision_cache_hits") == 2)
             if not s_ok:
                 print(f"[FAIL] serve_stdio_vlm_cache rc={sproc.returncode} dones={dones}")
                 print("STDERR:", sproc.stderr[-600:])

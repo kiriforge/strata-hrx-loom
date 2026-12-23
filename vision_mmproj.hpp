@@ -1276,17 +1276,20 @@ inline ImageRGB resize_bilinear_rgb(const ImageRGB& src, uint32_t dst_w, uint32_
 
 // Extracts normalized patches in GGUF v.patch_embd.weight layout:
 // For patch p = py * grid + px, inner layout is [c, dy, dx] (dx contiguous).
-inline void patchify_rgb_f32(const ImageRGB& img, const VisionConfig& cfg, std::vector<float>& out_patches) {
-  ImageRGB resized = resize_bilinear_rgb(img, cfg.image_size, cfg.image_size);
+inline void patchify_rgb_grid_f32(const ImageRGB& img, const VisionConfig& cfg,
+                                  uint32_t dst_w, uint32_t dst_h,
+                                  std::vector<float>& out_patches) {
+  ImageRGB resized = resize_bilinear_rgb(img, dst_w, dst_h);
   const uint32_t ps = cfg.patch_size;
-  const uint32_t grid = cfg.grid_size();
-  const uint32_t n_patches = cfg.num_patches();
+  const uint32_t grid_w = dst_w / ps;
+  const uint32_t grid_h = dst_h / ps;
+  const uint32_t n_patches = grid_w * grid_h;
   const uint32_t pdim = cfg.patch_dim();
   out_patches.resize(static_cast<size_t>(n_patches) * static_cast<size_t>(pdim));
 
-  for (uint32_t py = 0; py < grid; ++py) {
-    for (uint32_t px = 0; px < grid; ++px) {
-      const size_t p_idx = static_cast<size_t>(py * grid + px);
+  for (uint32_t py = 0; py < grid_h; ++py) {
+    for (uint32_t px = 0; px < grid_w; ++px) {
+      const size_t p_idx = static_cast<size_t>(py * grid_w + px);
       float* dst = out_patches.data() + p_idx * static_cast<size_t>(pdim);
       for (uint32_t c = 0; c < 3; ++c) {
         const float mean = cfg.image_mean[c];
@@ -1302,6 +1305,10 @@ inline void patchify_rgb_f32(const ImageRGB& img, const VisionConfig& cfg, std::
       }
     }
   }
+}
+
+inline void patchify_rgb_f32(const ImageRGB& img, const VisionConfig& cfg, std::vector<float>& out_patches) {
+  patchify_rgb_grid_f32(img, cfg, cfg.image_size, cfg.image_size, out_patches);
 }
 
 // ============================================================================
@@ -1373,17 +1380,17 @@ inline float swiglu_ref(float gate, float up) {
   return silu * up;
 }
 
-inline void build_rope_2d_tables(const VisionConfig& cfg,
-                                 std::vector<float>& cos_tbl,
-                                 std::vector<float>& sin_tbl) {
-  const uint32_t n_tok = cfg.num_tokens();
+inline void build_rope_2d_tables_grid(const VisionConfig& cfg,
+                                      uint32_t grid_w, uint32_t grid_h,
+                                      std::vector<float>& cos_tbl,
+                                      std::vector<float>& sin_tbl) {
+  const uint32_t cls_skip = cfg.has_class_embd ? 1u : 0u;
+  const uint32_t n_tok = grid_w * grid_h + cls_skip;
   const uint32_t half_hd = cfg.head_dim / 2u;
   const uint32_t qtr_hd = half_hd / 2u;
-  const uint32_t grid = cfg.grid_size();
-  const uint32_t cls_skip = cfg.has_class_embd ? 1u : 0u;
   cos_tbl.assign(static_cast<size_t>(n_tok) * half_hd, 1.0f);
   sin_tbl.assign(static_cast<size_t>(n_tok) * half_hd, 0.0f);
-  if (qtr_hd == 0 || grid == 0) return;
+  if (qtr_hd == 0 || grid_w == 0 || grid_h == 0) return;
 
   std::vector<double> inv_freq(qtr_hd);
   for (uint32_t k = 0; k < qtr_hd; ++k) {
@@ -1392,8 +1399,8 @@ inline void build_rope_2d_tables(const VisionConfig& cfg,
   }
   for (uint32_t t = cls_skip; t < n_tok; ++t) {
     const uint32_t p = t - cls_skip;
-    const uint32_t py = p / grid;
-    const uint32_t px = p % grid;
+    const uint32_t py = p / grid_w;
+    const uint32_t px = p % grid_w;
     float* c_row = cos_tbl.data() + static_cast<size_t>(t) * half_hd;
     float* s_row = sin_tbl.data() + static_cast<size_t>(t) * half_hd;
     for (uint32_t k = 0; k < qtr_hd; ++k) {
@@ -1405,6 +1412,13 @@ inline void build_rope_2d_tables(const VisionConfig& cfg,
       s_row[qtr_hd + k] = static_cast<float>(std::sin(ax));
     }
   }
+}
+
+inline void build_rope_2d_tables(const VisionConfig& cfg,
+                                 std::vector<float>& cos_tbl,
+                                 std::vector<float>& sin_tbl) {
+  const uint32_t g = cfg.grid_size();
+  build_rope_2d_tables_grid(cfg, g, g, cos_tbl, sin_tbl);
 }
 
 inline void apply_rope_2d_ref(float* x, const float* cos_tbl, const float* sin_tbl,
@@ -1539,6 +1553,131 @@ inline bool parse_json_str_array(const std::string& json, const std::string& key
 
 // Splits a VLM text prompt around standard image markers (<image>, <|image_pad|>, <start_of_image>).
 // Returns the number of markers found (out_segments.size() == n_markers + 1).
+
+// OpenAI-compatible multimodal "content": [{"type":"text","text":"..."},{"type":"image_url","image_url":{"url":"..."}}] parser.
+// Interleaves <image> markers into out_prompt at exact part positions and appends image URLs/paths to out_images.
+inline bool parse_openai_content_array(const std::string& json_line,
+                                       std::string& out_prompt,
+                                       std::vector<std::string>& out_images) {
+  const std::string key = "\"content\"";
+  size_t kpos = json_line.find(key);
+  if (kpos == std::string::npos) return false;
+  size_t p = kpos + key.size();
+  while (p < json_line.size() && (json_line[p] == ' ' || json_line[p] == '\t' || json_line[p] == ':')) ++p;
+  if (p >= json_line.size() || json_line[p] != '[') return false;
+  ++p;
+
+  auto skip_ws = [&](size_t& i) {
+    while (i < json_line.size() && (json_line[i] == ' ' || json_line[i] == '\t' || json_line[i] == '\r' || json_line[i] == '\n')) ++i;
+  };
+  auto read_str = [&](size_t& i, std::string& s) -> bool {
+    skip_ws(i);
+    if (i >= json_line.size() || json_line[i] != '"') return false;
+    ++i;
+    s.clear();
+    while (i < json_line.size() && json_line[i] != '"') {
+      if (json_line[i] == '\\' && i + 1 < json_line.size()) {
+        ++i;
+        char c = json_line[i++];
+        if (c == 'n') s.push_back('\n');
+        else if (c == 'r') s.push_back('\r');
+        else if (c == 't') s.push_back('\t');
+        else s.push_back(c);
+      } else {
+        s.push_back(json_line[i++]);
+      }
+    }
+    if (i >= json_line.size() || json_line[i] != '"') return false;
+    ++i;
+    return true;
+  };
+  auto find_json_field = [&](const std::string& obj, const std::string& fname, std::string& val) -> bool {
+    std::string fk = "\"" + fname + "\"";
+    size_t pos = 0;
+    while ((pos = obj.find(fk, pos)) != std::string::npos) {
+      size_t q = pos + fk.size();
+      while (q < obj.size() && (obj[q] == ' ' || obj[q] == '\t')) ++q;
+      if (q < obj.size() && obj[q] == ':') {
+        ++q;
+        while (q < obj.size() && (obj[q] == ' ' || obj[q] == '\t')) ++q;
+        if (q < obj.size() && obj[q] == '"') {
+          size_t r = q + 1;
+          val.clear();
+          while (r < obj.size() && obj[r] != '"') {
+            if (obj[r] == '\\' && r + 1 < obj.size()) {
+              ++r;
+              char c = obj[r++];
+              if (c == 'n') val.push_back('\n');
+              else if (c == 'r') val.push_back('\r');
+              else if (c == 't') val.push_back('\t');
+              else val.push_back(c);
+            } else {
+              val.push_back(obj[r++]);
+            }
+          }
+          return (r < obj.size() && obj[r] == '"');
+        }
+      }
+      pos += fk.size();
+    }
+    return false;
+  };
+
+  out_prompt.clear();
+  bool any_part = false;
+  while (p < json_line.size()) {
+    skip_ws(p);
+    if (p >= json_line.size() || json_line[p] == ']') break;
+    if (json_line[p] == ',') { ++p; continue; }
+    if (json_line[p] == '{') {
+      size_t start = p;
+      int depth = 0;
+      bool in_s = false;
+      while (p < json_line.size()) {
+        char c = json_line[p];
+        if (in_s) {
+          if (c == '\\' && p + 1 < json_line.size()) { p += 2; continue; }
+          if (c == '"') in_s = false;
+        } else {
+          if (c == '"') in_s = true;
+          else if (c == '{') ++depth;
+          else if (c == '}') {
+            --depth;
+            if (depth == 0) { ++p; break; }
+          }
+        }
+        ++p;
+      }
+      std::string obj = json_line.substr(start, p - start);
+      std::string ptype;
+      find_json_field(obj, "type", ptype);
+      if (ptype == "text") {
+        std::string txt;
+        if (find_json_field(obj, "text", txt)) {
+          out_prompt += txt;
+          any_part = true;
+        }
+      } else if (ptype == "image_url" || ptype == "image") {
+        std::string url;
+        if (find_json_field(obj, "url", url) || find_json_field(obj, "image_url", url) || find_json_field(obj, "path", url)) {
+          if (!url.empty()) {
+            out_images.push_back(std::move(url));
+            out_prompt += "<image>";
+            any_part = true;
+          }
+        }
+      }
+    } else if (json_line[p] == '"') {
+      std::string txt;
+      if (read_str(p, txt)) { out_prompt += txt; any_part = true; }
+      else break;
+    } else {
+      break;
+    }
+  }
+  return any_part;
+}
+
 inline size_t split_prompt_image_markers(const std::string& prompt, std::vector<std::string>& out_segments) {
   out_segments.clear();
   static const char* kMarkers[] = {"<image>", "<|image_pad|>", "<start_of_image>"};
@@ -1790,7 +1929,8 @@ struct VisionMmprojEngine {
                               uint32_t& out_n_tokens,
                               uint32_t& out_llm_dim,
                               double* out_gpu_us = nullptr,
-                              FILE* log_fp = nullptr) const {
+                              FILE* log_fp = nullptr,
+                              uint32_t max_pixels = 0) const {
     std::string img_err;
     ImageRGB img;
     if (!load_image_file(image_path, img, img_err)) {
@@ -1798,8 +1938,17 @@ struct VisionMmprojEngine {
       return false;
     }
 
+    uint32_t dst_w = cfg.image_size;
+    uint32_t dst_h = cfg.image_size;
+    if (max_pixels > 0 && cfg.use_2d_rope && tmeta.find("v.position_embd.weight") == tmeta.end()) {
+      const uint32_t factor = cfg.patch_size * std::max<uint32_t>(1u, cfg.spatial_merge_size);
+      smart_resize_dims(img.width, img.height, factor, factor * factor, max_pixels, dst_w, dst_h);
+    }
+    const uint32_t grid_w = dst_w / cfg.patch_size;
+    const uint32_t grid_h = dst_h / cfg.patch_size;
+
     std::vector<float> patches_f32;
-    patchify_rgb_f32(img, cfg, patches_f32);
+    patchify_rgb_grid_f32(img, cfg, dst_w, dst_h, patches_f32);
 
     FILE* fp = std::fopen(gguf_path.c_str(), "rb");
     if (!fp) {
@@ -2037,8 +2186,8 @@ struct VisionMmprojEngine {
       return flush_batch(lb);
     };
 
-    const uint32_t n_patches = cfg.num_patches();
-    const uint32_t n_tok = cfg.num_tokens();
+    const uint32_t n_patches = grid_w * grid_h;
+    const uint32_t n_tok = n_patches + (cfg.has_class_embd ? 1u : 0u);
     const uint32_t d_vis = cfg.n_embd;
     const uint32_t d_ff  = cfg.n_ff;
     const uint32_t pdim  = cfg.patch_dim();
@@ -2138,7 +2287,7 @@ struct VisionMmprojEngine {
     hrx_hal_buffer_t* b_rope_sin = nullptr;
     if (cfg.use_2d_rope && cfg.head_dim >= 4) {
       std::vector<float> rcos, rsin;
-      build_rope_2d_tables(cfg, rcos, rsin);
+      build_rope_2d_tables_grid(cfg, grid_w, grid_h, rcos, rsin);
       b_rope_cos = upload_raw(rcos.data(), rcos.size() * sizeof(float));
       b_rope_sin = upload_raw(rsin.data(), rsin.size() * sizeof(float));
       k_rope_2d = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_rope_2d_f32");
@@ -2257,15 +2406,44 @@ struct VisionMmprojEngine {
     hrx_hal_buffer_t* b_proj_in = b_x;
     uint32_t proj_n_tok = n_tok;
     uint32_t proj_in_d = d_vis;
-    if (cfg.spatial_merge_size == 2 && cfg.grid_size() >= 2 && (cfg.grid_size() % 2u) == 0) {
-      proj_n_tok = cfg.merged_tokens();
+    if (cfg.spatial_merge_size == 2 && grid_w >= 2 && grid_h >= 2 && (grid_w % 2u) == 0 && (grid_h % 2u) == 0) {
+      proj_n_tok = (grid_w / 2u) * (grid_h / 2u);
       proj_in_d = 4u * d_vis;
-      hrx_hal_buffer_t* b_merged = gpu.alloc(rt, static_cast<size_t>(proj_n_tok) * proj_in_d * sizeof(float));
-      if (!b_merged) { std::fclose(fp); return false; }
-      hrx_hal_kernel_t* kmerge = get_k(make_cfg(proj_n_tok, d_vis, proj_in_d, d_vis), "vis_spatial_merge_2x2_f32");
-      if (!run_k(kmerge, {b_x, b_merged})) { std::fclose(fp); return false; }
-      gpu.free_now(b_x);
-      b_proj_in = b_merged;
+      if (grid_w == grid_h && grid_w == cfg.grid_size()) {
+        hrx_hal_buffer_t* b_merged = gpu.alloc(rt, static_cast<size_t>(proj_n_tok) * proj_in_d * sizeof(float));
+        if (!b_merged) { std::fclose(fp); return false; }
+        hrx_hal_kernel_t* kmerge = get_k(make_cfg(proj_n_tok, d_vis, proj_in_d, d_vis), "vis_spatial_merge_2x2_f32");
+        if (!run_k(kmerge, {b_x, b_merged})) { std::fclose(fp); return false; }
+        gpu.free_now(b_x);
+        b_proj_in = b_merged;
+      } else {
+        // Non-square dynamic resolution 2x2 spatial merge permutation
+        std::vector<float> host_x(static_cast<size_t>(n_tok) * d_vis);
+        if (hrx_hal_buffer_download(rt, b_x, host_x.data(), host_x.size() * sizeof(float), cerr, sizeof(cerr)) != 0) {
+          std::fclose(fp);
+          return false;
+        }
+        gpu.free_now(b_x);
+        const uint32_t cls_skip = cfg.has_class_embd ? 1u : 0u;
+        const uint32_t og_w = grid_w / 2u;
+        const uint32_t og_h = grid_h / 2u;
+        std::vector<float> merged(static_cast<size_t>(proj_n_tok) * proj_in_d, 0.0f);
+        for (uint32_t oy = 0; oy < og_h; ++oy) {
+          for (uint32_t ox = 0; ox < og_w; ++ox) {
+            float* dst = merged.data() + static_cast<size_t>(oy * og_w + ox) * proj_in_d;
+            for (uint32_t dy = 0; dy < 2; ++dy) {
+              for (uint32_t dx = 0; dx < 2; ++dx) {
+                uint32_t it = cls_skip + (oy * 2u + dy) * grid_w + (ox * 2u + dx);
+                std::memcpy(dst + static_cast<size_t>(dy * 2u + dx) * d_vis,
+                            host_x.data() + static_cast<size_t>(it) * d_vis,
+                            static_cast<size_t>(d_vis) * sizeof(float));
+              }
+            }
+          }
+        }
+        b_proj_in = upload_raw(merged.data(), merged.size() * sizeof(float));
+        if (!b_proj_in) { std::fclose(fp); return false; }
+      }
     }
 
     // Optional Gemma 3/4 SigLIP-2 projector RMSNorm (mm.soft_emb_norm.weight)
@@ -2356,7 +2534,8 @@ struct VisionMmprojEngine {
                                FILE* log_fp = nullptr,
                                VisionEmbedCache* cache = nullptr,
                                uint32_t* out_cache_hits = nullptr,
-                               std::vector<uint32_t>* out_per_image_tokens = nullptr) const {
+                               std::vector<uint32_t>* out_per_image_tokens = nullptr,
+                               uint32_t max_pixels = 0) const {
     out_embeds.clear();
     if (out_per_image_tokens) out_per_image_tokens->clear();
     out_n_tokens = 0;
@@ -2366,12 +2545,13 @@ struct VisionMmprojEngine {
     for (const auto& img_ref : image_paths) {
       std::vector<float> single_emb;
       uint32_t nt = 0, ld = 0;
-      uint64_t key = cache ? VisionEmbedCache::make_key(gguf_path, img_ref) : 0;
+      std::string cache_ref = (max_pixels > 0) ? (img_ref + "|mp=" + std::to_string(max_pixels)) : img_ref;
+      uint64_t key = cache ? VisionEmbedCache::make_key(gguf_path, cache_ref) : 0;
       if (cache && cache->get(key, single_emb, nt, ld)) {
         ++hits;
       } else {
         double gu = 0.0;
-        if (!encode_image_streaming(rt, kernel_dir, img_ref, single_emb, nt, ld, &gu, log_fp)) {
+        if (!encode_image_streaming(rt, kernel_dir, img_ref, single_emb, nt, ld, &gu, log_fp, max_pixels)) {
           return false;
         }
         sum_gpu_us += gu;

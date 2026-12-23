@@ -4505,7 +4505,8 @@ static int run_dense_transformer(GgufFile& model,
                                  const std::string& dump_logits_path,
                                  const std::string& mmproj_path,
                                  const std::vector<std::string>& image_paths,
-                                 const std::string& dump_vision_embd_path) {
+                                 const std::string& dump_vision_embd_path,
+                                 uint32_t image_max_pixels) {
   hrx_hal_runtime_t* rt = nullptr;
   char err[512] = {};
   if (hrx_hal_runtime_create(device_uri.c_str(), &rt, err, sizeof(err)) != 0) {
@@ -4912,15 +4913,18 @@ static int run_dense_transformer(GgufFile& model,
           continue;
         }
         std::string rp;
-        json_get_str(line, "prompt", rp);
         std::vector<std::string> req_images;
-        if (!strata::vision::parse_json_str_array(line, "images", req_images)) {
-          std::string req_image;
-          if (!json_get_str(line, "image", req_image)) {
-            json_get_str(line, "image_path", req_image);
+        if (!strata::vision::parse_openai_content_array(line, rp, req_images)) {
+          json_get_str(line, "prompt", rp);
+          if (!strata::vision::parse_json_str_array(line, "images", req_images)) {
+            std::string req_image;
+            if (!json_get_str(line, "image", req_image)) {
+              json_get_str(line, "image_path", req_image);
+            }
+            if (!req_image.empty()) req_images.push_back(std::move(req_image));
           }
-          if (!req_image.empty()) req_images.push_back(std::move(req_image));
         }
+        uint32_t req_img_max_px = static_cast<uint32_t>(std::max(0, json_get_int(line, "image_max_pixels", static_cast<int>(image_max_pixels))));
         int req_max = std::max(1, std::min(dc.max_seq - 8, json_get_int(line, "max_tokens", 256)));
         float req_temp = (float)json_get_double(line, "temperature", json_get_double(line, "temp", (double)temperature));
         float req_top_p = (float)json_get_double(line, "top_p", (double)top_p);
@@ -5048,7 +5052,7 @@ static int run_dense_transformer(GgufFile& model,
           uint32_t vis_n_tok = 0, vis_dim = 0;
           double vis_gpu_us = 0.0;
           double tv0 = now_ms();
-          if (!serve_vis.encode_images_streaming(rt, kernel_dir, req_images, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp, &serve_vis_cache, &done_vis_hits, &per_img_toks) ||
+          if (!serve_vis.encode_images_streaming(rt, kernel_dir, req_images, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp, &serve_vis_cache, &done_vis_hits, &per_img_toks, req_img_max_px) ||
               vis_dim != dc.n_embd) {
             std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"vision streaming encode failed or dim mismatch\"}\n");
             std::fflush(json_fp);
@@ -5401,7 +5405,7 @@ static int run_dense_transformer(GgufFile& model,
           uint32_t vis_n_tok = 0, vis_dim = 0;
           double vis_gpu_us = 0.0;
           double tv0 = now_ms();
-          if (!vis.encode_images_streaming(rt, kernel_dir, image_paths, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp, nullptr, nullptr, &per_img_toks)) {
+          if (!vis.encode_images_streaming(rt, kernel_dir, image_paths, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp, nullptr, nullptr, &per_img_toks, image_max_pixels)) {
             hrx_hal_runtime_destroy(rt);
             return 1;
           }
@@ -5815,6 +5819,7 @@ int main(int argc, char** argv) {
   std::string mmproj_path;
   std::vector<std::string> image_paths;
   std::string dump_vision_embd_path;
+  uint32_t image_max_pixels = 0;
   std::string prompt_text;
   std::string prompt_file;
   std::vector<int32_t> prompt_ids = {760, 6511, 314, 6124, 369}; // "The capital of Japan is"
@@ -5977,6 +5982,7 @@ int main(int argc, char** argv) {
           "  --dump-logits <file>    Dump raw FP32 logits (prefill + decode steps) for synthetic GPU verification\n"
           "  --mmproj <file.gguf>    Multimodal vision projector GGUF (Zero-VRAM-Steal AMD streaming ViT, 0 B permanent VRAM)\n"
           "  --image <file|data-uri> Input image (JPEG/PNG/PPM/BMP/RGB or data:...;base64,); repeatable for multi-image\n"
+          "  --image-max-pixels <N>  Dynamic aspect-ratio max pixels for 2D-RoPE ViTs (0=fixed image_size)\n"
           "  --dump-vision-embd <f>  Dump encoded FP32 vision embeddings [n_tok, dim] to binary file\n"
           "  --version               Print version and exit\n"
           "Env toggles: STRATA_HRX_KERNEL_DIR STRATA_HRX_LOOM_BIN_DIR STRATA_HRX_BARRIER_SCOPE=1 STRATA_HRX_BARRIER_MODE=2 STRATA_HRX_MMAP=1 STRATA_HRX_PROFILE=1 STRATA_HRX_PROFILE_T4=1\n");
@@ -6008,6 +6014,7 @@ int main(int argc, char** argv) {
     else if (a == "--dump-logits" && i + 1 < args.size()) dump_logits_path = args[++i];
     else if (a == "--mmproj" && i + 1 < args.size()) mmproj_path = args[++i];
     else if (a == "--image" && i + 1 < args.size()) image_paths.push_back(args[++i]);
+    else if (a == "--image-max-pixels" && i + 1 < args.size()) image_max_pixels = (uint32_t)std::max(0, std::atoi(args[++i].c_str()));
     else if (a == "--dump-vision-embd" && i + 1 < args.size()) dump_vision_embd_path = args[++i];
     else if (a == "--dp4a") use_dp4a = true;
     else if (a == "--dp4a-all") { use_dp4a = true; use_dp4a_all = true; }
@@ -6128,7 +6135,7 @@ int main(int argc, char** argv) {
                                    kv_type_str, kv_offload_str, dflash_path, dflash_block, dflash_vram_mode_str,
                                    suffix_mode, iq_repack_mode,
                                    prefix_slots, prefix_cache_dir, dump_logits_path,
-                                   mmproj_path, image_paths, dump_vision_embd_path);
+                                   mmproj_path, image_paths, dump_vision_embd_path, image_max_pixels);
     if (serve_stdio && json_fp && json_fp != stdout) std::fclose(json_fp);
     return rc;
   }
