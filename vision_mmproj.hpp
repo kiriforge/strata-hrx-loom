@@ -1,0 +1,1014 @@
+#pragma once
+// Strata HRX-Loom v0.3.0 Phase 5: AMD Streaming GPU Vision (mmproj) Engine
+// - Parses llama.cpp-compatible multimodal projector (mmproj) GGUF files
+// - Zero-dependency image loader (PPM P6, uncompressed 24/32-bit BMP, raw RGB)
+//   with bilinear resize, CLIP/SigLIP normalization, and GGUF patchify
+// - Zero-VRAM-Steal streaming ViT execution on AMD GPU via kernels/vision_ops.loom:
+//   uploads 1 ViT block at a time, runs LayerNorm/GEMM(F32/F16/Q8_0)/Bidir-MHA/GELU,
+//   downloads projected [n_tokens, llm_dim] FP32 embeddings, and immediately frees
+//   100% of Vision VRAM buffers & kernels before LLM prefill/decode begins.
+
+#include "hrx_hal_runtime.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace strata::vision {
+
+// ============================================================================
+// Minimal GGUF Reader for mmproj Files
+// ============================================================================
+struct GgufTensorInfo {
+  std::string name;
+  std::vector<uint64_t> dims;
+  uint32_t type = 0;  // 0=F32, 1=F16, 8=Q8_0
+  uint64_t offset = 0;
+
+  uint64_t nelements() const {
+    if (dims.empty()) return 0;
+    uint64_t n = 1;
+    for (uint64_t d : dims) n *= d;
+    return n;
+  }
+
+  uint64_t nbytes() const {
+    uint64_t n = nelements();
+    if (type == 0) return n * 4;
+    if (type == 1) return n * 2;
+    if (type == 8) return (n / 32) * 34;
+    return 0;
+  }
+};
+
+struct VisionConfig {
+  uint32_t image_size = 336;
+  uint32_t patch_size = 14;
+  uint32_t n_embd = 0;
+  uint32_t n_ff = 0;
+  uint32_t n_layer = 0;
+  uint32_t n_head = 0;
+  uint32_t head_dim = 0;
+  uint32_t proj_dim = 0;
+  float norm_eps = 1e-5f;
+  std::string projector_type = "mlp";
+  std::array<float, 3> image_mean = {0.48145466f, 0.4578275f, 0.40821073f};
+  std::array<float, 3> image_std  = {0.26862954f, 0.26130258f, 0.27577711f};
+  bool has_class_embd = false;
+  bool has_pre_ln = false;
+  bool has_post_ln = false;
+
+  uint32_t grid_size() const {
+    return (patch_size > 0) ? (image_size / patch_size) : 0;
+  }
+  uint32_t num_patches() const {
+    uint32_t g = grid_size();
+    return g * g;
+  }
+  uint32_t num_tokens() const {
+    return num_patches() + (has_class_embd ? 1u : 0u);
+  }
+  uint32_t patch_dim() const {
+    return 3u * patch_size * patch_size;
+  }
+};
+
+inline int seek64(FILE* fp, uint64_t off) {
+#ifdef _WIN32
+  return _fseeki64(fp, static_cast<int64_t>(off), SEEK_SET);
+#else
+  return fseeko(fp, static_cast<off_t>(off), SEEK_SET);
+#endif
+}
+
+inline uint64_t tell64(FILE* fp) {
+#ifdef _WIN32
+  return static_cast<uint64_t>(_ftelli64(fp));
+#else
+  return static_cast<uint64_t>(ftello(fp));
+#endif
+}
+
+template <typename T>
+inline bool read_pod(FILE* fp, T& out) {
+  return std::fread(&out, sizeof(T), 1, fp) == 1;
+}
+
+inline bool read_gguf_str(FILE* fp, std::string& out) {
+  uint64_t len = 0;
+  if (!read_pod(fp, len)) return false;
+  if (len > (1ULL << 26)) return false;
+  out.resize(static_cast<size_t>(len));
+  if (len > 0 && std::fread(out.data(), 1, static_cast<size_t>(len), fp) != static_cast<size_t>(len)) {
+    return false;
+  }
+  return true;
+}
+
+inline bool skip_gguf_val(FILE* fp, uint32_t vtype) {
+  switch (vtype) {
+    case 0: case 1: case 7: { uint8_t v; return read_pod(fp, v); }
+    case 2: case 3: { uint16_t v; return read_pod(fp, v); }
+    case 4: case 5: case 6: { uint32_t v; return read_pod(fp, v); }
+    case 10: case 11: case 12: { uint64_t v; return read_pod(fp, v); }
+    case 8: { std::string s; return read_gguf_str(fp, s); }
+    case 9: {
+      uint32_t elem_t = 0;
+      uint64_t n = 0;
+      if (!read_pod(fp, elem_t) || !read_pod(fp, n)) return false;
+      for (uint64_t i = 0; i < n; ++i) {
+        if (!skip_gguf_val(fp, elem_t)) return false;
+      }
+      return true;
+    }
+    default: return false;
+  }
+}
+
+inline bool read_gguf_u32_any(FILE* fp, uint32_t vtype, uint32_t& out) {
+  if (vtype == 4) { uint32_t v; if (!read_pod(fp, v)) return false; out = v; return true; }
+  if (vtype == 5) { int32_t v; if (!read_pod(fp, v)) return false; out = static_cast<uint32_t>(v); return true; }
+  if (vtype == 10) { uint64_t v; if (!read_pod(fp, v)) return false; out = static_cast<uint32_t>(v); return true; }
+  if (vtype == 11) { int64_t v; if (!read_pod(fp, v)) return false; out = static_cast<uint32_t>(v); return true; }
+  return skip_gguf_val(fp, vtype);
+}
+
+inline bool read_gguf_f32_any(FILE* fp, uint32_t vtype, float& out) {
+  if (vtype == 6) { float v; if (!read_pod(fp, v)) return false; out = v; return true; }
+  if (vtype == 12) { double v; if (!read_pod(fp, v)) return false; out = static_cast<float>(v); return true; }
+  return skip_gguf_val(fp, vtype);
+}
+
+inline bool read_gguf_f32_array3(FILE* fp, uint32_t vtype, std::array<float, 3>& out) {
+  if (vtype != 9) return skip_gguf_val(fp, vtype);
+  uint32_t elem_t = 0;
+  uint64_t n = 0;
+  if (!read_pod(fp, elem_t) || !read_pod(fp, n)) return false;
+  for (uint64_t i = 0; i < n; ++i) {
+    float v = 0.0f;
+    if (elem_t == 6) {
+      if (!read_pod(fp, v)) return false;
+    } else if (elem_t == 12) {
+      double d = 0.0;
+      if (!read_pod(fp, d)) return false;
+      v = static_cast<float>(d);
+    } else {
+      if (!skip_gguf_val(fp, elem_t)) return false;
+    }
+    if (i < 3) out[static_cast<size_t>(i)] = v;
+  }
+  return true;
+}
+
+inline float f16_to_f32(uint16_t h) {
+  uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+  uint32_t exp  = (h >> 10) & 0x1Fu;
+  uint32_t mant = h & 0x03FFu;
+  uint32_t bits = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      exp = 1;
+      while ((mant & 0x0400u) == 0) {
+        mant <<= 1;
+        --exp;
+      }
+      mant &= 0x03FFu;
+      bits = sign | ((exp + 127u - 15u) << 23) | (mant << 13);
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7F800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + 127u - 15u) << 23) | (mant << 13);
+  }
+  float f = 0.0f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+// ============================================================================
+// Zero-Dependency Image Loader (PPM P6, 24/32-bit BMP, Raw RGB) & Preprocessor
+// ============================================================================
+struct ImageRGB {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<uint8_t> rgb;  // H * W * 3, RGB uint8
+};
+
+inline bool parse_ppm_p6_bytes(const uint8_t* data, size_t len, ImageRGB& out, std::string& err) {
+  if (len < 3 || data[0] != 'P' || data[1] != '6') {
+    err = "Not a P6 PPM image";
+    return false;
+  }
+  size_t pos = 2;
+  auto next_token = [&](std::string& tok) -> bool {
+    tok.clear();
+    while (pos < len) {
+      uint8_t c = data[pos];
+      if (c == '#') {
+        while (pos < len && data[pos] != '\n') ++pos;
+      } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        ++pos;
+      } else {
+        break;
+      }
+    }
+    while (pos < len) {
+      uint8_t c = data[pos];
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '#') break;
+      tok.push_back(static_cast<char>(c));
+      ++pos;
+    }
+    return !tok.empty();
+  };
+  std::string sw, sh, smax;
+  if (!next_token(sw) || !next_token(sh) || !next_token(smax)) {
+    err = "Truncated PPM header";
+    return false;
+  }
+  if (pos >= len) {
+    err = "Missing PPM pixel data";
+    return false;
+  }
+  // Skip single whitespace character after maxval
+  ++pos;
+  uint32_t w = static_cast<uint32_t>(std::strtoul(sw.c_str(), nullptr, 10));
+  uint32_t h = static_cast<uint32_t>(std::strtoul(sh.c_str(), nullptr, 10));
+  uint32_t mv = static_cast<uint32_t>(std::strtoul(smax.c_str(), nullptr, 10));
+  if (w == 0 || h == 0 || mv == 0 || mv > 255) {
+    err = "Unsupported PPM dimensions or maxval";
+    return false;
+  }
+  size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+  if (pos + need > len) {
+    err = "Truncated PPM pixel payload";
+    return false;
+  }
+  out.width = w;
+  out.height = h;
+  out.rgb.assign(data + pos, data + pos + need);
+  return true;
+}
+
+inline bool parse_bmp_bytes(const uint8_t* data, size_t len, ImageRGB& out, std::string& err) {
+  if (len < 54 || data[0] != 'B' || data[1] != 'M') {
+    err = "Not a BMP image";
+    return false;
+  }
+  auto rd_u16 = [&](size_t o) -> uint16_t {
+    return static_cast<uint16_t>(data[o] | (static_cast<uint16_t>(data[o + 1]) << 8));
+  };
+  auto rd_u32 = [&](size_t o) -> uint32_t {
+    return static_cast<uint32_t>(data[o]) |
+           (static_cast<uint32_t>(data[o + 1]) << 8) |
+           (static_cast<uint32_t>(data[o + 2]) << 16) |
+           (static_cast<uint32_t>(data[o + 3]) << 24);
+  };
+  uint32_t pix_off = rd_u32(10);
+  int32_t w = static_cast<int32_t>(rd_u32(18));
+  int32_t h_signed = static_cast<int32_t>(rd_u32(22));
+  uint16_t bpp = rd_u16(28);
+  uint32_t comp = rd_u32(30);
+  if (w <= 0 || h_signed == 0 || (bpp != 24 && bpp != 32) || (comp != 0 && comp != 3)) {
+    err = "Unsupported BMP format (only uncompressed 24/32-bit supported)";
+    return false;
+  }
+  bool top_down = (h_signed < 0);
+  uint32_t h = static_cast<uint32_t>(top_down ? -h_signed : h_signed);
+  uint32_t uw = static_cast<uint32_t>(w);
+  size_t bpp_bytes = bpp / 8u;
+  size_t row_stride = ((static_cast<size_t>(uw) * bpp_bytes) + 3u) & ~static_cast<size_t>(3u);
+  if (static_cast<size_t>(pix_off) + row_stride * static_cast<size_t>(h) > len) {
+    err = "Truncated BMP pixel payload";
+    return false;
+  }
+  out.width = uw;
+  out.height = h;
+  out.rgb.resize(static_cast<size_t>(uw) * static_cast<size_t>(h) * 3u);
+  for (uint32_t y = 0; y < h; ++y) {
+    uint32_t src_y = top_down ? y : (h - 1u - y);
+    const uint8_t* src_row = data + pix_off + static_cast<size_t>(src_y) * row_stride;
+    uint8_t* dst_row = out.rgb.data() + static_cast<size_t>(y) * static_cast<size_t>(uw) * 3u;
+    for (uint32_t x = 0; x < uw; ++x) {
+      const uint8_t* sp = src_row + static_cast<size_t>(x) * bpp_bytes;
+      dst_row[x * 3u + 0u] = sp[2];  // R
+      dst_row[x * 3u + 1u] = sp[1];  // G
+      dst_row[x * 3u + 2u] = sp[0];  // B
+    }
+  }
+  return true;
+}
+
+inline bool load_image_file(const std::string& path, ImageRGB& out, std::string& err) {
+  FILE* fp = std::fopen(path.c_str(), "rb");
+  if (!fp) {
+    err = "Failed to open image file: " + path;
+    return false;
+  }
+  std::fseek(fp, 0, SEEK_END);
+  long sz = std::ftell(fp);
+  std::fseek(fp, 0, SEEK_SET);
+  if (sz <= 0) {
+    std::fclose(fp);
+    err = "Empty image file: " + path;
+    return false;
+  }
+  std::vector<uint8_t> buf(static_cast<size_t>(sz));
+  if (std::fread(buf.data(), 1, buf.size(), fp) != buf.size()) {
+    std::fclose(fp);
+    err = "Failed reading image file: " + path;
+    return false;
+  }
+  std::fclose(fp);
+
+  if (buf.size() >= 2 && buf[0] == 'P' && buf[1] == '6') {
+    return parse_ppm_p6_bytes(buf.data(), buf.size(), out, err);
+  }
+  if (buf.size() >= 2 && buf[0] == 'B' && buf[1] == 'M') {
+    return parse_bmp_bytes(buf.data(), buf.size(), out, err);
+  }
+  // Fallback: raw square RGB (.rgb)
+  if (buf.size() % 3 == 0) {
+    size_t npix = buf.size() / 3;
+    uint32_t side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(npix))));
+    if (static_cast<size_t>(side) * static_cast<size_t>(side) == npix && side > 0) {
+      out.width = side;
+      out.height = side;
+      out.rgb = std::move(buf);
+      return true;
+    }
+  }
+  err = "Unsupported image format (use PPM P6, uncompressed 24/32-bit BMP, or square raw .rgb)";
+  return false;
+}
+
+inline ImageRGB resize_bilinear_rgb(const ImageRGB& src, uint32_t dst_w, uint32_t dst_h) {
+  if (src.width == dst_w && src.height == dst_h) return src;
+  ImageRGB dst;
+  dst.width = dst_w;
+  dst.height = dst_h;
+  dst.rgb.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 3u);
+  const float sx = static_cast<float>(src.width) / static_cast<float>(dst_w);
+  const float sy = static_cast<float>(src.height) / static_cast<float>(dst_h);
+  for (uint32_t y = 0; y < dst_h; ++y) {
+    float fy = (static_cast<float>(y) + 0.5f) * sy - 0.5f;
+    fy = std::clamp(fy, 0.0f, static_cast<float>(src.height - 1u));
+    uint32_t y0 = static_cast<uint32_t>(std::floor(fy));
+    uint32_t y1 = std::min(y0 + 1u, src.height - 1u);
+    float wy = fy - static_cast<float>(y0);
+    for (uint32_t x = 0; x < dst_w; ++x) {
+      float fx = (static_cast<float>(x) + 0.5f) * sx - 0.5f;
+      fx = std::clamp(fx, 0.0f, static_cast<float>(src.width - 1u));
+      uint32_t x0 = static_cast<uint32_t>(std::floor(fx));
+      uint32_t x1 = std::min(x0 + 1u, src.width - 1u);
+      float wx = fx - static_cast<float>(x0);
+      for (uint32_t c = 0; c < 3; ++c) {
+        float p00 = static_cast<float>(src.rgb[(static_cast<size_t>(y0) * src.width + x0) * 3u + c]);
+        float p01 = static_cast<float>(src.rgb[(static_cast<size_t>(y0) * src.width + x1) * 3u + c]);
+        float p10 = static_cast<float>(src.rgb[(static_cast<size_t>(y1) * src.width + x0) * 3u + c]);
+        float p11 = static_cast<float>(src.rgb[(static_cast<size_t>(y1) * src.width + x1) * 3u + c]);
+        float v = (1.0f - wy) * ((1.0f - wx) * p00 + wx * p01) +
+                  wy * ((1.0f - wx) * p10 + wx * p11);
+        int iv = static_cast<int>(std::lround(v));
+        dst.rgb[(static_cast<size_t>(y) * dst_w + x) * 3u + c] =
+            static_cast<uint8_t>(std::clamp(iv, 0, 255));
+      }
+    }
+  }
+  return dst;
+}
+
+// Extracts normalized patches in GGUF v.patch_embd.weight layout:
+// For patch p = py * grid + px, inner layout is [c, dy, dx] (dx contiguous).
+inline void patchify_rgb_f32(const ImageRGB& img, const VisionConfig& cfg, std::vector<float>& out_patches) {
+  ImageRGB resized = resize_bilinear_rgb(img, cfg.image_size, cfg.image_size);
+  const uint32_t ps = cfg.patch_size;
+  const uint32_t grid = cfg.grid_size();
+  const uint32_t n_patches = cfg.num_patches();
+  const uint32_t pdim = cfg.patch_dim();
+  out_patches.resize(static_cast<size_t>(n_patches) * static_cast<size_t>(pdim));
+
+  for (uint32_t py = 0; py < grid; ++py) {
+    for (uint32_t px = 0; px < grid; ++px) {
+      const size_t p_idx = static_cast<size_t>(py * grid + px);
+      float* dst = out_patches.data() + p_idx * static_cast<size_t>(pdim);
+      for (uint32_t c = 0; c < 3; ++c) {
+        const float mean = cfg.image_mean[c];
+        const float inv_std = 1.0f / cfg.image_std[c];
+        for (uint32_t dy = 0; dy < ps; ++dy) {
+          const uint32_t y = py * ps + dy;
+          for (uint32_t dx = 0; dx < ps; ++dx) {
+            const uint32_t x = px * ps + dx;
+            const float px_val = static_cast<float>(resized.rgb[(static_cast<size_t>(y) * resized.width + x) * 3u + c]) / 255.0f;
+            dst[(static_cast<size_t>(c) * ps + dy) * ps + dx] = (px_val - mean) * inv_std;
+          }
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// CPU FP32 Reference Helpers (for offline unit verification)
+// ============================================================================
+inline float gelu_tanh_ref(float x) {
+  const float k = 0.7978845608028654f;  // sqrt(2/pi)
+  float u = k * (x + 0.044715f * x * x * x);
+  return 0.5f * x * (1.0f + std::tanh(u));
+}
+
+inline void layernorm_ref(const float* x, const float* w, const float* b, float* out, uint32_t dim, float eps) {
+  double sum = 0.0;
+  for (uint32_t i = 0; i < dim; ++i) sum += static_cast<double>(x[i]);
+  double mean = sum / static_cast<double>(dim);
+  double vsum = 0.0;
+  for (uint32_t i = 0; i < dim; ++i) {
+    double d = static_cast<double>(x[i]) - mean;
+    vsum += d * d;
+  }
+  double inv = 1.0 / std::sqrt(vsum / static_cast<double>(dim) + static_cast<double>(eps));
+  for (uint32_t i = 0; i < dim; ++i) {
+    double n = (static_cast<double>(x[i]) - mean) * inv;
+    double y = n * (w ? static_cast<double>(w[i]) : 1.0) + (b ? static_cast<double>(b[i]) : 0.0);
+    out[i] = static_cast<float>(y);
+  }
+}
+
+// ============================================================================
+// AMD Streaming GPU Vision Engine (Zero Permanent VRAM Steal)
+// ============================================================================
+struct VisionMmprojEngine {
+  VisionConfig cfg;
+  std::string gguf_path;
+  uint64_t data_offset = 0;
+  std::unordered_map<std::string, GgufTensorInfo> tmeta;
+
+  bool load_metadata(const std::string& path, std::string& err) {
+    gguf_path = path;
+    tmeta.clear();
+    cfg = VisionConfig{};
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) {
+      err = "Failed to open mmproj GGUF: " + path;
+      return false;
+    }
+    uint32_t magic = 0, version = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!read_pod(fp, magic) || magic != 0x46554747u ||
+        !read_pod(fp, version) || (version != 2 && version != 3) ||
+        !read_pod(fp, n_tensors) || !read_pod(fp, n_kv)) {
+      std::fclose(fp);
+      err = "Invalid mmproj GGUF header: " + path;
+      return false;
+    }
+    uint32_t alignment = 32;
+    for (uint64_t i = 0; i < n_kv; ++i) {
+      std::string k;
+      uint32_t vt = 0;
+      if (!read_gguf_str(fp, k) || !read_pod(fp, vt)) {
+        std::fclose(fp);
+        err = "Failed reading mmproj GGUF KV entry";
+        return false;
+      }
+      if (k == "general.alignment") {
+        if (!read_gguf_u32_any(fp, vt, alignment)) { std::fclose(fp); return false; }
+      } else if (k == "clip.vision.image_size") {
+        if (!read_gguf_u32_any(fp, vt, cfg.image_size)) { std::fclose(fp); return false; }
+      } else if (k == "clip.vision.patch_size") {
+        if (!read_gguf_u32_any(fp, vt, cfg.patch_size)) { std::fclose(fp); return false; }
+      } else if (k == "clip.vision.embedding_length") {
+        if (!read_gguf_u32_any(fp, vt, cfg.n_embd)) { std::fclose(fp); return false; }
+      } else if (k == "clip.vision.feed_forward_length") {
+        if (!read_gguf_u32_any(fp, vt, cfg.n_ff)) { std::fclose(fp); return false; }
+      } else if (k == "clip.vision.block_count") {
+        if (!read_gguf_u32_any(fp, vt, cfg.n_layer)) { std::fclose(fp); return false; }
+      } else if (k == "clip.vision.attention.head_count") {
+        if (!read_gguf_u32_any(fp, vt, cfg.n_head)) { std::fclose(fp); return false; }
+      } else if (k == "clip.vision.projection_dim") {
+        if (!read_gguf_u32_any(fp, vt, cfg.proj_dim)) { std::fclose(fp); return false; }
+      } else if (k == "clip.vision.attention.layer_norm_epsilon") {
+        if (!read_gguf_f32_any(fp, vt, cfg.norm_eps)) { std::fclose(fp); return false; }
+      } else if (k == "clip.projector_type" && vt == 8) {
+        if (!read_gguf_str(fp, cfg.projector_type)) { std::fclose(fp); return false; }
+      } else if (k == "clip.vision.image_mean") {
+        if (!read_gguf_f32_array3(fp, vt, cfg.image_mean)) { std::fclose(fp); return false; }
+      } else if (k == "clip.vision.image_std") {
+        if (!read_gguf_f32_array3(fp, vt, cfg.image_std)) { std::fclose(fp); return false; }
+      } else {
+        if (!skip_gguf_val(fp, vt)) { std::fclose(fp); err = "Failed skipping KV: " + k; return false; }
+      }
+    }
+    for (uint64_t i = 0; i < n_tensors; ++i) {
+      GgufTensorInfo ti;
+      uint32_t nd = 0;
+      if (!read_gguf_str(fp, ti.name) || !read_pod(fp, nd)) {
+        std::fclose(fp);
+        err = "Failed reading mmproj tensor header";
+        return false;
+      }
+      ti.dims.resize(nd);
+      for (uint32_t d = 0; d < nd; ++d) {
+        if (!read_pod(fp, ti.dims[d])) { std::fclose(fp); return false; }
+      }
+      if (!read_pod(fp, ti.type) || !read_pod(fp, ti.offset)) {
+        std::fclose(fp);
+        return false;
+      }
+      tmeta[ti.name] = std::move(ti);
+    }
+    uint64_t pos = tell64(fp);
+    uint64_t align = (alignment > 0) ? static_cast<uint64_t>(alignment) : 32ULL;
+    data_offset = ((pos + align - 1ULL) / align) * align;
+    std::fclose(fp);
+
+    cfg.has_class_embd = (tmeta.find("v.class_embd") != tmeta.end());
+    cfg.has_pre_ln = (tmeta.find("v.pre_ln.weight") != tmeta.end());
+    cfg.has_post_ln = (tmeta.find("v.post_ln.weight") != tmeta.end());
+    if (cfg.n_head > 0 && cfg.n_embd > 0) cfg.head_dim = cfg.n_embd / cfg.n_head;
+    if (cfg.proj_dim == 0) {
+      auto it2 = tmeta.find("mm.2.weight");
+      auto it0 = tmeta.find("mm.0.weight");
+      auto itip = tmeta.find("mm.input_projection.weight");
+      if (it2 != tmeta.end() && it2->second.dims.size() >= 2) cfg.proj_dim = static_cast<uint32_t>(it2->second.dims[1]);
+      else if (itip != tmeta.end() && itip->second.dims.size() >= 2) cfg.proj_dim = static_cast<uint32_t>(itip->second.dims[1]);
+      else if (it0 != tmeta.end() && it0->second.dims.size() >= 2) cfg.proj_dim = static_cast<uint32_t>(it0->second.dims[1]);
+      else cfg.proj_dim = cfg.n_embd;
+    }
+    if (cfg.n_embd == 0 || cfg.n_head == 0 || cfg.patch_size == 0 || cfg.image_size == 0) {
+      err = "Incomplete clip.vision.* metadata in mmproj GGUF";
+      return false;
+    }
+    return true;
+  }
+
+  bool read_tensor_raw(FILE* fp, const std::string& name, std::vector<uint8_t>& out, uint32_t& out_type) const {
+    auto it = tmeta.find(name);
+    if (it == tmeta.end()) return false;
+    const auto& ti = it->second;
+    uint64_t nb = ti.nbytes();
+    out.resize(static_cast<size_t>(nb));
+    if (seek64(fp, data_offset + ti.offset) != 0) return false;
+    if (nb > 0 && std::fread(out.data(), 1, static_cast<size_t>(nb), fp) != static_cast<size_t>(nb)) return false;
+    out_type = ti.type;
+    return true;
+  }
+
+  bool read_tensor_f32(FILE* fp, const std::string& name, std::vector<float>& out) const {
+    auto it = tmeta.find(name);
+    if (it == tmeta.end()) return false;
+    const auto& ti = it->second;
+    std::vector<uint8_t> raw;
+    uint32_t t = 0;
+    if (!read_tensor_raw(fp, name, raw, t)) return false;
+    size_t n = static_cast<size_t>(ti.nelements());
+    out.resize(n);
+    if (t == 0) {
+      std::memcpy(out.data(), raw.data(), n * sizeof(float));
+      return true;
+    }
+    if (t == 1) {
+      const uint16_t* h = reinterpret_cast<const uint16_t*>(raw.data());
+      for (size_t i = 0; i < n; ++i) out[i] = f16_to_f32(h[i]);
+      return true;
+    }
+    return false;
+  }
+
+  // True Zero-VRAM-Steal streaming GPU image encoder.
+  // All GPU buffers and compiled vision kernels are destroyed before returning.
+  bool encode_image_streaming(hrx_hal_runtime_t* rt,
+                              const std::string& kernel_dir,
+                              const std::string& image_path,
+                              std::vector<float>& out_embeds,
+                              uint32_t& out_n_tokens,
+                              uint32_t& out_llm_dim,
+                              double* out_gpu_us = nullptr,
+                              FILE* log_fp = nullptr) const {
+    std::string img_err;
+    ImageRGB img;
+    if (!load_image_file(image_path, img, img_err)) {
+      std::fprintf(stderr, "FATAL [VISION] %s\n", img_err.c_str());
+      return false;
+    }
+
+    std::vector<float> patches_f32;
+    patchify_rgb_f32(img, cfg, patches_f32);
+
+    FILE* fp = std::fopen(gguf_path.c_str(), "rb");
+    if (!fp) {
+      std::fprintf(stderr, "FATAL [VISION] cannot reopen mmproj GGUF: %s\n", gguf_path.c_str());
+      return false;
+    }
+
+    // RAII cleanup ensures ZERO permanent VRAM retention on any exit path.
+    struct ScopedGpu {
+      std::vector<hrx_hal_buffer_t*> bufs;
+      std::unordered_map<std::string, hrx_hal_kernel_t*> kernels;
+      ~ScopedGpu() {
+        for (auto* b : bufs) if (b) hrx_hal_buffer_destroy(b);
+        for (auto& kv : kernels) if (kv.second) hrx_hal_kernel_destroy(kv.second);
+      }
+      hrx_hal_buffer_t* alloc(hrx_hal_runtime_t* r, size_t bytes) {
+        char err[512] = {};
+        hrx_hal_buffer_t* b = nullptr;
+        size_t sz = std::max<size_t>(bytes, 16u);
+        if (hrx_hal_buffer_create(r, sz, &b, err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [VISION] buffer_create(%zu): %s\n", sz, err);
+          return nullptr;
+        }
+        bufs.push_back(b);
+        return b;
+      }
+      void free_now(hrx_hal_buffer_t*& b) {
+        if (!b) return;
+        for (auto& slot : bufs) {
+          if (slot == b) { slot = nullptr; break; }
+        }
+        hrx_hal_buffer_destroy(b);
+        b = nullptr;
+      }
+    } gpu;
+
+    const std::string loom_path = kernel_dir + "/vision_ops.loom";
+    auto get_k = [&](const std::string& cfg_txt, const std::string& sym) -> hrx_hal_kernel_t* {
+      std::string key = sym + "|" + cfg_txt;
+      auto it = gpu.kernels.find(key);
+      if (it != gpu.kernels.end()) return it->second;
+      char err[512] = {};
+      hrx_hal_kernel_t* k = nullptr;
+      double pms = 0, cms = 0, lms = 0;
+      size_t hb = 0;
+      if (hrx_hal_kernel_jit(rt, loom_path.c_str(), cfg_txt.c_str(), sym.c_str(),
+                             &k, &pms, &cms, &lms, &hb, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [VISION] kernel_jit %s: %s\n", sym.c_str(), err);
+        return nullptr;
+      }
+      gpu.kernels[key] = k;
+      return k;
+    };
+
+    auto make_cfg = [&](uint32_t n_tok, uint32_t dim, uint32_t rows, uint32_t cols) -> std::string {
+      uint32_t bpr32 = std::max<uint32_t>(1u, cols / 32u);
+      std::ostringstream os;
+      os << "config.def @vis.n_tok = " << n_tok << " : index\n"
+         << "config.def @vis.dim = " << dim << " : index\n"
+         << "config.def @vis.rows = " << rows << " : index\n"
+         << "config.def @vis.cols = " << cols << " : index\n"
+         << "config.def @vis.bpr32 = " << bpr32 << " : index\n"
+         << "config.def @vis.n_head = " << cfg.n_head << " : index\n"
+         << "config.def @vis.head_dim = " << cfg.head_dim << " : index\n"
+         << "config.def @vis.wg = 128 : index\n";
+      return os.str();
+    };
+
+    double total_gpu_us = 0.0;
+    auto run_k = [&](hrx_hal_kernel_t* k, std::initializer_list<hrx_hal_buffer_t*> bs) -> bool {
+      if (!k) return false;
+      std::vector<hrx_hal_buffer_t*> bv(bs);
+      hrx_hal_dispatch_desc_t desc = {k, bv.data(), bv.size(), 0, 0, 0, 1};
+      hrx_hal_cmdbuf_t* cb = nullptr;
+      double rec_ms = 0.0;
+      char err[512] = {};
+      if (hrx_hal_cmdbuf_create(rt, &desc, 1, 1, &cb, &rec_ms, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [VISION] cmdbuf_create: %s\n", err);
+        return false;
+      }
+      double gu = 0.0;
+      int rc = hrx_hal_cmdbuf_execute(rt, cb, &gu, err, sizeof(err));
+      hrx_hal_cmdbuf_destroy(cb);
+      if (rc != 0) {
+        std::fprintf(stderr, "FATAL [VISION] cmdbuf_execute: %s\n", err);
+        return false;
+      }
+      total_gpu_us += gu;
+      return true;
+    };
+
+    auto upload_raw = [&](const void* data, size_t bytes) -> hrx_hal_buffer_t* {
+      hrx_hal_buffer_t* b = gpu.alloc(rt, bytes);
+      if (!b) return nullptr;
+      char err[512] = {};
+      if (bytes > 0 && hrx_hal_buffer_upload(rt, b, data, bytes, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [VISION] upload(%zu): %s\n", bytes, err);
+        return nullptr;
+      }
+      return b;
+    };
+
+    auto gemm_sym_for_type = [](uint32_t t) -> const char* {
+      if (t == 0) return "vis_gemm_f32";
+      if (t == 1) return "vis_gemm_f16";
+      if (t == 8) return "vis_gemm_q8_0";
+      return nullptr;
+    };
+
+    auto run_linear = [&](const std::string& w_name, const std::string& b_name,
+                          hrx_hal_buffer_t* b_in, hrx_hal_buffer_t* b_out,
+                          uint32_t n_tok, uint32_t rows, uint32_t cols) -> bool {
+      std::vector<uint8_t> raw;
+      uint32_t wtype = 0;
+      if (!read_tensor_raw(fp, w_name, raw, wtype)) {
+        std::fprintf(stderr, "FATAL [VISION] missing weight tensor: %s\n", w_name.c_str());
+        return false;
+      }
+      const char* sym = gemm_sym_for_type(wtype);
+      if (!sym) {
+        std::fprintf(stderr, "FATAL [VISION] unsupported weight type %u for %s\n", wtype, w_name.c_str());
+        return false;
+      }
+      hrx_hal_buffer_t* bw = upload_raw(raw.data(), raw.size());
+      if (!bw) return false;
+      hrx_hal_kernel_t* kg = get_k(make_cfg(n_tok, rows, rows, cols), sym);
+      bool ok = run_k(kg, {bw, b_in, b_out});
+      gpu.free_now(bw);
+      if (!ok) return false;
+
+      if (!b_name.empty() && tmeta.find(b_name) != tmeta.end()) {
+        std::vector<float> bf32;
+        if (!read_tensor_f32(fp, b_name, bf32)) return false;
+        hrx_hal_buffer_t* bb = upload_raw(bf32.data(), bf32.size() * sizeof(float));
+        if (!bb) return false;
+        hrx_hal_kernel_t* kb = get_k(make_cfg(n_tok, rows, rows, cols), "vis_add_bias_f32");
+        ok = run_k(kb, {b_out, bb});
+        gpu.free_now(bb);
+        if (!ok) return false;
+      }
+      return true;
+    };
+
+    auto run_ln = [&](const std::string& w_name, const std::string& b_name,
+                      hrx_hal_buffer_t* b_in, hrx_hal_buffer_t* b_out,
+                      hrx_hal_buffer_t* b_eps, uint32_t n_tok, uint32_t dim) -> bool {
+      std::vector<float> wf, bf;
+      if (!read_tensor_f32(fp, w_name, wf)) {
+        wf.assign(dim, 1.0f);
+      }
+      if (!read_tensor_f32(fp, b_name, bf)) {
+        bf.assign(dim, 0.0f);
+      }
+      hrx_hal_buffer_t* bw = upload_raw(wf.data(), wf.size() * sizeof(float));
+      hrx_hal_buffer_t* bb = upload_raw(bf.data(), bf.size() * sizeof(float));
+      if (!bw || !bb) return false;
+      hrx_hal_kernel_t* kln = get_k(make_cfg(n_tok, dim, dim, dim), "vis_layernorm_f32");
+      bool ok = run_k(kln, {b_in, bw, bb, b_out, b_eps});
+      gpu.free_now(bw);
+      gpu.free_now(bb);
+      return ok;
+    };
+
+    const uint32_t n_patches = cfg.num_patches();
+    const uint32_t n_tok = cfg.num_tokens();
+    const uint32_t d_vis = cfg.n_embd;
+    const uint32_t d_ff  = cfg.n_ff;
+    const uint32_t pdim  = cfg.patch_dim();
+
+    float eps_meta[4] = {cfg.norm_eps, 0.0f, 0.0f, 0.0f};
+    float scale_meta[4] = {1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), 0.0f, 0.0f, 0.0f};
+    hrx_hal_buffer_t* b_eps = upload_raw(eps_meta, sizeof(eps_meta));
+    hrx_hal_buffer_t* b_scale = upload_raw(scale_meta, sizeof(scale_meta));
+
+    // Step A: Patch embedding -> [n_tok, d_vis]
+    hrx_hal_buffer_t* b_patches = upload_raw(patches_f32.data(), patches_f32.size() * sizeof(float));
+    hrx_hal_buffer_t* b_patch_out = gpu.alloc(rt, static_cast<size_t>(n_patches) * d_vis * sizeof(float));
+    hrx_hal_buffer_t* b_x = gpu.alloc(rt, static_cast<size_t>(n_tok) * d_vis * sizeof(float));
+    if (!b_eps || !b_scale || !b_patches || !b_patch_out || !b_x) {
+      std::fclose(fp);
+      return false;
+    }
+
+    if (!run_linear("v.patch_embd.weight", "v.patch_embd.bias",
+                    b_patches, b_patch_out, n_patches, d_vis, pdim)) {
+      std::fclose(fp);
+      return false;
+    }
+    gpu.free_now(b_patches);
+
+    char cerr[512] = {};
+    {
+      std::vector<float> patch_emb(static_cast<size_t>(n_patches) * d_vis);
+      if (hrx_hal_buffer_download(rt, b_patch_out, patch_emb.data(),
+                                  patch_emb.size() * sizeof(float), cerr, sizeof(cerr)) != 0) {
+        std::fclose(fp);
+        return false;
+      }
+      size_t dst_off = 0;
+      if (cfg.has_class_embd) {
+        std::vector<float> cls_f32;
+        if (!read_tensor_f32(fp, "v.class_embd", cls_f32)) { std::fclose(fp); return false; }
+        if (hrx_hal_buffer_upload_slice(rt, b_x, 0, cls_f32.data(), d_vis * sizeof(float), cerr, sizeof(cerr)) != 0) {
+          std::fclose(fp);
+          return false;
+        }
+        dst_off = static_cast<size_t>(d_vis) * sizeof(float);
+      }
+      if (hrx_hal_buffer_upload_slice(rt, b_x, dst_off, patch_emb.data(),
+                                      patch_emb.size() * sizeof(float), cerr, sizeof(cerr)) != 0) {
+        std::fclose(fp);
+        return false;
+      }
+    }
+    gpu.free_now(b_patch_out);
+
+    // Position embedding
+    if (tmeta.find("v.position_embd.weight") != tmeta.end()) {
+      std::vector<float> pos_f32;
+      if (!read_tensor_f32(fp, "v.position_embd.weight", pos_f32)) { std::fclose(fp); return false; }
+      if (pos_f32.size() >= static_cast<size_t>(n_tok) * d_vis) {
+        hrx_hal_buffer_t* b_pos = upload_raw(pos_f32.data(), static_cast<size_t>(n_tok) * d_vis * sizeof(float));
+        if (!b_pos) { std::fclose(fp); return false; }
+        hrx_hal_kernel_t* kadd = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_add_tensor_f32");
+        bool ok = run_k(kadd, {b_x, b_pos});
+        gpu.free_now(b_pos);
+        if (!ok) { std::fclose(fp); return false; }
+      }
+    }
+
+    // Ephemeral ViT activation scratchpads (freed automatically when ScopedGpu exits)
+    hrx_hal_buffer_t* b_tmp = gpu.alloc(rt, static_cast<size_t>(n_tok) * d_vis * sizeof(float));
+    hrx_hal_buffer_t* b_q   = gpu.alloc(rt, static_cast<size_t>(n_tok) * d_vis * sizeof(float));
+    hrx_hal_buffer_t* b_k   = gpu.alloc(rt, static_cast<size_t>(n_tok) * d_vis * sizeof(float));
+    hrx_hal_buffer_t* b_v   = gpu.alloc(rt, static_cast<size_t>(n_tok) * d_vis * sizeof(float));
+    hrx_hal_buffer_t* b_att = gpu.alloc(rt, static_cast<size_t>(n_tok) * d_vis * sizeof(float));
+    hrx_hal_buffer_t* b_ff  = gpu.alloc(rt, static_cast<size_t>(n_tok) * d_ff * sizeof(float));
+    if (!b_tmp || !b_q || !b_k || !b_v || !b_att || !b_ff) {
+      std::fclose(fp);
+      return false;
+    }
+
+    // Optional pre_ln
+    if (cfg.has_pre_ln) {
+      if (!run_ln("v.pre_ln.weight", "v.pre_ln.bias", b_x, b_tmp, b_eps, n_tok, d_vis)) {
+        std::fclose(fp);
+        return false;
+      }
+      std::swap(b_x, b_tmp);
+    }
+
+    hrx_hal_kernel_t* k_add_res = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_add_tensor_f32");
+    hrx_hal_kernel_t* k_mha     = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_mha_bidir_f32");
+    hrx_hal_kernel_t* k_gelu_ff = get_k(make_cfg(n_tok, d_ff, d_ff, d_vis), "vis_gelu_tanh_f32");
+
+    // Step B: Stream ViT blocks layer-by-layer (each weight uploaded, used, and freed immediately)
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      std::string p = "v.blk." + std::to_string(l) + ".";
+      // LN1
+      if (!run_ln(p + "ln1.weight", p + "ln1.bias", b_x, b_tmp, b_eps, n_tok, d_vis)) {
+        std::fclose(fp);
+        return false;
+      }
+      // Q, K, V
+      if (tmeta.find(p + "attn_q.weight") != tmeta.end()) {
+        if (!run_linear(p + "attn_q.weight", p + "attn_q.bias", b_tmp, b_q, n_tok, d_vis, d_vis) ||
+            !run_linear(p + "attn_k.weight", p + "attn_k.bias", b_tmp, b_k, n_tok, d_vis, d_vis) ||
+            !run_linear(p + "attn_v.weight", p + "attn_v.bias", b_tmp, b_v, n_tok, d_vis, d_vis)) {
+          std::fclose(fp);
+          return false;
+        }
+      } else if (tmeta.find(p + "attn_qkv.weight") != tmeta.end()) {
+        // Fused QKV [3*d_vis, d_vis]: split rows into 3 chunks
+        std::vector<uint8_t> raw;
+        uint32_t wtype = 0;
+        if (!read_tensor_raw(fp, p + "attn_qkv.weight", raw, wtype)) { std::fclose(fp); return false; }
+        const char* sym = gemm_sym_for_type(wtype);
+        if (!sym || raw.size() % 3 != 0) { std::fclose(fp); return false; }
+        size_t chunk_b = raw.size() / 3;
+        std::vector<float> bqkv;
+        bool has_b = read_tensor_f32(fp, p + "attn_qkv.bias", bqkv) && bqkv.size() >= 3u * d_vis;
+        hrx_hal_buffer_t* outs[3] = {b_q, b_k, b_v};
+        hrx_hal_kernel_t* kg = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), sym);
+        hrx_hal_kernel_t* kb = has_b ? get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_add_bias_f32") : nullptr;
+        for (int qkv_i = 0; qkv_i < 3; ++qkv_i) {
+          hrx_hal_buffer_t* bw = upload_raw(raw.data() + static_cast<size_t>(qkv_i) * chunk_b, chunk_b);
+          bool ok = bw && run_k(kg, {bw, b_tmp, outs[qkv_i]});
+          gpu.free_now(bw);
+          if (!ok) { std::fclose(fp); return false; }
+          if (has_b) {
+            hrx_hal_buffer_t* bb = upload_raw(bqkv.data() + static_cast<size_t>(qkv_i) * d_vis, d_vis * sizeof(float));
+            ok = bb && run_k(kb, {outs[qkv_i], bb});
+            gpu.free_now(bb);
+            if (!ok) { std::fclose(fp); return false; }
+          }
+        }
+      } else {
+        std::fprintf(stderr, "FATAL [VISION] missing attn_q or attn_qkv for layer %u\n", l);
+        std::fclose(fp);
+        return false;
+      }
+
+      // Bidirectional MHA
+      if (!run_k(k_mha, {b_q, b_k, b_v, b_att, b_scale})) { std::fclose(fp); return false; }
+      // Output proj + residual
+      if (!run_linear(p + "attn_out.weight", p + "attn_out.bias", b_att, b_tmp, n_tok, d_vis, d_vis)) {
+        std::fclose(fp);
+        return false;
+      }
+      if (!run_k(k_add_res, {b_x, b_tmp})) { std::fclose(fp); return false; }
+
+      // LN2 + FFN
+      if (!run_ln(p + "ln2.weight", p + "ln2.bias", b_x, b_tmp, b_eps, n_tok, d_vis)) {
+        std::fclose(fp);
+        return false;
+      }
+      if (!run_linear(p + "ffn_up.weight", p + "ffn_up.bias", b_tmp, b_ff, n_tok, d_ff, d_vis)) {
+        std::fclose(fp);
+        return false;
+      }
+      if (!run_k(k_gelu_ff, {b_ff})) { std::fclose(fp); return false; }
+      if (!run_linear(p + "ffn_down.weight", p + "ffn_down.bias", b_ff, b_tmp, n_tok, d_vis, d_ff)) {
+        std::fclose(fp);
+        return false;
+      }
+      if (!run_k(k_add_res, {b_x, b_tmp})) { std::fclose(fp); return false; }
+    }
+
+    // Free ViT scratchpads before projector
+    gpu.free_now(b_q);
+    gpu.free_now(b_k);
+    gpu.free_now(b_v);
+    gpu.free_now(b_att);
+    gpu.free_now(b_ff);
+
+    // Step C: Post-LN + Multimodal Projector -> [n_tok, proj_dim]
+    if (cfg.has_post_ln) {
+      if (!run_ln("v.post_ln.weight", "v.post_ln.bias", b_x, b_tmp, b_eps, n_tok, d_vis)) {
+        std::fclose(fp);
+        return false;
+      }
+      std::swap(b_x, b_tmp);
+    }
+    gpu.free_now(b_tmp);
+
+    hrx_hal_buffer_t* b_proj_out = nullptr;
+    uint32_t out_dim = cfg.proj_dim;
+
+    if (tmeta.find("mm.0.weight") != tmeta.end() && tmeta.find("mm.2.weight") != tmeta.end()) {
+      const uint32_t mid_dim = static_cast<uint32_t>(tmeta.at("mm.0.weight").dims[1]);
+      out_dim = static_cast<uint32_t>(tmeta.at("mm.2.weight").dims[1]);
+      hrx_hal_buffer_t* b_p0 = gpu.alloc(rt, static_cast<size_t>(n_tok) * mid_dim * sizeof(float));
+      b_proj_out = gpu.alloc(rt, static_cast<size_t>(n_tok) * out_dim * sizeof(float));
+      if (!b_p0 || !b_proj_out) { std::fclose(fp); return false; }
+      if (!run_linear("mm.0.weight", "mm.0.bias", b_x, b_p0, n_tok, mid_dim, d_vis)) {
+        std::fclose(fp);
+        return false;
+      }
+      hrx_hal_kernel_t* kgelu = get_k(make_cfg(n_tok, mid_dim, mid_dim, d_vis), "vis_gelu_tanh_f32");
+      if (!run_k(kgelu, {b_p0})) { std::fclose(fp); return false; }
+      if (!run_linear("mm.2.weight", "mm.2.bias", b_p0, b_proj_out, n_tok, out_dim, mid_dim)) {
+        std::fclose(fp);
+        return false;
+      }
+      gpu.free_now(b_p0);
+    } else if (tmeta.find("mm.input_projection.weight") != tmeta.end()) {
+      out_dim = static_cast<uint32_t>(tmeta.at("mm.input_projection.weight").dims[1]);
+      b_proj_out = gpu.alloc(rt, static_cast<size_t>(n_tok) * out_dim * sizeof(float));
+      if (!b_proj_out) { std::fclose(fp); return false; }
+      if (!run_linear("mm.input_projection.weight", "mm.input_projection.bias", b_x, b_proj_out, n_tok, out_dim, d_vis)) {
+        std::fclose(fp);
+        return false;
+      }
+    } else if (tmeta.find("mm.0.weight") != tmeta.end()) {
+      out_dim = static_cast<uint32_t>(tmeta.at("mm.0.weight").dims[1]);
+      b_proj_out = gpu.alloc(rt, static_cast<size_t>(n_tok) * out_dim * sizeof(float));
+      if (!b_proj_out) { std::fclose(fp); return false; }
+      if (!run_linear("mm.0.weight", "mm.0.bias", b_x, b_proj_out, n_tok, out_dim, d_vis)) {
+        std::fclose(fp);
+        return false;
+      }
+    } else {
+      // Identity passthrough if no projector tensor
+      b_proj_out = b_x;
+      out_dim = d_vis;
+    }
+
+    out_embeds.resize(static_cast<size_t>(n_tok) * out_dim);
+    if (hrx_hal_buffer_download(rt, b_proj_out, out_embeds.data(),
+                                out_embeds.size() * sizeof(float), cerr, sizeof(cerr)) != 0) {
+      std::fprintf(stderr, "FATAL [VISION] download embeddings: %s\n", cerr);
+      std::fclose(fp);
+      return false;
+    }
+
+    std::fclose(fp);
+    out_n_tokens = n_tok;
+    out_llm_dim = out_dim;
+    if (out_gpu_us) *out_gpu_us = total_gpu_us;
+
+    if (log_fp) {
+      std::fprintf(log_fp,
+                   "[VISION] streaming encode complete: img=%ux%u -> %u tokens x %u dim, layers=%u, gpu=%.2f ms (0 B VRAM retained)\n",
+                   img.width, img.height, out_n_tokens, out_llm_dim, cfg.n_layer, total_gpu_us / 1000.0);
+    }
+    return true;  // ~ScopedGpu() frees ALL remaining vision VRAM buffers & kernels here
+  }
+};
+
+}  // namespace strata::vision

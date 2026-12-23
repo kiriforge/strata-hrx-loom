@@ -6,6 +6,7 @@
 #include "hrx_hal_runtime.h"
 #include "speculative_gate.hpp"
 #include "dense_transformer.hpp"
+#include "vision_mmproj.hpp"
 #include "dflash_drafter.hpp"
 #include "suffix_drafter.hpp"
 #include "repack_r4.hpp"
@@ -4501,7 +4502,10 @@ static int run_dense_transformer(GgufFile& model,
                                  const std::string& iq_repack_mode,
                                  int prefix_slots,
                                  const std::string& prefix_cache_dir,
-                                 const std::string& dump_logits_path) {
+                                 const std::string& dump_logits_path,
+                                 const std::string& mmproj_path,
+                                 const std::string& image_path,
+                                 const std::string& dump_vision_embd_path) {
   hrx_hal_runtime_t* rt = nullptr;
   char err[512] = {};
   if (hrx_hal_runtime_create(device_uri.c_str(), &rt, err, sizeof(err)) != 0) {
@@ -5231,6 +5235,7 @@ static int run_dense_transformer(GgufFile& model,
         }
         double pp_ms = 0.0, pp_gpu_us = 0.0;
         int32_t next_tok = 0;
+        size_t pf_total_tokens = pids.size();
         if (bench_pp > 0) {
           bool saved_prof_ops = eng.profile_pf_ops;
           eng.profile_pf_ops = false;
@@ -5288,6 +5293,60 @@ static int run_dense_transformer(GgufFile& model,
             hrx_hal_runtime_destroy(rt);
             return 1;
           }
+        } else if (!mmproj_path.empty() && !image_path.empty()) {
+          strata::vision::VisionMmprojEngine vis;
+          std::string verr;
+          if (!vis.load_metadata(mmproj_path, verr)) {
+            std::fprintf(stderr, "FATAL [VISION] %s\n", verr.c_str());
+            hrx_hal_runtime_destroy(rt);
+            return 1;
+          }
+          std::vector<float> vis_embeds;
+          uint32_t vis_n_tok = 0, vis_dim = 0;
+          double vis_gpu_us = 0.0;
+          double tv0 = now_ms();
+          if (!vis.encode_image_streaming(rt, kernel_dir, image_path, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp)) {
+            hrx_hal_runtime_destroy(rt);
+            return 1;
+          }
+          double vis_ms = now_ms() - tv0;
+          if (vis_dim != dc.n_embd) {
+            std::fprintf(stderr, "FATAL [VISION] projector dim %u != LLM n_embd %u\n", vis_dim, dc.n_embd);
+            hrx_hal_runtime_destroy(rt);
+            return 1;
+          }
+          std::printf("[VISION] encoded %s -> %u image tokens x %u dim (%.2f ms wall, %.2f ms GPU, 0 B VRAM retained)\n",
+                      image_path.c_str(), vis_n_tok, vis_dim, vis_ms, vis_gpu_us / 1000.0);
+          if (!dump_vision_embd_path.empty()) {
+            FILE* vfp = std::fopen(dump_vision_embd_path.c_str(), "wb");
+            if (vfp) {
+              std::fwrite(&vis_n_tok, sizeof(uint32_t), 1, vfp);
+              std::fwrite(&vis_dim, sizeof(uint32_t), 1, vfp);
+              std::fwrite(vis_embeds.data(), sizeof(float), vis_embeds.size(), vfp);
+              std::fclose(vfp);
+            }
+          }
+          pf_total_tokens = pids.size() + (size_t)vis_n_tok;
+          std::vector<float> combined(pf_total_tokens * (size_t)dc.n_embd, 0.0f);
+          size_t dst_tok = 0;
+          if (!pids.empty()) {
+            eng.embed_token_to_f32(pids[0], combined.data() + dst_tok * (size_t)dc.n_embd);
+            ++dst_tok;
+          }
+          if (vis_n_tok > 0) {
+            std::memcpy(combined.data() + dst_tok * (size_t)dc.n_embd,
+                        vis_embeds.data(),
+                        vis_embeds.size() * sizeof(float));
+            dst_tok += (size_t)vis_n_tok;
+          }
+          for (size_t pi = 1; pi < pids.size(); ++pi) {
+            eng.embed_token_to_f32(pids[pi], combined.data() + dst_tok * (size_t)dc.n_embd);
+            ++dst_tok;
+          }
+          double t0 = now_ms();
+          next_tok = eng.prefill_embeddings(combined.data(), pf_total_tokens, 0, &pp_gpu_us, log_fp);
+          if (temperature > 0.0f) next_tok = eng.sample_last_logits(temperature, top_p, top_k, rng);
+          pp_ms = now_ms() - t0;
         } else {
           double t0 = now_ms();
           if (dflash_active && temperature <= 0.0f) {
@@ -5302,8 +5361,8 @@ static int run_dense_transformer(GgufFile& model,
           pp_ms = now_ms() - t0;
         }
         double pp_gpu_ms = pp_gpu_us / 1000.0;
-        double pp_tps = pp_ms > 0.0 ? (1000.0 * pids.size() / pp_ms) : 0.0;
-        double pp_gpu_tps = pp_gpu_ms > 0.0 ? (1000.0 * pids.size() / pp_gpu_ms) : 0.0;
+        double pp_tps = pp_ms > 0.0 ? (1000.0 * pf_total_tokens / pp_ms) : 0.0;
+        double pp_gpu_tps = pp_gpu_ms > 0.0 ? (1000.0 * pf_total_tokens / pp_gpu_ms) : 0.0;
 
         std::vector<float> dumped_logits;
         uint32_t dumped_steps = 0;
@@ -5371,7 +5430,7 @@ static int run_dense_transformer(GgufFile& model,
         }
         double tg0 = now_ms();
         int32_t ct = next_tok;
-        int32_t cp = (int32_t)pids.size();
+        int32_t cp = (int32_t)pf_total_tokens;
         if (dflash_active && temperature <= 0.0f && lim > 0) {
           std::vector<int32_t> draft_toks, verify_toks, verify_preds;
           while ((int)gen_ids.size() < lim) {
@@ -5641,6 +5700,9 @@ int main(int argc, char** argv) {
   std::string ngram_path;
   std::string json_out;
   std::string dump_logits_path;
+  std::string mmproj_path;
+  std::string image_path;
+  std::string dump_vision_embd_path;
   std::string prompt_text;
   std::string prompt_file;
   std::vector<int32_t> prompt_ids = {760, 6511, 314, 6124, 369}; // "The capital of Japan is"
@@ -5801,6 +5863,9 @@ int main(int argc, char** argv) {
           "  --no-oracle             Skip top-5 logit download after prompt\n"
           "  --json-out <file.json>  Save structured metrics & token IDs for verify_gate.py\n"
           "  --dump-logits <file>    Dump raw FP32 logits (prefill + decode steps) for synthetic GPU verification\n"
+          "  --mmproj <path.gguf>    Multimodal vision projector GGUF (AMD streaming GPU, 0 B permanent VRAM)\n"
+          "  --image <path>          Input image for vision encoder (PPM P6, 24/32-bit BMP, or square raw RGB)\n"
+          "  --dump-vision-embd <f>  Dump projected FP32 vision embeddings for verification\n"
           "  --version               Print version and exit\n"
           "Env toggles: STRATA_HRX_KERNEL_DIR STRATA_HRX_LOOM_BIN_DIR STRATA_HRX_BARRIER_SCOPE=1 STRATA_HRX_BARRIER_MODE=2 STRATA_HRX_MMAP=1 STRATA_HRX_PROFILE=1 STRATA_HRX_PROFILE_T4=1\n");
       return 0;
@@ -5829,6 +5894,9 @@ int main(int argc, char** argv) {
     else if (a == "--seed" && i + 1 < args.size()) seed = std::atoll(args[++i].c_str());
     else if (a == "--json-out" && i + 1 < args.size()) json_out = args[++i];
     else if (a == "--dump-logits" && i + 1 < args.size()) dump_logits_path = args[++i];
+    else if (a == "--mmproj" && i + 1 < args.size()) mmproj_path = args[++i];
+    else if (a == "--image" && i + 1 < args.size()) image_path = args[++i];
+    else if (a == "--dump-vision-embd" && i + 1 < args.size()) dump_vision_embd_path = args[++i];
     else if (a == "--dp4a") use_dp4a = true;
     else if (a == "--dp4a-all") { use_dp4a = true; use_dp4a_all = true; }
     else if (a == "--dp4a-max") { use_dp4a = true; use_dp4a_all = true; use_fuse_v2 = true; }
@@ -5947,7 +6015,8 @@ int main(int argc, char** argv) {
                                    temperature, top_p, top_k, seed, json_out,
                                    kv_type_str, kv_offload_str, dflash_path, dflash_block, dflash_vram_mode_str,
                                    suffix_mode, iq_repack_mode,
-                                   prefix_slots, prefix_cache_dir, dump_logits_path);
+                                   prefix_slots, prefix_cache_dir, dump_logits_path,
+                                   mmproj_path, image_path, dump_vision_embd_path);
     if (serve_stdio && json_fp && json_fp != stdout) std::fclose(json_fp);
     return rc;
   }

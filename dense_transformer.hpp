@@ -3059,6 +3059,12 @@ struct DenseTransformerEngine {
     read_embed_row_raw(tok, out, true);
   }
 
+  void embed_token_to_f32(int32_t tok, float* dst) {
+    std::vector<float> row;
+    read_embed_row(tok, row);
+    std::memcpy(dst, row.data(), (size_t)cfg.n_embd * sizeof(float));
+  }
+
   void prepare_chunk_embeds_raw(const int32_t* tokens, size_t count, std::vector<float>& out_flat) {
     out_flat.resize(count * (size_t)cfg.n_embd);
     std::vector<float> row;
@@ -3882,6 +3888,68 @@ struct DenseTransformerEngine {
       }
       if (hrx_hal_cmdbuf_execute(rt, head_cmd, &u, err, sizeof(err)) != 0) {
         std::fprintf(stderr, "FATAL [DT] head_cmd exec: %s\n", err);
+        std::exit(1);
+      }
+      gpu_us += u;
+    }
+    if (out_gpu_us) *out_gpu_us = gpu_us;
+
+    int32_t out_id = 0;
+    hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err));
+    return out_id;
+  }
+
+  int32_t forward_embedding(const float* emb, int32_t pos, double* out_gpu_us = nullptr) {
+    char err[512] = {};
+    hrx_hal_buffer_upload(rt, b_x, emb, (size_t)cfg.n_embd * sizeof(float), err, sizeof(err));
+    if (has_ple) {
+      std::vector<float> ple_zero((size_t)cfg.n_layer * (size_t)cfg.ple_dim, 0.0f);
+      hrx_hal_buffer_upload(rt, b_ple_tok, ple_zero.data(), ple_zero.size() * sizeof(float), err, sizeof(err));
+    }
+    hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err));
+
+    double gpu_us = 0.0;
+    if (full_cmd) {
+      if (hrx_hal_cmdbuf_execute(rt, full_cmd, &gpu_us, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DT] full_cmd exec (emb): %s\n", err);
+        std::exit(1);
+      }
+    } else {
+      double u = 0.0;
+      if (resident_prefix_cmd) {
+        if (hrx_hal_cmdbuf_execute(rt, resident_prefix_cmd, &u, err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [DT] prefix_cmd exec (emb): %s\n", err);
+          std::exit(1);
+        }
+        gpu_us += u;
+      }
+      for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+        if (!staging_layer_cmds[l]) continue;
+        auto& lw = layers[l];
+        if (lw.loc == LOC_STAGING) {
+          auto stg_up = [&](hrx_hal_buffer_t* dst, const std::vector<uint8_t>& src, const char* nm) {
+            if (hrx_hal_buffer_upload(rt, dst, src.data(), src.size(), err, sizeof(err)) != 0) {
+              std::fprintf(stderr, "FATAL [DT] staging upload %s layer %u: %s\n", nm, l, err);
+              std::exit(1);
+            }
+          };
+          stg_up(stg_q, lw.hq, "q");
+          if (!lw.hk.empty()) stg_up(stg_k, lw.hk, "k");
+          if (!lw.hv.empty()) stg_up(stg_v, lw.hv, "v");
+          stg_up(stg_o, lw.ho, "o");
+          if (has_attn_gate) stg_up(stg_gate, lw.hgate, "gate");
+          stg_up(stg_g, lw.hg, "g");
+          stg_up(stg_u, lw.hu, "u");
+          stg_up(stg_d, lw.hd, "d");
+        }
+        if (hrx_hal_cmdbuf_execute(rt, staging_layer_cmds[l], &u, err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [DT] staging layer %u exec (emb): %s\n", l, err);
+          std::exit(1);
+        }
+        gpu_us += u;
+      }
+      if (hrx_hal_cmdbuf_execute(rt, head_cmd, &u, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DT] head_cmd exec (emb): %s\n", err);
         std::exit(1);
       }
       gpu_us += u;
@@ -6247,6 +6315,100 @@ struct DenseTransformerEngine {
     double hu = 0.0;
     if (hrx_hal_cmdbuf_execute(rt, pf_head_cmd, &hu, err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DT-PF] pf_head_cmd exec: %s\n", err);
+      std::exit(1);
+    }
+    gpu_us_total += hu;
+    if (out_gpu_us) *out_gpu_us = gpu_us_total;
+
+    int32_t out_id = 0;
+    hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err));
+    return out_id;
+  }
+
+  int32_t prefill_embeddings(const float* embeds, size_t count, int32_t start_pos,
+                             double* out_gpu_us = nullptr, FILE* log_fp = nullptr) {
+    if (count == 0) return 0;
+    if (count < 2 || prefill_chunk <= 1) {
+      double gu_sum = 0.0;
+      int32_t next_tok = 0;
+      for (size_t i = 0; i < count; ++i) {
+        double gu = 0.0;
+        next_tok = forward_embedding(embeds + i * (size_t)cfg.n_embd, start_pos + (int32_t)i, &gu);
+        gu_sum += gu;
+      }
+      if (out_gpu_us) *out_gpu_us = gu_sum;
+      return next_tok;
+    }
+
+    ensure_prefill_init(log_fp);
+    char err[512] = {};
+    double gpu_us_total = 0.0;
+    size_t off = 0;
+    while (off < count) {
+      size_t chunk = std::min<size_t>((size_t)pf_max_m, count - off);
+      if (hrx_hal_buffer_upload_slice(rt, pf_x, 0,
+                                      embeds + off * (size_t)cfg.n_embd,
+                                      chunk * (size_t)cfg.n_embd * sizeof(float),
+                                      err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DT-PF] upload pf_x (emb): %s\n", err);
+        std::exit(1);
+      }
+      if (has_ple) {
+        std::vector<float> h_ple(chunk * (size_t)cfg.n_layer * (size_t)cfg.ple_dim, 0.0f);
+        if (hrx_hal_buffer_upload_slice(rt, pf_ple_tok, 0, h_ple.data(), h_ple.size() * sizeof(float), err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [DT-PF] upload pf_ple_tok (emb): %s\n", err);
+          std::exit(1);
+        }
+      }
+      int32_t meta[4] = {(int32_t)chunk, start_pos + (int32_t)off, cfg.max_seq, 0};
+      if (hrx_hal_buffer_upload(rt, pf_meta, meta, sizeof(meta), err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DT-PF] upload pf_meta (emb): %s\n", err);
+        std::exit(1);
+      }
+      double u = 0.0;
+      if (pf_full_cmd) {
+        if (hrx_hal_cmdbuf_execute(rt, pf_full_cmd, &u, err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [DT-PF] pf_full_cmd exec (emb): %s\n", err);
+          std::exit(1);
+        }
+        gpu_us_total += u;
+      } else {
+        if (pf_prefix_cmd) {
+          if (hrx_hal_cmdbuf_execute(rt, pf_prefix_cmd, &u, err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL [DT-PF] pf_prefix_cmd exec (emb): %s\n", err);
+            std::exit(1);
+          }
+          gpu_us_total += u;
+        }
+        for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+          if (!pf_staging_layer_cmds[l]) continue;
+          auto& lw = layers[l];
+          if (lw.loc == LOC_STAGING) {
+            auto stg_up = [&](hrx_hal_buffer_t* dst, const std::vector<uint8_t>& src, const char* nm) {
+              if (hrx_hal_buffer_upload(rt, dst, src.data(), src.size(), err, sizeof(err)) != 0) {
+                std::fprintf(stderr, "FATAL [DT-PF] staging upload %s layer %u: %s\n", nm, l, err);
+                std::exit(1);
+              }
+            };
+            stg_up(stg_q, lw.hq, "q"); if (!lw.hk.empty()) stg_up(stg_k, lw.hk, "k"); if (!lw.hv.empty()) stg_up(stg_v, lw.hv, "v");
+            stg_up(stg_o, lw.ho, "o");
+            if (has_attn_gate) stg_up(stg_gate, lw.hgate, "gate");
+            stg_up(stg_g, lw.hg, "g"); stg_up(stg_u, lw.hu, "u");
+            stg_up(stg_d, lw.hd, "d");
+          }
+          if (hrx_hal_cmdbuf_execute(rt, pf_staging_layer_cmds[l], &u, err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL [DT-PF] pf staging layer %u exec (emb): %s\n", l, err);
+            std::exit(1);
+          }
+          gpu_us_total += u;
+        }
+      }
+      off += chunk;
+    }
+
+    double hu = 0.0;
+    if (hrx_hal_cmdbuf_execute(rt, pf_head_cmd, &hu, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT-PF] pf_head_cmd exec (emb): %s\n", err);
       std::exit(1);
     }
     gpu_us_total += hu;

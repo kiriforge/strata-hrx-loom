@@ -41,6 +41,7 @@ GGUF_TYPE_STRING = 8
 GGUF_TYPE_ARRAY = 9
 
 GGML_F32 = 0
+GGML_F16 = 1
 GGML_Q4_0 = 2
 GGML_Q8_0 = 8
 GGML_Q3_K = 11
@@ -188,6 +189,9 @@ def write_gguf(path: str, kv_items: List[Tuple[str, int, object]],
             elif elem_type == GGUF_TYPE_UINT32:
                 for u in elems:
                     hdr.extend(struct.pack("<I", int(u)))
+            elif elem_type == GGUF_TYPE_FLOAT32:
+                for item in elems:
+                    hdr.extend(struct.pack("<f", float(item)))
             else:
                 raise ValueError(f"Unsupported array elem_type {elem_type}")
         else:
@@ -305,7 +309,8 @@ def apply_rope(x: np.ndarray, pos: int, cos_t: np.ndarray, sin_t: np.ndarray, ne
 
 
 def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
-                       prompt_ids: List[int], n_decode_steps: int = 1) -> Tuple[List[np.ndarray], List[int]]:
+                       prompt_ids: List[int], n_decode_steps: int = 1,
+                       vision_embeds: Optional[np.ndarray] = None) -> Tuple[List[np.ndarray], List[int]]:
     """Run exact FP32 forward pass for prompt prefill + n_decode_steps greedy decode steps."""
     arch = cfg["arch"]
     n_layer = cfg["n_layer"]
@@ -394,8 +399,11 @@ def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
     out_norm = weights["output_norm.weight"]
     out_w = weights["output.weight"]
 
-    def step_token(tok_id: int, pos: int) -> np.ndarray:
-        x = tok_embd[tok_id].astype(np.float32) * np.float32(emb_scale)
+    def step_token(tok_id: int, pos: int, emb_override: Optional[np.ndarray] = None) -> np.ndarray:
+        if emb_override is not None:
+            x = emb_override.astype(np.float32).copy()
+        else:
+            x = tok_embd[tok_id].astype(np.float32) * np.float32(emb_scale)
 
         # Gemma 4 PLE input prep at layer 0 (before layer 0 modifies x)
         ple_in = None
@@ -588,15 +596,27 @@ def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
         logits = (out_w @ x_final) * np.float32(logit_scale)
         return logits.astype(np.float32)
 
-    # Prefill all prompt tokens
+    # Prefill all prompt tokens (with optional vision embeddings inserted after prompt_ids[0])
     logits = None
-    for pos, tid in enumerate(prompt_ids):
-        logits = step_token(tid, pos)
+    pos = 0
+    if vision_embeds is not None:
+        if len(prompt_ids) > 0:
+            logits = step_token(prompt_ids[0], pos)
+            pos += 1
+        for vi in range(vision_embeds.shape[0]):
+            logits = step_token(0, pos, emb_override=vision_embeds[vi])
+            pos += 1
+        for tid in prompt_ids[1:]:
+            logits = step_token(tid, pos)
+            pos += 1
+    else:
+        for tid in prompt_ids:
+            logits = step_token(tid, pos)
+            pos += 1
     assert logits is not None
     step_logits = [logits]
     cur_tok = int(np.argmax(logits))
     gen_ids = [cur_tok]
-    pos = len(prompt_ids)
 
     # Decode steps
     for _ in range(n_decode_steps):
@@ -963,6 +983,162 @@ def compare_logits(ref: np.ndarray, gpu: np.ndarray) -> Tuple[float, float, bool
     return cos, max_abs, top1_ok
 
 
+
+# ---------------------------------------------------------------------------
+# Phase 5: Synthetic Vision mmproj GGUF + PPM Image + FP32 ViT Reference
+# ---------------------------------------------------------------------------
+def _make_f16_tensor(rng: np.random.Generator, shape: Tuple[int, ...], scale: float = 0.05) -> Tuple[int, bytes, np.ndarray]:
+    arr = rng.normal(0.0, scale, size=shape).astype(np.float16)
+    return GGML_F16, arr.tobytes(), arr.astype(np.float32)
+
+
+def _layer_norm_f32(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float) -> np.ndarray:
+    mean = np.mean(x, axis=-1, keepdims=True)
+    var = np.mean((x - mean) ** 2, axis=-1, keepdims=True)
+    return ((x - mean) / np.sqrt(var + np.float32(eps))) * w + b
+
+
+def build_synth_vlm_mmproj(llm_n_embd: int, seed: int):
+    rng = np.random.default_rng(seed)
+    img_sz = 32
+    ps = 16
+    grid = img_sz // ps
+    n_patches = grid * grid
+    n_tok = n_patches + 1  # + class_embd
+    pdim = 3 * ps * ps     # 768
+    d_vis = 64
+    d_ff = 128
+    n_layer = 2
+    n_head = 4
+    hd = d_vis // n_head
+    eps = 1e-5
+    mean = [0.48145466, 0.4578275, 0.40821073]
+    std = [0.26862954, 0.26130258, 0.27577711]
+
+    # Synthetic 32x32 RGB image
+    rgb = np.zeros((img_sz, img_sz, 3), dtype=np.uint8)
+    for y in range(img_sz):
+        for x in range(img_sz):
+            rgb[y, x, 0] = (x * 7 + y * 3 + 17) % 256
+            rgb[y, x, 1] = (x * 5 + y * 11 + 53) % 256
+            rgb[y, x, 2] = (x * 13 + y * 2 + 97) % 256
+    ppm_bytes = f"P6\n{img_sz} {img_sz}\n255\n".encode("ascii") + rgb.tobytes()
+
+    kv = [
+        ("general.architecture", GGUF_TYPE_STRING, "clip"),
+        ("clip.has_vision_encoder", GGUF_TYPE_BOOL, True),
+        ("clip.projector_type", GGUF_TYPE_STRING, "mlp"),
+        ("clip.vision.image_size", GGUF_TYPE_UINT32, img_sz),
+        ("clip.vision.patch_size", GGUF_TYPE_UINT32, ps),
+        ("clip.vision.embedding_length", GGUF_TYPE_UINT32, d_vis),
+        ("clip.vision.feed_forward_length", GGUF_TYPE_UINT32, d_ff),
+        ("clip.vision.block_count", GGUF_TYPE_UINT32, n_layer),
+        ("clip.vision.attention.head_count", GGUF_TYPE_UINT32, n_head),
+        ("clip.vision.attention.layer_norm_epsilon", GGUF_TYPE_FLOAT32, eps),
+        ("clip.vision.projection_dim", GGUF_TYPE_UINT32, llm_n_embd),
+        ("clip.vision.image_mean", GGUF_TYPE_ARRAY, (GGUF_TYPE_FLOAT32, mean)),
+        ("clip.vision.image_std", GGUF_TYPE_ARRAY, (GGUF_TYPE_FLOAT32, std)),
+    ]
+
+    tensors = []
+    weights = {}
+
+    def add_f32(name: str, shape: Tuple[int, ...], scale: float = 0.08, bias: float = 0.0):
+        arr = (rng.normal(0.0, scale, size=shape) + bias).astype(np.float32)
+        tensors.append((name, list(reversed(shape)), GGML_F32, arr.tobytes()))
+        weights[name] = arr
+
+    def add_mat(name: str, qtype: int, rows: int, cols: int, scale: float = 0.06):
+        if qtype == GGML_F32:
+            arr = rng.normal(0.0, scale, size=(rows, cols)).astype(np.float32)
+            tensors.append((name, [cols, rows], GGML_F32, arr.tobytes()))
+            weights[name] = arr
+        elif qtype == GGML_F16:
+            qt, raw_b, deq = _make_f16_tensor(rng, (rows, cols), scale=scale)
+            tensors.append((name, [cols, rows], qt, raw_b))
+            weights[name] = deq
+        else:
+            qt, raw_b, deq = make_q8_0_tensor(rng, rows, cols, scale=scale)
+            tensors.append((name, [cols, rows], qt, raw_b))
+            weights[name] = deq
+
+    # Patch embedding (F16 weight with 4D GGUF shape [ps, ps, 3, d_vis])
+    qt_p, raw_p, deq_p = _make_f16_tensor(rng, (d_vis, pdim), scale=0.05)
+    tensors.append(("v.patch_embd.weight", [ps, ps, 3, d_vis], qt_p, raw_p))
+    weights["v.patch_embd.weight"] = deq_p
+    add_f32("v.patch_embd.bias", (d_vis,), scale=0.02)
+    add_f32("v.class_embd", (d_vis,), scale=0.05)
+    add_f32("v.position_embd.weight", (n_tok, d_vis), scale=0.04)
+
+    # Layer 0 uses F16/F32, Layer 1 uses Q8_0 so all 3 GEMM kernels are verified on GPU
+    for l in range(n_layer):
+        p = f"v.blk.{l}."
+        add_f32(p + "ln1.weight", (d_vis,), scale=0.05, bias=1.0)
+        add_f32(p + "ln1.bias", (d_vis,), scale=0.02)
+        qt_attn = GGML_F16 if l == 0 else GGML_Q8_0
+        qt_ffn  = GGML_F32 if l == 0 else GGML_Q8_0
+        for sfx in ("attn_q", "attn_k", "attn_v", "attn_out"):
+            add_mat(p + sfx + ".weight", qt_attn, d_vis, d_vis, scale=0.06)
+            add_f32(p + sfx + ".bias", (d_vis,), scale=0.02)
+        add_f32(p + "ln2.weight", (d_vis,), scale=0.05, bias=1.0)
+        add_f32(p + "ln2.bias", (d_vis,), scale=0.02)
+        add_mat(p + "ffn_up.weight", qt_ffn, d_ff, d_vis, scale=0.06)
+        add_f32(p + "ffn_up.bias", (d_ff,), scale=0.02)
+        add_mat(p + "ffn_down.weight", qt_ffn, d_vis, d_ff, scale=0.06)
+        add_f32(p + "ffn_down.bias", (d_vis,), scale=0.02)
+
+    add_f32("v.post_ln.weight", (d_vis,), scale=0.05, bias=1.0)
+    add_f32("v.post_ln.bias", (d_vis,), scale=0.02)
+
+    # 2-layer MLP projector (mm.0 F16 + GELU + mm.2 F32 -> llm_n_embd)
+    add_mat("mm.0.weight", GGML_F16, llm_n_embd, d_vis, scale=0.06)
+    add_f32("mm.0.bias", (llm_n_embd,), scale=0.02)
+    add_mat("mm.2.weight", GGML_F32, llm_n_embd, llm_n_embd, scale=0.06)
+    add_f32("mm.2.bias", (llm_n_embd,), scale=0.02)
+
+    # Exact FP32 ViT reference
+    patches = np.zeros((n_patches, pdim), dtype=np.float32)
+    for py in range(grid):
+        for px in range(grid):
+            pidx = py * grid + px
+            for c in range(3):
+                for dy in range(ps):
+                    for dx in range(ps):
+                        val = float(rgb[py * ps + dy, px * ps + dx, c]) / 255.0
+                        patches[pidx, (c * ps + dy) * ps + dx] = (val - mean[c]) / std[c]
+
+    pe = patches @ weights["v.patch_embd.weight"].T + weights["v.patch_embd.bias"]
+    x = np.vstack([weights["v.class_embd"][None, :], pe]).astype(np.float32)
+    x = x + weights["v.position_embd.weight"]
+
+    scale_att = np.float32(1.0 / math.sqrt(float(hd)))
+    for l in range(n_layer):
+        p = f"v.blk.{l}."
+        xn = _layer_norm_f32(x, weights[p + "ln1.weight"], weights[p + "ln1.bias"], eps)
+        q = xn @ weights[p + "attn_q.weight"].T + weights[p + "attn_q.bias"]
+        k = xn @ weights[p + "attn_k.weight"].T + weights[p + "attn_k.bias"]
+        v = xn @ weights[p + "attn_v.weight"].T + weights[p + "attn_v.bias"]
+        qh = q.reshape(n_tok, n_head, hd).transpose(1, 0, 2)
+        kh = k.reshape(n_tok, n_head, hd).transpose(1, 0, 2)
+        vh = v.reshape(n_tok, n_head, hd).transpose(1, 0, 2)
+        scores = np.matmul(qh, kh.transpose(0, 2, 1)) * scale_att
+        scores = scores - np.max(scores, axis=-1, keepdims=True)
+        probs = np.exp(scores)
+        probs = probs / np.sum(probs, axis=-1, keepdims=True)
+        att = np.matmul(probs, vh).transpose(1, 0, 2).reshape(n_tok, d_vis)
+        x = x + (att @ weights[p + "attn_out.weight"].T + weights[p + "attn_out.bias"])
+
+        xn2 = _layer_norm_f32(x, weights[p + "ln2.weight"], weights[p + "ln2.bias"], eps)
+        ff = gelu_tanh(xn2 @ weights[p + "ffn_up.weight"].T + weights[p + "ffn_up.bias"])
+        x = x + (ff @ weights[p + "ffn_down.weight"].T + weights[p + "ffn_down.bias"])
+
+    x = _layer_norm_f32(x, weights["v.post_ln.weight"], weights["v.post_ln.bias"], eps)
+    h = gelu_tanh(x @ weights["mm.0.weight"].T + weights["mm.0.bias"])
+    vis_embeds = (h @ weights["mm.2.weight"].T + weights["mm.2.bias"]).astype(np.float32)
+
+    return kv, tensors, ppm_bytes, vis_embeds
+
+
 ALL_MODELS = [
     ("synth_q40_iq4nl_q3k", 175),
     ("synth_mistral3_yarn", 112),
@@ -972,6 +1148,7 @@ ALL_MODELS = [
     ("synth_gemma4_ple", 109),
     ("synth_qwen3moe", 137),
     ("synth_gpt_oss", 149),
+    ("synth_vlm_mmproj", 163),
 ]
 
 
@@ -999,11 +1176,27 @@ def main() -> int:
     rows = []
 
     for mname, seed in ALL_MODELS:
-        cfg, kv, tensors, weights = build_synth_model(mname, seed)
-        gguf_path = os.path.join(work_dir, f"{mname}.gguf")
-        write_gguf(gguf_path, kv, tensors)
-        fsize_kb = os.path.getsize(gguf_path) / 1024.0
-        ref_steps, ref_ids = run_fp32_reference(cfg, weights, prompt_ids, n_decode_steps=1)
+        mmproj_path = ""
+        image_path = ""
+        ref_vis_emb = None
+        if mname == "synth_vlm_mmproj":
+            cfg, kv, tensors, weights = build_synth_model("synth_q40_iq4nl_q3k", seed)
+            gguf_path = os.path.join(work_dir, f"{mname}_llm.gguf")
+            write_gguf(gguf_path, kv, tensors)
+            v_kv, v_tensors, ppm_bytes, ref_vis_emb = build_synth_vlm_mmproj(cfg["n_embd"], seed + 1000)
+            mmproj_path = os.path.join(work_dir, f"{mname}_mmproj.gguf")
+            image_path = os.path.join(work_dir, f"{mname}_img.ppm")
+            write_gguf(mmproj_path, v_kv, v_tensors)
+            with open(image_path, "wb") as imgf:
+                imgf.write(ppm_bytes)
+            fsize_kb = (os.path.getsize(gguf_path) + os.path.getsize(mmproj_path)) / 1024.0
+            ref_steps, ref_ids = run_fp32_reference(cfg, weights, prompt_ids, n_decode_steps=1, vision_embeds=ref_vis_emb)
+        else:
+            cfg, kv, tensors, weights = build_synth_model(mname, seed)
+            gguf_path = os.path.join(work_dir, f"{mname}.gguf")
+            write_gguf(gguf_path, kv, tensors)
+            fsize_kb = os.path.getsize(gguf_path) / 1024.0
+            ref_steps, ref_ids = run_fp32_reference(cfg, weights, prompt_ids, n_decode_steps=1)
         assert all(np.all(np.isfinite(s)) for s in ref_steps), f"Non-finite ref logits in {mname}"
 
         if args.self_test:
@@ -1025,6 +1218,8 @@ def main() -> int:
                 "--temp", "0",
                 "--dump-logits", dump_path,
             ]
+            if mmproj_path:
+                cmd.extend(["--mmproj", mmproj_path, "--image", image_path])
             if args.device:
                 cmd.extend(["--device", args.device])
             proc = subprocess.run(cmd, capture_output=True, text=True)

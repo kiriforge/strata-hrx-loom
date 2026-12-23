@@ -3,6 +3,7 @@
 
 #include "../speculative_gate.hpp"
 #include "../dense_transformer.hpp"
+#include "../vision_mmproj.hpp"
 #include "../dflash_drafter.hpp"
 #include "../kv_prefix_cache.hpp"
 #include "../suffix_drafter.hpp"
@@ -1626,6 +1627,67 @@ static void test_gpt_oss_config_router_and_swiglu_oai() {
   std::printf("[PASS] test_gpt_oss_config_router_and_swiglu_oai\n");
 }
 
+static void test_vision_mmproj_config_and_patchify() {
+  strata::vision::VisionConfig vc;
+  vc.image_size = 32;
+  vc.patch_size = 16;
+  vc.n_embd = 64;
+  vc.n_ff = 128;
+  vc.n_layer = 2;
+  vc.n_head = 4;
+  vc.head_dim = 16;
+  vc.proj_dim = 128;
+  vc.has_class_embd = true;
+  vc.image_mean = {0.5f, 0.5f, 0.5f};
+  vc.image_std  = {0.5f, 0.5f, 0.5f};
+
+  assert(vc.grid_size() == 2);
+  assert(vc.num_patches() == 4);
+  assert(vc.num_tokens() == 5);
+  assert(vc.patch_dim() == 3 * 16 * 16);
+
+  // Build in-memory 4x4 P6 PPM with known RGB pattern and verify parse + bilinear resize + patchify
+  std::string hdr = "P6\n4 4\n255\n";
+  std::vector<uint8_t> ppm(hdr.begin(), hdr.end());
+  for (int y = 0; y < 4; ++y) {
+    for (int x = 0; x < 4; ++x) {
+      ppm.push_back(255);  // R -> (1.0 - 0.5)/0.5 = +1.0
+      ppm.push_back(0);    // G -> (0.0 - 0.5)/0.5 = -1.0
+      ppm.push_back(128);  // B -> (~0.502 - 0.5)/0.5 = ~+0.00392
+    }
+  }
+  strata::vision::ImageRGB img;
+  std::string err;
+  assert(strata::vision::parse_ppm_p6_bytes(ppm.data(), ppm.size(), img, err));
+  assert(img.width == 4 && img.height == 4 && img.rgb.size() == 48);
+
+  std::vector<float> patches;
+  strata::vision::patchify_rgb_f32(img, vc, patches);
+  assert(patches.size() == static_cast<size_t>(vc.num_patches()) * vc.patch_dim());
+  // Check patch 0 channel planes [c, dy, dx]
+  const size_t plane = 16 * 16;
+  assert(std::fabs(patches[0] - 1.0f) < 1e-4f);              // R
+  assert(std::fabs(patches[plane] - (-1.0f)) < 1e-4f);       // G
+  assert(std::fabs(patches[2 * plane] - ((128.0f / 255.0f - 0.5f) / 0.5f)) < 1e-3f);  // B
+
+  // LayerNorm & GELU-tanh reference checks
+  float x[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  float w[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  float b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float y[4] = {};
+  strata::vision::layernorm_ref(x, w, b, y, 4, 1e-5f);
+  assert(std::fabs(y[0] + y[3]) < 1e-5f);
+  assert(std::fabs(y[1] + y[2]) < 1e-5f);
+  assert(y[3] > 1.3f && y[3] < 1.4f);
+
+  float g0 = strata::vision::gelu_tanh_ref(0.0f);
+  float g1 = strata::vision::gelu_tanh_ref(1.0f);
+  assert(std::fabs(g0) < 1e-6f);
+  assert(std::fabs(g1 - 0.841192f) < 1e-4f);
+
+  std::printf("[PASS] test_vision_mmproj_config_and_patchify\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1649,6 +1711,7 @@ int main() {
   test_dflash_zero_vram_steal_planner();
   test_qwen3moe_config_and_router_topk();
   test_gpt_oss_config_router_and_swiglu_oai();
+  test_vision_mmproj_config_and_patchify();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
