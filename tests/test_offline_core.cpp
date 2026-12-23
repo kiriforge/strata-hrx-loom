@@ -3,10 +3,15 @@
 
 #include "../speculative_gate.hpp"
 #include "../dense_transformer.hpp"
+#include "../dflash_drafter.hpp"
+#include "../kv_prefix_cache.hpp"
+#include "../suffix_drafter.hpp"
+#include "../repack_r4.hpp"
 
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
@@ -472,6 +477,526 @@ static void test_prefill_chunk_policy() {
   std::printf("[PASS] test_prefill_chunk_policy\n");
 }
 
+static void test_kv_cache_helpers() {
+  using namespace strata::dt;
+  KvType kvt = KV_F32;
+  assert(parse_kv_type("f32", kvt) && kvt == KV_F32);
+  assert(parse_kv_type("F16", kvt) && kvt == KV_F16);
+  assert(parse_kv_type("q8_0", kvt) && kvt == KV_Q8_0);
+  assert(!parse_kv_type("fp8", kvt));
+
+  KvOffloadMode kvm = KV_OFFLOAD_AUTO;
+  assert(parse_kv_offload_mode("auto", kvm) && kvm == KV_OFFLOAD_AUTO);
+  assert(parse_kv_offload_mode("VRAM", kvm) && kvm == KV_OFFLOAD_VRAM);
+  assert(parse_kv_offload_mode("gtt", kvm) && kvm == KV_OFFLOAD_GTT);
+  assert(!parse_kv_offload_mode("cpu", kvm));
+
+  assert(kv_row_bytes(KV_F32, 1024) == 4096);
+  assert(kv_row_bytes(KV_F16, 1024) == 2048);
+  assert(kv_row_bytes(KV_Q8_0, 1024) == 32 * 34);
+  assert(kv_row_bytes(KV_Q8_0, 100) == 0); // non-multiple of 32
+
+  assert(next_pow2_u32(1) == 1);
+  assert(next_pow2_u32(2560) == 4096);
+  assert(next_pow2_u32(4096) == 4096);
+  assert(compute_kv_cap(32768, 0, 512) == 32768);    // global layer
+  assert(compute_kv_cap(32768, 2048, 512) == 4096);  // SWA ring: 2048+512 -> 4096
+  assert(compute_kv_cap(32768, 2048, 128) == 4096);  // margin floor 256 -> 2304 -> 4096
+  assert(compute_kv_cap(2048, 2048, 512) == 2048);   // clamped to max_seq
+  assert(compute_kv_cap(4096, 1024, 512) == 2048);   // 1024+512=1536 -> 2048
+  std::printf("[PASS] test_kv_cache_helpers\n");
+}
+
+static void test_dflash2_selector_and_accept() {
+  using namespace strata::dflash;
+  // Helper: float -> bf16 (round-to-nearest-even simplified truncation for exact small ints)
+  auto f32_to_bf16 = [](float v) -> uint16_t {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    return (uint16_t)(u >> 16);
+  };
+  constexpr uint32_t B = 4, K = 3, R = 2, V = 6;
+  // prev[tok] = [tok+1, 1], next[tok] = [1, tok==3 ? 10 : 0]
+  std::vector<uint16_t> prev_bf16(V * R, 0), next_bf16(V * R, 0);
+  for (uint32_t t = 0; t < V; ++t) {
+    prev_bf16[t * R + 0] = f32_to_bf16((float)(t + 1));
+    prev_bf16[t * R + 1] = f32_to_bf16(1.0f);
+    next_bf16[t * R + 0] = f32_to_bf16(1.0f);
+    next_bf16[t * R + 1] = f32_to_bf16(t == 3 ? 10.0f : 0.0f);
+  }
+  // pos 0 unused; pos 1..3 candidates
+  int32_t cand_ids[B * K] = {
+    0, 0, 0,
+    1, 2, 3,
+    4, 3, 5,
+    0, 1, 2
+  };
+  float unary_vals[B * K] = {
+    0.0f, 0.0f, 0.0f,
+    5.0f, 6.0f, 0.0f,   // at pos=1: tok=3 gets pairwise +10*gate[1][1] -> beats tok=2
+    2.0f, 1.0f, 2.0f,   // at pos=2: tok=3 gets pairwise +10*gate[2][1] -> beats tok=4/5
+    0.5f, 0.5f, 0.5f    // at pos=3: exact tie -> first-index (0) wins!
+  };
+  float gates[B * R] = {
+    0.0f, 0.0f,
+    1.0f, 1.0f,
+    1.0f, 1.0f,
+    1.0f, 0.0f
+  };
+  std::vector<int32_t> draft;
+  select_dflash2_path_greedy(/*anchor=*/0, cand_ids, unary_vals, gates,
+                             prev_bf16.data(), next_bf16.data(),
+                             B, K, R, V, /*softcap_post=*/false, 20.0f, draft);
+  assert(draft.size() == 3);
+  assert(draft[0] == 3);
+  assert(draft[1] == 3);
+  assert(draft[2] == 0);
+
+  // Verify accept logic
+  int32_t verify_preds[4] = {3, 3, 4, 5}; // matches first 2 drafts, diverges at index 2 -> bonus=4
+  int32_t bonus = -1;
+  int n_acc = compute_dflash_accept(draft.data(), (int)draft.size(), verify_preds, bonus);
+  assert(n_acc == 2 && bonus == 4);
+
+  // All accepted case
+  int32_t verify_all[4] = {3, 3, 0, 5};
+  n_acc = compute_dflash_accept(draft.data(), (int)draft.size(), verify_all, bonus);
+  assert(n_acc == 3 && bonus == 5);
+
+  // Zero accepted case
+  int32_t verify_none[4] = {1, 3, 0, 5};
+  n_acc = compute_dflash_accept(draft.data(), (int)draft.size(), verify_none, bonus);
+  assert(n_acc == 0 && bonus == 1);
+
+  // WMMA 16xN fallback boundary guards (type 12=Q4_K k-quant, type 30=BF16, type 1=F16, type 8=Q8_0)
+  using strata::dt::DenseTransformerEngine;
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 12, 6656, 19968, 16)) == "_16x16");
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 30, 6656, 256, 16)) == "_16x16");
+  // Non-multiple of 256 cols on BF16 -> falls back from 16x16 to 16x32
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 30, 640, 256, 16)) == "_16x32");
+  // Non-multiple of 128 cols on F16 -> falls back to 16x64
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 1, 576, 256, 16)) == "_16x64");
+  // Non-multiple of 16 max_m -> falls back from 16x16 to 16x32
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 12, 6656, 256, 12)) == "_16x32");
+  // Explicit 32 / 64 overrides
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(32, 12, 6656, 256, 16)) == "_16x32");
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(64, 12, 6656, 256, 16)) == "_16x64");
+  // Register-direct 16x16_opt dispatch (upper 6 types: 12, 13, 18, 21, 22, 30)
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 21, 6656, 19968, 16, true)) == "_16x16_opt");
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 12, 6656, 202048, 16, true)) == "_16x16_opt");
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 30, 6656, 1664, 16, true)) == "_16x16_opt");
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 1, 6656, 1664, 16, true)) == "_16x16");
+  assert(std::string(DenseTransformerEngine::select_wmma_16xn_suffix_for_req(16, 21, 6656, 19968, 16, false)) == "_16x16");
+  // INT8 WMMA 128x64 prefill type guard (all 7 quantized types, requires M>=64)
+  assert(DenseTransformerEngine::is_wmma_i8_128x64_type(8, 6656, 19968, 512));
+  assert(DenseTransformerEngine::is_wmma_i8_128x64_type(12, 6656, 19968, 512));
+  assert(DenseTransformerEngine::is_wmma_i8_128x64_type(14, 2560, 10240, 2048));
+  assert(DenseTransformerEngine::is_wmma_i8_128x64_type(21, 6656, 19968, 512));
+  assert(!DenseTransformerEngine::is_wmma_i8_128x64_type(12, 6656, 19968, 16));
+  assert(!DenseTransformerEngine::is_wmma_i8_128x64_type(30, 6656, 1664, 512));
+  // INT8 WMMA 128x128 / 128x64 suffix dispatch (all 7 quantized types, fallback guards)
+  for (uint32_t t : {8u, 12u, 13u, 14u, 18u, 21u, 22u}) {
+    assert(std::string(DenseTransformerEngine::select_pf_wmma_i8_suffix(t, 2048, 10240, 512, true)) == "_128x128");
+    assert(std::string(DenseTransformerEngine::select_pf_wmma_i8_suffix(t, 2048, 10240, 512, false)) == "_128x64");
+    assert(std::string(DenseTransformerEngine::select_pf_wmma_i8_suffix(t, 2048, 10240, 64, true)) == "_128x64");
+    assert(std::string(DenseTransformerEngine::select_pf_wmma_i8_suffix(t, 2048, 10240, 16, true)) == "_16x16");
+  }
+  assert(std::string(DenseTransformerEngine::select_pf_wmma_i8_suffix(8, 2016, 10240, 512, true)) == "_128x64"); // odd bpr32=63
+  // Fine-grained per-tensor VRAM/GTT planner (attention first, smallest FFN tail packing)
+  {
+    std::vector<uint64_t> sz = {32, 8, 8, 24, 16, 100, 100, 60};
+    std::vector<uint8_t> is_attn = {1, 1, 1, 1, 1, 0, 0, 0};
+    auto p_all = strata::dt::plan_tensor_vram_gtt(sz, is_attn, 1000);
+    for (bool b : p_all) assert(b);
+    auto p_zero = strata::dt::plan_tensor_vram_gtt(sz, is_attn, 0);
+    for (bool b : p_zero) assert(!b);
+    // avail=160: all 5 attn (88) fit, plus smallest FFN (60 -> total 148); two 100s spill to GTT
+    auto p_mid = strata::dt::plan_tensor_vram_gtt(sz, is_attn, 160);
+    assert(p_mid[0] && p_mid[1] && p_mid[2] && p_mid[3] && p_mid[4]);
+    assert(!p_mid[5] && !p_mid[6] && p_mid[7]);
+  }
+  std::printf("[PASS] test_dflash2_selector_and_accept\n");
+}
+
+static void test_dflash_suffix_and_repack_r4() {
+  // 1) Dual-Table SuffixDrafter: Table A prompt 4-gram + Table B gen priority + locked cursor + cooldown
+  {
+    strata::dflash::SuffixDrafter sd;
+    std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+    sd.reset(prompt);
+    // Repeat 4-gram [10,20,30,40] -> should predict [50,60,70,...]
+    int32_t c1[] = {10, 20, 30, 40};
+    sd.commit(4, c1, -1);
+    auto p1 = sd.peek(40, 16);
+    assert(p1.has_draft());
+    assert(!p1.from_gen);
+    assert(p1.ids[0] == 40 && p1.ids[1] == 50 && p1.ids[2] == 60 && p1.ids[3] == 70);
+    // Cursor lock continuation: commit verified drafts [50,60,70] + bonus [80]
+    int next_cur = p1.tentative_cursor + 4;
+    int32_t c2[] = {50, 60, 70, 80};
+    sd.commit(4, c2, next_cur);
+    auto p2 = sd.peek(80, 16);
+    assert(p2.has_draft() && p2.from_cursor);
+    assert(p2.ids[0] == 80 && p2.ids[1] == 90 && p2.ids[2] == 100);
+    // Miss cooldown suppresses noisy 3-gram/4-gram, allows tick-down
+    sd.note_suffix_outcome(0);
+    assert(sd.miss_cooldown() == 2);
+    sd.tick_dflash_round();
+    assert(sd.miss_cooldown() == 1);
+    sd.note_suffix_outcome(2);
+    assert(sd.miss_cooldown() == 0);
+  }
+
+  // 2) RP_Q4_IQ3S (136 B / 256w) lossless round-trip bit-exact equality vs decode_quant_row_f32
+  {
+    constexpr size_t nblk = 4;
+    constexpr size_t cols = nblk * 256;
+    std::vector<uint8_t> raw(nblk * strata::repack::kIq3sSrcBlockBytes);
+    uint32_t rng = 0x12345678u + 21u * 1337u;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      raw[i] = (uint8_t)(rng >> 24);
+    }
+    const uint16_t d_f16s[nblk] = {0x3C00u, 0x3800u, 0x3400u, 0x3E00u}; // 1.0, 0.5, 0.25, 1.5
+    for (size_t b = 0; b < nblk; ++b) {
+      std::memcpy(raw.data() + b * strata::repack::kIq3sSrcBlockBytes, &d_f16s[b], 2);
+    }
+    std::vector<uint8_t> rp;
+    assert(strata::repack::repack_iq3s_to_rp136_parallel(raw.data(), nblk, rp, 2));
+    assert(rp.size() == nblk * sizeof(strata::repack::RepackIq3sBlock));
+    std::vector<float> ref(cols, 0.0f), got(cols, 0.0f);
+    assert(strata::dt::decode_quant_row_f32(21u, raw.data(), raw.size(), (uint32_t)cols, ref.data()));
+    assert(strata::repack::dequant_rp_iq3s_row_f32(rp.data(), cols, got.data()));
+    for (size_t i = 0; i < cols; ++i) {
+      assert(ref[i] == got[i]);
+    }
+  }
+  // w1 Split-K auto selection bounds (rows, cols, m_cap)
+  assert(strata::dt::DenseTransformerEngine::select_w1_split_k(19968, 6656, 16) == 1);
+  assert(strata::dt::DenseTransformerEngine::select_w1_split_k(6656, 6656, 16) == 4);
+  assert(strata::dt::DenseTransformerEngine::select_w1_split_k(512, 6656, 16) == 8);
+  assert(strata::dt::DenseTransformerEngine::select_w1_split_k(512, 1024, 16) == 2); // bpr=4 caps sk to 2
+  assert(strata::dt::DenseTransformerEngine::select_w1_split_k(2048, 6656, 512) == 1);
+  // Round 7: 16x64_opt / fused gate-up selectors (pure static, env-independent)
+  {
+    using E = strata::dt::DenseTransformerEngine;
+    assert(std::string(E::select_wmma_16x64_opt(12, 6656, 19968, 16, true)) == "_16x64_opt");
+    assert(std::string(E::select_wmma_16x64_opt(21, 6656, 6656, 16, true)) == "_16x64_opt");
+    assert(E::select_wmma_16x64_opt(21, 6656, 6656, 16, false) == nullptr);   // toggle off
+    assert(E::select_wmma_16x64_opt(21, 6656, 6656, 32, true) == nullptr);    // M != 16
+    assert(E::select_wmma_16x64_opt(21, 6656, 2600, 16, true) == nullptr);    // rows % 64 != 0
+    assert(E::select_wmma_16x64_opt(30, 6656, 6656, 16, true) == nullptr);    // bf16 not covered
+    assert(E::select_wmma_16x64_opt(14, 6656, 6656, 16, true) == nullptr);    // q6_k not covered
+    assert(std::string(E::select_wmma_16x64_opt(21, 6656, 6656, 16, true, true)) == "_16x64_opt"); // rp_iq3s
+    assert(E::select_wmma_16x64_opt(12, 6656, 6656, 16, true, true) == nullptr);
+    // Decode fused gate+up
+    assert(std::string(E::select_ffn_gu_sym(12, 12, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_q4_k_dp4a");
+    assert(std::string(E::select_ffn_gu_sym(21, 21, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_iq3_s_dp4a");
+    assert(std::string(E::select_ffn_gu_sym(18, 18, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_iq3_xxs_dp4a");
+    assert(std::string(E::select_ffn_gu_sym(22, 22, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_iq2_s_dp4a");
+    assert(std::string(E::select_ffn_gu_sym(21, 21, true, true, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_rp_iq3s_dp4a");
+    assert(E::select_ffn_gu_sym(21, 21, true, false, 6656, 6656, 19968, 19968, true) == nullptr);   // mixed rp
+    assert(E::select_ffn_gu_sym(12, 21, false, false, 6656, 6656, 19968, 19968, true) == nullptr);  // type mismatch
+    assert(E::select_ffn_gu_sym(14, 14, false, false, 6656, 6656, 19968, 19968, true) == nullptr);  // q6_k
+    assert(E::select_ffn_gu_sym(12, 12, false, false, 6656, 6656, 19968, 19968, false) == nullptr); // toggle off
+    // Verify fused gate+up (M=16 only)
+    assert(std::string(E::select_vf_gu_sym(12, 12, false, false, 6656, 6656, 19968, 19968, 16, true)) == "wmma_gemm_gu_q4_k_16x16_opt_act");
+    assert(std::string(E::select_vf_gu_sym(21, 21, false, false, 6656, 6656, 19968, 19968, 16, true)) == "wmma_gemm_gu_iq3_s_16x16_opt_act");
+    assert(std::string(E::select_vf_gu_sym(21, 21, true, true, 6656, 6656, 19968, 19968, 16, true)) == "wmma_gemm_gu_rp_iq3s_16x16_opt_act");
+    assert(E::select_vf_gu_sym(18, 18, false, false, 6656, 6656, 19968, 19968, 16, true) == nullptr);
+    assert(E::select_vf_gu_sym(12, 12, false, false, 6656, 6656, 19968, 19968, 512, true) == nullptr);
+    assert(E::select_vf_gu_sym(12, 12, false, false, 6656, 6656, 19968, 19968, 16, false) == nullptr);
+    // Auto-disable VF_GU_FUSED when GTT/staging offload is active (unless explicitly forced)
+    assert(E::resolve_vf_gu_fused(/*has_offload=*/false, -1) == true);
+    assert(E::resolve_vf_gu_fused(/*has_offload=*/true, -1) == false);
+    assert(E::resolve_vf_gu_fused(/*has_offload=*/true, 1) == true);
+    assert(E::resolve_vf_gu_fused(/*has_offload=*/false, 0) == false);
+    // Round 8: Decode fused gate+up+act -> direct Q8_1 (requires rows % 32 == 0)
+    assert(std::string(E::select_ffn_gu_q8_sym(12, 12, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_q4_k_q8_1");
+    assert(std::string(E::select_ffn_gu_q8_sym(21, 21, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_iq3_s_q8_1");
+    assert(std::string(E::select_ffn_gu_q8_sym(18, 18, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_iq3_xxs_q8_1");
+    assert(std::string(E::select_ffn_gu_q8_sym(22, 22, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_iq2_s_q8_1");
+    assert(std::string(E::select_ffn_gu_q8_sym(21, 21, true, true, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_rp_iq3s_q8_1");
+    assert(E::select_ffn_gu_q8_sym(12, 12, false, false, 6656, 6656, 19952, 19952, true) == nullptr); // rows % 32 != 0
+    assert(E::select_ffn_gu_q8_sym(21, 21, true, false, 6656, 6656, 19968, 19968, true) == nullptr);  // mixed rp
+    assert(E::select_ffn_gu_q8_sym(12, 21, false, false, 6656, 6656, 19968, 19968, true) == nullptr); // type mismatch
+    assert(E::select_ffn_gu_q8_sym(12, 12, false, false, 6656, 6656, 19968, 19968, false) == nullptr);
+  }
+  // Round 9: RP_Q3_IQ2S (108 B) and RP_Q4_IQ3XXS (136 B) bit-exact round-trip + priority + selectors
+  {
+    // 1) RP_Q3_IQ2S (108 B / 256w)
+    constexpr size_t nblk = 8;
+    constexpr size_t cols = nblk * 256;
+    std::vector<uint8_t> raw(nblk * strata::repack::kIq2sSrcBlockBytes);
+    uint32_t rng = 0x51A2B3C4u;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      raw[i] = (uint8_t)(rng >> 24);
+    }
+    const uint16_t d_f16s[nblk] = {0x3C00u, 0x3800u, 0x3400u, 0x3E00u, 0x3000u, 0x3A00u, 0x3600u, 0x4000u};
+    for (size_t b = 0; b < nblk; ++b) {
+      std::memcpy(raw.data() + b * strata::repack::kIq2sSrcBlockBytes, &d_f16s[b], 2);
+    }
+    std::vector<uint8_t> rp;
+    assert(strata::repack::repack_iq2s_to_rp108_parallel(raw.data(), nblk, rp, 2));
+    assert(rp.size() == nblk * sizeof(strata::repack::RepackIq2sBlock));
+    assert(sizeof(strata::repack::RepackIq2sBlock) == 108);
+    std::vector<float> ref(cols, 0.0f), got(cols, 0.0f);
+    assert(strata::dt::decode_quant_row_f32(22u, raw.data(), raw.size(), (uint32_t)cols, ref.data()));
+    assert(strata::repack::dequant_rp_iq2s_row_f32(rp.data(), cols, got.data()));
+    for (size_t i = 0; i < cols; ++i) {
+      assert(ref[i] == got[i]);
+    }
+  }
+  {
+    // 2) RP_Q4_IQ3XXS (136 B / 256w)
+    constexpr size_t nblk = 8;
+    constexpr size_t cols = nblk * 256;
+    std::vector<uint8_t> raw(nblk * strata::repack::kIq3xxsSrcBlockBytes);
+    uint32_t rng = 0x7F3D19E5u;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      raw[i] = (uint8_t)(rng >> 24);
+    }
+    const uint16_t d_f16s[nblk] = {0x3C00u, 0x3800u, 0x3400u, 0x3E00u, 0x3000u, 0x3A00u, 0x3600u, 0x4000u};
+    for (size_t b = 0; b < nblk; ++b) {
+      std::memcpy(raw.data() + b * strata::repack::kIq3xxsSrcBlockBytes, &d_f16s[b], 2);
+    }
+    std::vector<uint8_t> rp;
+    assert(strata::repack::repack_iq3xxs_to_rp136_parallel(raw.data(), nblk, rp, 2));
+    assert(rp.size() == nblk * sizeof(strata::repack::RepackIq3xxsBlock));
+    assert(sizeof(strata::repack::RepackIq3xxsBlock) == 136);
+    std::vector<float> ref(cols, 0.0f), got(cols, 0.0f);
+    assert(strata::dt::decode_quant_row_f32(18u, raw.data(), raw.size(), (uint32_t)cols, ref.data()));
+    assert(strata::repack::dequant_rp_iq3xxs_row_f32(rp.data(), cols, got.data()));
+    for (size_t i = 0; i < cols; ++i) {
+      assert(ref[i] == got[i]);
+    }
+  }
+  {
+    // 3) Priority order (IQ2_S -> IQ3_XXS -> IQ3_S) + STRATA_HRX_REPACK_TYPES parser
+    assert(strata::repack::repack_type_priority(22u) < strata::repack::repack_type_priority(18u));
+    assert(strata::repack::repack_type_priority(18u) < strata::repack::repack_type_priority(21u));
+    assert(strata::repack::parse_repack_type_mask(nullptr) == 0x7u);
+    assert(strata::repack::parse_repack_type_mask("all") == 0x7u);
+    assert(strata::repack::parse_repack_type_mask("0") == 0x0u);
+    assert(strata::repack::parse_repack_type_mask("21") == 0x4u);
+    assert(strata::repack::parse_repack_type_mask("22") == 0x1u);
+    assert(strata::repack::parse_repack_type_mask("22,18") == 0x3u);
+    assert(strata::repack::is_repack_type_allowed(0x3u, 22u));
+    assert(strata::repack::is_repack_type_allowed(0x3u, 18u));
+    assert(!strata::repack::is_repack_type_allowed(0x3u, 21u));
+
+    // 4) Selectors for rp_iq2s and rp_iq3xxs
+    using E = strata::dt::DenseTransformerEngine;
+    assert(std::string(E::select_ffn_gu_sym(22, 22, true, true, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_rp_iq2s_dp4a");
+    assert(std::string(E::select_ffn_gu_sym(18, 18, true, true, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_rp_iq3xxs_dp4a");
+    assert(std::string(E::select_ffn_gu_q8_sym(22, 22, true, true, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_rp_iq2s_q8_1");
+    assert(std::string(E::select_ffn_gu_q8_sym(18, 18, true, true, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_rp_iq3xxs_q8_1");
+    assert(E::select_ffn_gu_q8_sym(22, 22, true, false, 6656, 6656, 19968, 19968, true) == nullptr);
+    assert(std::string(E::select_vf_gu_sym(22, 22, true, true, 6656, 6656, 19968, 19968, 16, true)) == "wmma_gemm_gu_rp_iq2s_16x16_opt_act");
+    assert(std::string(E::select_vf_gu_sym(18, 18, true, true, 6656, 6656, 19968, 19968, 16, true)) == "wmma_gemm_gu_rp_iq3xxs_16x16_opt_act");
+    assert(E::select_vf_gu_sym(22, 22, true, true, 6656, 6656, 19968, 19968, 512, true) == nullptr);
+    assert(E::select_wmma_16x64_opt(22, 6656, 6656, 16, true, true) == nullptr);
+    assert(E::select_wmma_16x64_opt(18, 6656, 6656, 16, true, true) == nullptr);
+  }
+  std::printf("[PASS] test_dflash_suffix_and_repack_r4\n");
+}
+
+static void test_kv_prefix_cache_and_fp8() {
+  using namespace strata::cache;
+  namespace fs = std::filesystem;
+
+  // 1) Multi-slot LRU eviction + longest prefix match
+  PrefixFingerprint env{};
+  init_fingerprint_magic(env);
+  env.model_size_bytes = 123456789ULL;
+  env.model_name_hash = fnv64_str("test.gguf");
+  env.arch_hash = fnv64_str("gemma3");
+  env.n_layer = 4;
+  env.n_kv = 2;
+  env.head_dim = 128;
+  env.kv_type = 2;
+  env.max_seq = 4096;
+  env.layer_caps_hash = 0xCAFEBABE12345678ULL;
+
+  KvPrefixCache cache;
+  cache.configure(/*max_slots=*/2, "", env);
+  std::vector<int32_t> tA = {1, 2, 3};
+  std::vector<int32_t> tB = {10, 20, 30};
+  std::vector<int32_t> tC = {1, 2, 3, 4, 5};
+  cache.store_slot(tA, "A", std::vector<uint8_t>(16, 0xAA), false);
+  cache.store_slot(tB, "B", std::vector<uint8_t>(16, 0xBB), false);
+  assert(cache.slot_count() == 2);
+
+  // Access A to refresh its LRU timestamp; then storing C must evict B, keeping A and C.
+  int sidx = -1;
+  bool dhit = false;
+  const PrefixSlot* hA = cache.find_longest_prefix({1, 2, 3, 99}, sidx, dhit);
+  assert(hA && !dhit && hA->token_ids == tA && sidx == 0);
+  cache.store_slot(tC, "C", std::vector<uint8_t>(24, 0xCC), false);
+  assert(cache.slot_count() == 2);
+  // B was evicted
+  assert(cache.find_longest_prefix({10, 20, 30, 40}, sidx, dhit) == nullptr);
+  // Longest match among A([1,2,3]) and C([1,2,3,4,5]) for query [1,2,3,4,5,6] must be C
+  const PrefixSlot* hC = cache.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit);
+  assert(hC && !dhit && hC->token_ids == tC);
+  // Exact-equal query [1,2,3,4,5] cannot reuse C (needs >=1 suffix token), falls back to A
+  const PrefixSlot* hExact = cache.find_longest_prefix({1, 2, 3, 4, 5}, sidx, dhit);
+  assert(hExact && !dhit && hExact->token_ids == tA);
+
+  // 2) Atomic disk persistence round-trip + fingerprint mismatch + corruption rejection
+  fs::path tmp_dir = fs::temp_directory_path() / "hrx_kv_prefix_cache_test_tmp";
+  std::error_code ec;
+  fs::remove_all(tmp_dir, ec);
+  {
+    KvPrefixCache writer;
+    writer.configure(2, tmp_dir.string(), env);
+    std::vector<uint8_t> blob = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    assert(writer.store_slot(tC, "C", std::move(blob), /*persist_to_disk=*/true) >= 0);
+  }
+  {
+    // Valid reload
+    KvPrefixCache reader;
+    reader.configure(2, tmp_dir.string(), env);
+    const PrefixSlot* h = reader.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit);
+    assert(h && dhit && h->from_disk && h->token_ids == tC && h->kv_blob.size() == 12);
+    assert(h->kv_blob[0] == 1 && h->kv_blob[11] == 12);
+    // Second query hits RAM (disk_hit == false)
+    const PrefixSlot* h2 = reader.find_longest_prefix({1, 2, 3, 4, 5, 7}, sidx, dhit);
+    assert(h2 && !dhit && h2->token_ids == tC);
+  }
+  {
+    // Fingerprint mismatch (different model_size_bytes / kv_type / layer_caps_hash) must reject
+    PrefixFingerprint bad_env = env;
+    bad_env.model_size_bytes += 1;
+    KvPrefixCache reader_bad1;
+    reader_bad1.configure(2, tmp_dir.string(), bad_env);
+    assert(reader_bad1.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit) == nullptr);
+
+    bad_env = env;
+    bad_env.kv_type = 1;
+    KvPrefixCache reader_bad2;
+    reader_bad2.configure(2, tmp_dir.string(), bad_env);
+    assert(reader_bad2.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit) == nullptr);
+
+    bad_env = env;
+    bad_env.layer_caps_hash ^= 1ULL;
+    KvPrefixCache reader_bad3;
+    reader_bad3.configure(2, tmp_dir.string(), bad_env);
+    assert(reader_bad3.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit) == nullptr);
+  }
+  {
+    // Corrupt 1 byte of blob -> FNV64 mismatch must reject
+    fs::path entry_path;
+    for (const auto& ent : fs::directory_iterator(tmp_dir, ec)) {
+      if (ent.path().extension() == ".hrxkv") { entry_path = ent.path(); break; }
+    }
+    assert(!entry_path.empty());
+    std::vector<uint8_t> raw;
+    {
+      std::ifstream ifs(entry_path, std::ios::binary);
+      raw.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    }
+    assert(raw.size() > sizeof(PrefixFingerprint) + 4);
+    raw.back() ^= 0x01u;
+    {
+      std::ofstream ofs(entry_path, std::ios::binary | std::ios::trunc);
+      ofs.write(reinterpret_cast<const char*>(raw.data()), (std::streamsize)raw.size());
+    }
+    KvPrefixCache reader_corrupt;
+    reader_corrupt.configure(2, tmp_dir.string(), env);
+    assert(reader_corrupt.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit) == nullptr);
+
+    // Truncated file must reject
+    {
+      std::ofstream ofs(entry_path, std::ios::binary | std::ios::trunc);
+      ofs.write(reinterpret_cast<const char*>(raw.data()), 16);
+    }
+    KvPrefixCache reader_trunc;
+    reader_trunc.configure(2, tmp_dir.string(), env);
+    assert(reader_trunc.find_longest_prefix({1, 2, 3, 4, 5, 6}, sidx, dhit) == nullptr);
+  }
+  fs::remove_all(tmp_dir, ec);
+
+  // 2b) LCP partial prefix reuse (RAM hit + disk reload + min_prefix threshold + overflow guard)
+  {
+    fs::path lcp_dir = fs::temp_directory_path() / "hrx_kv_prefix_lcp_test_tmp";
+    fs::remove_all(lcp_dir, ec);
+    std::vector<int32_t> sys_a(20);
+    for (int i = 0; i < 20; ++i) sys_a[i] = 100 + i;
+    std::vector<int32_t> p_q1 = sys_a;
+    p_q1.insert(p_q1.end(), {901, 902, 903, 904, 905});
+    std::vector<int32_t> p_q3 = sys_a;
+    p_q3.insert(p_q3.end(), {801, 802, 803, 804, 805, 806});
+    std::vector<int32_t> p_short = {100, 101, 102, 103, 777};
+
+    {
+      KvPrefixCache lcp_cache;
+      lcp_cache.configure(4, lcp_dir.string(), env);
+      assert(lcp_cache.store_slot(p_q1, "sys_a+Q1", std::vector<uint8_t>(200, 0x5A), true) == 0);
+      size_t lcp_len = 0;
+      const PrefixSlot* h_ram = lcp_cache.find_longest_common_prefix(p_q3, sidx, lcp_len, dhit, 16);
+      assert(h_ram && !dhit && sidx == 0 && lcp_len == 20 && h_ram->token_ids == p_q1);
+      // Below min_prefix_tokens (4 < 16) must miss
+      assert(lcp_cache.find_longest_common_prefix(p_short, sidx, lcp_len, dhit, 16) == nullptr);
+      // Identical prompt capped at pids.size() - 1
+      const PrefixSlot* h_same = lcp_cache.find_longest_common_prefix(p_q1, sidx, lcp_len, dhit, 16);
+      assert(h_same && !dhit && lcp_len == p_q1.size() - 1);
+    }
+    {
+      KvPrefixCache lcp_reader;
+      lcp_reader.configure(4, lcp_dir.string(), env);
+      size_t lcp_len = 0;
+      const PrefixSlot* h_disk = lcp_reader.find_longest_common_prefix(p_q3, sidx, lcp_len, dhit, 16);
+      assert(h_disk && dhit && h_disk->from_disk && lcp_len == 20 && h_disk->token_ids == p_q1);
+      assert(h_disk->kv_blob.size() == 200 && h_disk->kv_blob[0] == 0x5A);
+    }
+    {
+      // Truncated file with wrapped uint64_t blob_bytes must reject safely
+      fs::path entry_path;
+      for (const auto& ent : fs::directory_iterator(lcp_dir, ec)) {
+        if (ent.path().extension() == ".hrxkv") { entry_path = ent.path(); break; }
+      }
+      assert(!entry_path.empty());
+      std::vector<uint8_t> raw;
+      {
+        std::ifstream ifs(entry_path, std::ios::binary);
+        raw.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+      }
+      raw.resize(sizeof(PrefixFingerprint) + 8);
+      PrefixFingerprint fp{};
+      std::memcpy(&fp, raw.data(), sizeof(fp));
+      uint64_t tok_bytes = (uint64_t)fp.valid_tokens * sizeof(int32_t);
+      fp.blob_bytes = (uint64_t)raw.size() - (sizeof(PrefixFingerprint) + tok_bytes);
+      std::memcpy(raw.data(), &fp, sizeof(fp));
+      {
+        std::ofstream ofs(entry_path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(raw.data()), (std::streamsize)raw.size());
+      }
+      KvPrefixCache lcp_ovf;
+      lcp_ovf.configure(4, lcp_dir.string(), env);
+      size_t lcp_len = 0;
+      assert(lcp_ovf.find_longest_common_prefix(p_q3, sidx, lcp_len, dhit, 16) == nullptr);
+    }
+    fs::remove_all(lcp_dir, ec);
+  }
+
+  // 3) Round 10 FP8 WMMA selector boundary checks
+  using E = strata::dt::DenseTransformerEngine;
+  assert(E::is_wmma_fp8_ok(12, 6656, 19968, 512));
+  assert(E::is_wmma_fp8_ok(21, 6656, 19968, 128));
+  assert(E::is_wmma_fp8_ok(18, 6656, 6656, 512));
+  assert(!E::is_wmma_fp8_ok(12, 6656, 19968, 16));   // M=16 verify stays FP16
+  assert(!E::is_wmma_fp8_ok(12, 6656, 19968, 64));   // M<128 rejected
+  assert(!E::is_wmma_fp8_ok(14, 6656, 19968, 512));  // Q6_K unsupported
+  assert(!E::is_wmma_fp8_ok(22, 6656, 19968, 512));  // IQ2_S unsupported
+  assert(!E::is_wmma_fp8_ok(8, 6656, 19968, 512));   // Q8_0 unsupported
+  assert(!E::is_wmma_fp8_ok(12, 640, 19968, 512));   // cols % 256 != 0
+  assert(!E::is_wmma_fp8_ok(12, 6656, 32, 512));     // rows < 64
+  std::printf("[PASS] test_kv_prefix_cache_and_fp8\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -482,6 +1007,10 @@ int main() {
   test_sentencepiece_and_dense_cfg();
   test_decode_quant_row_f32();
   test_prefill_chunk_policy();
+  test_kv_cache_helpers();
+  test_dflash2_selector_and_accept();
+  test_dflash_suffix_and_repack_r4();
+  test_kv_prefix_cache_and_fp8();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

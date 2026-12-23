@@ -1,0 +1,159 @@
+// exp/dflash-kv Target B: RP_Q4_IQ3S (136 B / 256w, zero-interleave, zero-LUT, zero-LDS) T=1 DP4A GEMV
+// Portability: All shapes externalized via config.def (@r4.*); uses target.subgroup.size.
+// Safe for Wave32 (amdgpu:gfx1201, amdgpu:gfx11-generic) AND Wave64 (amdgpu:gfx942).
+//
+// Unified RP_Q4_IQ3S layout (136 B / 256 weights, 4B aligned):
+//   offset   0..  3: f32 d_super  (pre-converted fp32 d from IQ3_S)
+//   offset   4..  7: u32 sc8      (8x 4-bit scales: n = (sc8 >> (4*sb)) & 0xF, real scale = 2*n + 1)
+//   offset   8..135: u8  qs[128]  (8 sub-blocks x 16B: qs[sb*16 + i] lo4 = elem i (0..15), hi4 = elem 16+i (16..31))
+//   Decode (exact lossless, zero interleave, 3-op SWAR):
+//     c in [0..15] -> signed i8 val = 2*c - 15 in {+-1,+-3,...,+-15}
+//     SWAR: ((c << 1) + 0x71717171) ^ 0x80808080
+//
+// Kernels (1 entry):
+//   1. @gemv_rp_iq3s_dp4a(%w_rp, %x_q8, %out_f32)
+
+config.def @r4.rows = 2048 : index
+config.def @r4.bpr = 8 : index
+config.def @r4.wg = 256 : index
+
+func.def inline @r4_load_q8_1_chunk16(%q8_na: buffer, %q8_blk: index, %half: index) -> (vector<16xi8>, f32) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %blk_b = index.constant 36 : offset
+  %qs_off = index.constant 4 : offset
+  %bo = index.scale %q8_blk, %blk_b : index, offset -> offset
+  %dv = buffer.view %q8_na[%bo] : buffer -> view<1xf16>
+  %df = view.load %dv[%c0] : view<1xf16> -> f16
+  %d = scalar.extf %df : f16 to f32
+  %qa = index.add %bo, %qs_off : offset
+  %qv = buffer.view %q8_na[%qa] : buffer -> view<32xi8>
+  %hi = index.mul %half, %c16 : index
+  %vals = vector.load %qv[%hi] : view<32xi8> -> vector<16xi8>
+  func.return %vals, %d : vector<16xi8>, f32
+}
+
+// 4-way SWAR: 4 nibbles c in [0..15] -> 4 signed i8 (2*c - 15) in [-15..+15]
+func.def inline @r4_swar_iq3s_4(%raw: i32, %hsh: i32) -> (i32) {
+  %c1 = scalar.constant 1 : i32
+  %k0f = scalar.constant 252645135 : i32    // 0x0F0F0F0F
+  %k71 = scalar.constant 1903260017 : i32   // 0x71717171 (128 - 15 = 113)
+  %k80 = scalar.constant -2139062144 : i32  // 0x80808080
+  %sh = scalar.shrui %raw, %hsh : i32
+  %c4 = scalar.andi %sh, %k0f : i32
+  %c2x = scalar.shli %c4, %c1 : i32
+  %add = scalar.addi %c2x, %k71 : i32
+  %res = scalar.xori %add, %k80 : i32
+  func.return %res : i32
+}
+
+// ===========================================================================
+// RP_Q4_IQ3S (136 B / 256w) T=1 DP4A GEMV — Zero Interleave, Zero LUT, Zero LDS!
+// ===========================================================================
+kernel.def @gemv_rp_iq3s_dp4a() {
+  %u = index.constant 1 : index
+  %rows = config.get @r4.rows : index
+  %wg = config.get @r4.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %spw_m1 = index.sub %spw, %u : index
+  %rp = index.add %rows, %spw_m1 : index
+  %gx = index.div %rp, %spw : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%w_rp: buffer, %x_q8: buffer, %out_f32: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %blk_b = index.constant 136 : offset
+  %qs_off = index.constant 8 : offset
+  %c1_i = scalar.constant 1 : i32
+  %c15_i = scalar.constant 15 : i32
+  %z_i = scalar.constant 0 : i32
+  %z_v = vector.splati 0 : vector<4xi32>
+  %zero = scalar.constant 0.0 : f32
+
+  %rows = config.get @r4.rows : index
+  %bpr = config.get @r4.bpr : index
+  %wg = config.get @r4.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %bpi = index.div %sg, %c16 : index
+  %bx = kernel.workgroup.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %rbase = index.mul %bx, %spw : index
+  %row = index.add %rbase, %subg : index
+  %valid = index.cmp ult, %row, %rows : index
+
+  %ld2 = index.div %lane, %c2 : index
+  %sb = index.rem %ld2, %c8 : index
+  %half = index.rem %lane, %c2 : index
+  %lblk = index.div %lane, %c16 : index
+  %qs_idx = index.mul %sb, %c4 : index
+  %sb_sh_i = index.mul %sb, %c4 : index
+  %sb_sh = index.cast %sb_sh_i : index to i32
+  %hsh_i = index.mul %half, %c4 : index
+  %hsh = index.cast %hsh_i : index to i32
+
+  %w_na, %q_na, %o_na = buffer.assume.noalias %w_rp, %x_q8, %out_f32 : buffer, buffer, buffer
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%rows]xf32>
+  %rblk = index.mul %row, %bpr : index
+
+  %sum = scf.if %valid -> (f32) {
+    %acc = scf.for %bi = [%lblk to %bpr step %bpi](%a = %zero : f32) -> (f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      // Single 8-byte header load: [f32 d_super, u32 sc8]
+      %hv = buffer.view %w_na[%boff] : buffer -> view<2xi32>
+      %hdr = vector.load %hv[%c0] : view<2xi32> -> vector<2xi32>
+      %d_bits = vector.extract %hdr[0] : vector<2xi32> -> i32
+      %sc8 = vector.extract %hdr[1] : vector<2xi32> -> i32
+      %d_sup = scalar.bitcast %d_bits : i32 to f32
+      %sc_s = scalar.shrui %sc8, %sb_sh : i32
+      %sc_n = scalar.andi %sc_s, %c15_i : i32
+      %sc_2 = scalar.addi %sc_n, %sc_n : i32
+      %sc_o = scalar.addi %sc_2, %c1_i : i32
+      %sc_f = scalar.sitofp %sc_o : i32 to f32
+      %scale = scalar.mulf %d_sup, %sc_f : f32
+
+      // Single 16-byte coalesced load of qs[sb*16 .. sb*16+15] (zero interleave!)
+      %qsa = index.add %boff, %qs_off : offset
+      %qsv = buffer.view %w_na[%qsa] : buffer -> view<32xi32>
+      %raw4 = vector.load %qsv[%qs_idx] : view<32xi32> -> vector<4xi32>
+      %r0 = vector.extract %raw4[0] : vector<4xi32> -> i32
+      %r1 = vector.extract %raw4[1] : vector<4xi32> -> i32
+      %r2 = vector.extract %raw4[2] : vector<4xi32> -> i32
+      %r3 = vector.extract %raw4[3] : vector<4xi32> -> i32
+      %w0 = func.call @r4_swar_iq3s_4(%r0, %hsh) : (i32, i32) -> (i32)
+      %w1 = func.call @r4_swar_iq3s_4(%r1, %hsh) : (i32, i32) -> (i32)
+      %w2 = func.call @r4_swar_iq3s_4(%r2, %hsh) : (i32, i32) -> (i32)
+      %w3 = func.call @r4_swar_iq3s_4(%r3, %hsh) : (i32, i32) -> (i32)
+      %v0 = vector.splat %w0 : vector<4xi32>
+      %v1 = vector.insert %w1 into %v0[1] : i32, vector<4xi32>
+      %v2 = vector.insert %w2 into %v1[2] : i32, vector<4xi32>
+      %v3 = vector.insert %w3 into %v2[3] : i32, vector<4xi32>
+      %cc = vector.bitcast %v3 : vector<4xi32> to vector<16xi8>
+
+      %q8b = index.madd %bi, %c8, %sb : index
+      %qv, %qd = func.call @r4_load_q8_1_chunk16(%q_na, %q8b, %half) : (buffer, index, index) -> (vector<16xi8>, f32)
+      %part = vector.dot4i<s8s8> %cc, %qv, %z_v : vector<16xi8>, vector<16xi8>, vector<4xi32>
+      %idot = vector.reduce<addi> %part, %z_i : vector<4xi32>, i32
+      %fdot = scalar.sitofp %idot : i32 to f32
+      %scq = scalar.mulf<reassoc|contract> %scale, %qd : f32
+      %dt = scalar.mulf<reassoc|contract> %scq, %fdot : f32
+      %n = scalar.addf<reassoc|contract> %a, %dt : f32
+      scf.yield %n : f32
+    }
+    scf.yield %acc : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %dot = kernel.subgroup.reduce<addf> %sum : f32
+  %is0 = index.cmp eq, %lane, %c0 : index
+  %do_st = scalar.andi %valid, %is0 : i1
+  scf.if %do_st { view.store %dot, %ov[%row] : f32, view<[%rows]xf32> }
+  kernel.return
+}

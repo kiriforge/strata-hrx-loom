@@ -6,6 +6,9 @@
 #include "hrx_hal_runtime.h"
 #include "speculative_gate.hpp"
 #include "dense_transformer.hpp"
+#include "dflash_drafter.hpp"
+#include "suffix_drafter.hpp"
+#include "repack_r4.hpp"
 #include "ggml_quant_tables_all.h"
 
 #include <algorithm>
@@ -1286,8 +1289,26 @@ struct Engine {
   // Per-layer recurrent states
   hrx_hal_buffer_t* b_gdn_state[40] = {};      // [32, 128, 128] f32
   hrx_hal_buffer_t* b_gdn_conv_st[40] = {};    // [8192, 3] f32
-  hrx_hal_buffer_t* b_qsa_kcache[40] = {};     // [2048, 2, 256] f32
-  hrx_hal_buffer_t* b_qsa_vcache[40] = {};     // [2048, 2, 256] f32
+  hrx_hal_buffer_t* b_qsa_kcache[40] = {};     // [max_seq, 2, 256] (kv_type)
+  hrx_hal_buffer_t* b_qsa_vcache[40] = {};     // [max_seq, 2, 256] (kv_type)
+  strata::dt::KvType kv_type = strata::dt::KV_F32;
+  strata::dt::KvOffloadMode kv_offload_mode = strata::dt::KV_OFFLOAD_AUTO;
+  size_t qsa_kv_half_bytes = 0;
+  uint64_t qsa_kv_vram_bytes = 0;
+  uint64_t qsa_kv_gtt_bytes = 0;
+  int qsa_kv_layers_vram = 0;
+  int qsa_kv_layers_gtt = 0;
+
+  const char* qsa_kv_suf() const {
+    if (kv_type == strata::dt::KV_F16) return "_f16kv";
+    if (kv_type == strata::dt::KV_Q8_0) return "_q8kv";
+    return "";
+  }
+  const char* qsa_kv_suf_f32() const {
+    if (kv_type == strata::dt::KV_F16) return "_f16kv";
+    if (kv_type == strata::dt::KV_Q8_0) return "_q8kv";
+    return "_f32";
+  }
 
   std::unordered_map<hrx_hal_kernel_t*, std::string> kernel_sym;
   // Dispatch list storage (buffers arrays must stay alive)
@@ -1753,10 +1774,7 @@ struct Engine {
     b_out_id = alloc_buf(4, false);
 
     for (int l = 0; l < 40; ++l) {
-      if (l % 4 == 3) {
-        b_qsa_kcache[l] = alloc_buf((size_t)max_seq * 2 * 256 * 4, false);
-        b_qsa_vcache[l] = alloc_buf((size_t)max_seq * 2 * 256 * 4, false);
-      } else {
+      if (l % 4 != 3) {
         b_gdn_state[l] = alloc_buf((size_t)32 * 128 * 128 * 4, true);
         b_gdn_conv_st[l] = alloc_buf((size_t)8192 * 3 * 4, true);
       }
@@ -1765,8 +1783,9 @@ struct Engine {
 
   void reset_states() {
     zero_buf(b_ple_hist, 8192 * 9 * 4);
-    if (b_qsa_kcache_40) zero_buf(b_qsa_kcache_40, (size_t)max_seq * 2 * 256 * 4);
-    if (b_qsa_vcache_40) zero_buf(b_qsa_vcache_40, (size_t)max_seq * 2 * 256 * 4);
+    size_t kv_zbytes = (qsa_kv_half_bytes > 0) ? qsa_kv_half_bytes : ((size_t)max_seq * 2 * 256 * 4);
+    if (b_qsa_kcache_40) zero_buf(b_qsa_kcache_40, kv_zbytes);
+    if (b_qsa_vcache_40) zero_buf(b_qsa_vcache_40, kv_zbytes);
     for (int l = 0; l < 40; ++l) {
       if (l % 4 != 3) {
         zero_buf(b_gdn_state[l], (size_t)32 * 128 * 128 * 4);
@@ -1873,10 +1892,86 @@ struct Engine {
       loaded_bytes += ti.nbytes;
     }
 
-    // Pass 2: Place routed MoE experts per layer (VRAM -> GTT spill -> 8-expert DMA staging).
-    uint64_t mtp_kv_reserve = (load_mtp && use_mtp3) ? ((uint64_t)max_seq * 2ULL * 256ULL * 4ULL * 2ULL) : 0ULL;
-    uint64_t max_stg_gu = 0, max_stg_dn = 0;
+    // Pass 1.5: Allocate Full-Attention (QSA) KV caches (10 main layers + optional blk.40 MTP)
+    // BEFORE routed MoE experts so --kv-offload auto evicts KV to GTT before any MoE weights.
+    qsa_kv_half_bytes = (size_t)max_seq * 2ULL * strata::dt::kv_row_bytes(kv_type, 256);
+    std::vector<int> qsa_layers;
+    for (int l = 0; l < 40; ++l) {
+      if (l % 4 == 3) qsa_layers.push_back(l);
+    }
+    bool need_mtp_kv = (load_mtp && use_mtp3);
+    if (need_mtp_kv) qsa_layers.push_back(40);
+    uint64_t all_moe_bytes = 0;
     int max_l = load_mtp ? 41 : 40;
+    for (int l = 0; l < max_l; ++l) {
+      std::string pfx = "blk." + std::to_string(l) + ".";
+      auto ig = wmeta.find(pfx + "ffn_gate_exps.weight");
+      auto iu = wmeta.find(pfx + "ffn_up_exps.weight");
+      auto id = wmeta.find(pfx + "ffn_down_exps.weight");
+      if (ig != wmeta.end() && iu != wmeta.end() && id != wmeta.end()) {
+        all_moe_bytes += ig->second.nbytes + iu->second.nbytes + id->second.nbytes;
+      }
+    }
+    uint64_t total_kv_bytes = (uint64_t)qsa_layers.size() * (uint64_t)qsa_kv_half_bytes * 2ULL;
+    std::unordered_map<int, bool> qsa_to_gtt;
+    for (int ql : qsa_layers) qsa_to_gtt[ql] = (kv_offload_mode == strata::dt::KV_OFFLOAD_GTT);
+    if (kv_offload_mode == strata::dt::KV_OFFLOAD_AUTO && offload_policy != "none" && vram_budget_bytes > 0) {
+      uint64_t needed = (uint64_t)total_vram_bytes + all_moe_bytes + total_kv_bytes;
+      if (needed > vram_budget_bytes) {
+        uint64_t deficit = needed - vram_budget_bytes;
+        uint64_t saved = 0;
+        for (int i = (int)qsa_layers.size() - 1; i >= 0 && saved < deficit; --i) {
+          qsa_to_gtt[qsa_layers[(size_t)i]] = true;
+          saved += (uint64_t)qsa_kv_half_bytes * 2ULL;
+        }
+      }
+    }
+    qsa_kv_vram_bytes = 0;
+    qsa_kv_gtt_bytes = 0;
+    qsa_kv_layers_vram = 0;
+    qsa_kv_layers_gtt = 0;
+    for (int ql : qsa_layers) {
+      hrx_hal_buffer_t* bk = nullptr;
+      hrx_hal_buffer_t* bv = nullptr;
+      bool placed_gtt = false;
+      if (qsa_to_gtt[ql]) {
+        bk = alloc_gtt_try(qsa_kv_half_bytes);
+        bv = bk ? alloc_gtt_try(qsa_kv_half_bytes) : nullptr;
+        if (bk && bv) {
+          placed_gtt = true;
+        } else {
+          drop_buf(bk, qsa_kv_half_bytes, false);
+          drop_buf(bv, qsa_kv_half_bytes, false);
+        }
+      }
+      if (!bk || !bv) {
+        bk = alloc_buf(qsa_kv_half_bytes, ql == 40);
+        bv = alloc_buf(qsa_kv_half_bytes, ql == 40);
+      }
+      if (ql == 40) {
+        b_qsa_kcache_40 = bk;
+        b_qsa_vcache_40 = bv;
+      } else {
+        b_qsa_kcache[ql] = bk;
+        b_qsa_vcache[ql] = bv;
+      }
+      if (placed_gtt) {
+        qsa_kv_gtt_bytes += (uint64_t)qsa_kv_half_bytes * 2ULL;
+        qsa_kv_layers_gtt++;
+      } else {
+        qsa_kv_vram_bytes += (uint64_t)qsa_kv_half_bytes * 2ULL;
+        qsa_kv_layers_vram++;
+      }
+    }
+    std::printf("[KV-Q4] type=%s offload=%s max_seq=%d vram_mib=%.1f gtt_mib=%.1f (vram_layers=%d gtt_layers=%d)\n",
+                strata::dt::kv_type_name(kv_type), strata::dt::kv_offload_name(kv_offload_mode), max_seq,
+                qsa_kv_vram_bytes / (1024.0 * 1024.0), qsa_kv_gtt_bytes / (1024.0 * 1024.0),
+                qsa_kv_layers_vram, qsa_kv_layers_gtt);
+
+    // Pass 2: Place routed MoE experts per layer (VRAM -> GTT spill -> 8-expert DMA staging).
+    // Note: blk.40 MTP KV is already allocated (VRAM or GTT) in Pass 1.5, so no double-reserve needed.
+    uint64_t mtp_kv_reserve = 0ULL;
+    uint64_t max_stg_gu = 0, max_stg_dn = 0;
     for (int l = 0; l < max_l; ++l) {
       std::string pfx = "blk." + std::to_string(l) + ".";
       auto ig = wmeta.find(pfx + "ffn_gate_exps.weight");
@@ -2056,17 +2151,17 @@ struct Engine {
         emit_dense_gemv(list, pfx + "attn_q.weight", b_mixed, b_q_full, b_q8_mixed, true);
         emit_dense_gemv(list, pfx + "attn_k.weight", b_mixed, b_k_raw, b_q8_mixed, true);
         emit_dense_gemv(list, pfx + "attn_v.weight", b_mixed, b_v_raw, b_q8_mixed, true);
-        auto* k_qsa_prep = get_kernel("qwen4_layer_ops.loom", "", "qsa_prep_rope_kv_f32");
+        auto* k_qsa_prep = get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32());
         push(list, k_qsa_prep, {b_q_full, b_k_raw, b_v_raw,
                                 weights.at(pfx + "attn_q_norm.weight"),
                                 weights.at(pfx + "attn_k_norm.weight"),
                                 b_cos_sin, b_pos, b_q_rot, b_qsa_kcache[l], b_qsa_vcache[l]});
         if (use_fuse_v2) {
-          auto* k_qsa_attn_q8 = get_kernel("qwen4_layer_ops_fast.loom", "", "qsa_decode_attn_gate_q8_1_f32");
+          auto* k_qsa_attn_q8 = get_kernel("qwen4_layer_ops_fast.loom", "", std::string("qsa_decode_attn_gate_q8_1") + qsa_kv_suf_f32());
           push(list, k_qsa_attn_q8, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y, b_q8_4096});
           emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, true);
         } else {
-          auto* k_qsa_attn = get_kernel("qwen4_layer_ops.loom", "", "qsa_decode_attn_gate_f32");
+          auto* k_qsa_attn = get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32());
           push(list, k_qsa_attn, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y});
           emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, false);
         }
@@ -2202,12 +2297,12 @@ struct Engine {
       emit_dense_gemv(list, pfx + "attn_q.weight", b_mixed, b_q_full, b_q8_mixed);
       emit_dense_gemv(list, pfx + "attn_k.weight", b_mixed, b_k_raw);
       emit_dense_gemv(list, pfx + "attn_v.weight", b_mixed, b_v_raw);
-      auto* k_qsa_prep = get_kernel("qwen4_layer_ops.loom", "", "qsa_prep_rope_kv_f32");
+      auto* k_qsa_prep = get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32());
       push(list, k_qsa_prep, {b_q_full, b_k_raw, b_v_raw,
                               weights.at(pfx + "attn_q_norm.weight"),
                               weights.at(pfx + "attn_k_norm.weight"),
                               b_cos_sin, b_pos, b_q_rot, b_qsa_kcache[l], b_qsa_vcache[l]});
-      auto* k_qsa_attn = get_kernel("qwen4_layer_ops.loom", "", "qsa_decode_attn_gate_f32");
+      auto* k_qsa_attn = get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32());
       push(list, k_qsa_attn, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y});
       emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096);
     } else {
@@ -2390,8 +2485,8 @@ struct Engine {
       if (sym == "gdn_delta_tile4_f32" || sym == "gdn_delta_tile8_reg_f32") return {it.bufs[0], it.bufs[5]};
       if (sym == "gdn_out_norm_gate_f32") return {it.bufs[2]};
       if (sym == "gdn_out_norm_gate_q8_1_f32") return {it.bufs[2], it.bufs[3]};
-      if (sym == "qsa_prep_rope_kv_f32") return {it.bufs[7], it.bufs[8], it.bufs[9]};
-      if (sym == "qsa_decode_attn_gate_q8_1_f32") return {it.bufs[5], it.bufs[6]};
+      if (sym.rfind("qsa_prep_rope_kv", 0) == 0) return {it.bufs[7], it.bufs[8], it.bufs[9]};
+      if (sym.rfind("qsa_decode_attn_gate_q8_1", 0) == 0) return {it.bufs[5], it.bufs[6]};
       if (sym == "router_topk8_shexp_f32" || sym == "router_topk8_shexp_warp_f32") return {it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym == "argmax_stage1_f32") return {it.bufs[1], it.bufs[2]};
       if (sym == "hc_write_f32") return {it.bufs[0]};
@@ -2466,8 +2561,8 @@ struct Engine {
     b_draft_id = alloc_buf(4, false);
     b_emb_1 = alloc_buf(2048 * 4, false);
     b_R_mtp_h = alloc_buf(8192 * 4, true);
-    b_qsa_kcache_40 = alloc_buf((size_t)max_seq * 2 * 256 * 4, true);
-    b_qsa_vcache_40 = alloc_buf((size_t)max_seq * 2 * 256 * 4, true);
+    if (!b_qsa_kcache_40) b_qsa_kcache_40 = alloc_buf((qsa_kv_half_bytes > 0) ? qsa_kv_half_bytes : (size_t)max_seq * 2 * 256 * 4, true);
+    if (!b_qsa_vcache_40) b_qsa_vcache_40 = alloc_buf((qsa_kv_half_bytes > 0) ? qsa_kv_half_bytes : (size_t)max_seq * 2 * 256 * 4, true);
     b_R_t4 = alloc_buf(4 * 8192 * 4, true);
     b_xn_t4 = alloc_buf(4 * 8192 * 4, false);
     b_hc_v_t4 = alloc_buf(4 * 260 * 4, false);
@@ -2662,8 +2757,8 @@ struct Engine {
     auto* k_gdn_cl2_v = get_kernel("qwen4_layer_ops_t4.loom", "", "fused_gdn_conv_l2norm_verify_t4");
     auto* k_gdn_dv_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "gdn_delta_verify_t4_f32");
     auto* k_gdn_on_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "gdn_out_norm_gate_q8_1_t4");
-    auto* k_qsa_prep_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "qsa_prep_rope_kv_t4");
-    auto* k_qsa_attn_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "qsa_decode_attn_gate_q8_1_t4");
+    auto* k_qsa_prep_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", std::string("qsa_prep_rope_kv_t4") + qsa_kv_suf());
+    auto* k_qsa_attn_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", std::string("qsa_decode_attn_gate_q8_1_t4") + qsa_kv_suf());
     auto* k_swiglu512_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "swiglu_t4_512");
     auto* k_scale2048_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "scale_vec2048_t4");
     auto* k_copy_r = get_kernel("qwen4_layer_ops_t4.loom", "", "copy_R_f32");
@@ -2825,10 +2920,10 @@ struct Engine {
     emit_dense_gemv(draft_items, p40 + "attn_q.weight", b_mixed, b_q_full, b_q8_mixed, false);
     emit_dense_gemv(draft_items, p40 + "attn_k.weight", b_mixed, b_k_raw, b_q8_mixed, true);
     emit_dense_gemv(draft_items, p40 + "attn_v.weight", b_mixed, b_v_raw, b_q8_mixed, true);
-    push(draft_items, get_kernel("qwen4_layer_ops.loom", "", "qsa_prep_rope_kv_f32"),
+    push(draft_items, get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32()),
          {b_q_full, b_k_raw, b_v_raw, weights.at(p40 + "attn_q_norm.weight"), weights.at(p40 + "attn_k_norm.weight"),
           b_cos_sin, b_pos, b_q_rot, b_qsa_kcache_40, b_qsa_vcache_40});
-    push(draft_items, get_kernel("qwen4_layer_ops.loom", "", "qsa_decode_attn_gate_f32"),
+    push(draft_items, get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32()),
          {b_q_rot, b_q_full, b_qsa_kcache_40, b_qsa_vcache_40, b_pos, b_qsa_y});
     emit_dense_gemv(draft_items, p40 + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, false);
     push(draft_items, k_hcw, {b_R, b_block_out, b_hc_inj});
@@ -3190,8 +3285,8 @@ struct Engine {
       if (sym == "pq_gdn_qk_l2norm") return {it.bufs[0]};
       if (sym == "pq_gdn_chunk_scan" || sym == "wmma_gdn_chunk_scan_gfx12") return {it.bufs[0], it.bufs[5]};
       if (sym == "pq_gdn_out_norm_gate_q8_1") return {it.bufs[2], it.bufs[3]};
-      if (sym == "pq_qsa_prep_rope_kv") return {it.bufs[6], it.bufs[7], it.bufs[8]};
-      if (sym == "pq_qsa_prefill_causal_q8_1") return {it.bufs[4], it.bufs[5]};
+      if (sym.rfind("pq_qsa_prep_rope_kv", 0) == 0) return {it.bufs[6], it.bufs[7], it.bufs[8]};
+      if (sym.rfind("pq_qsa_prefill_causal_q8_1", 0) == 0) return {it.bufs[4], it.bufs[5]};
       if (sym == "pq_router_topk8_shexp") return {it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym == "pq_moe_group_tokens") return {it.bufs[2], it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym == "pq_moe_group_hist") return {it.bufs[1]};
@@ -3201,7 +3296,7 @@ struct Engine {
       if (sym == "pq_shared_down_q8_f32_direct_batch") return {it.bufs[2]};
       if (sym == "pq_f32_to_f16_batch" || sym == "wmma_f32_to_f16_batch") return {it.bufs[1]};
       if (sym == "pq_gdn_out_norm_gate_f16") return {it.bufs[2], it.bufs[3]};
-      if (sym == "pq_qsa_prefill_causal_f16" || sym == "wmma_fa2_qsa_causal_f16") return {it.bufs[4]};
+      if (sym.rfind("pq_qsa_prefill_causal_f16", 0) == 0 || sym == "wmma_fa2_qsa_causal_f16") return {it.bufs[4]};
       if (sym == "pq_hc_rmsnorm_f16") return {it.bufs[2], it.bufs[3]};
       if (sym == "pq_fused_hc_write_rmsnorm_f16") return {it.bufs[0], it.bufs[4], it.bufs[5]};
       if (sym == "pq_hc_down_silu_split_f16") return {it.bufs[1], it.bufs[2]};
@@ -3213,7 +3308,7 @@ struct Engine {
       }
       if (sym == "pq_mtp_eh_norm_per_hc") return {it.bufs[5], it.bufs[6]};
       if (sym == "pq_mtp_eh_proj_per_hc_q4_k") return {it.bufs[3]};
-      if (sym == "pq_qsa_kv_only_rope_write") return {it.bufs[4], it.bufs[5]};
+      if (sym.rfind("pq_qsa_kv_only_rope_write", 0) == 0) return {it.bufs[4], it.bufs[5]};
       if (sym == "pq_moe_reduce_add_shared") return {it.bufs[5]};
       if (sym == "pq_moe_add_shared") return {it.bufs[0]};
       if (sym == "pf_quantize_f32_to_q8_1_batch") return {it.bufs[1]};
@@ -3344,11 +3439,11 @@ struct Engine {
     auto* k_gdn_scan = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_chunk_scan");
     auto* k_gdn_on_q8 = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_out_norm_gate_q8_1");
     auto* k_gdn_on_f16 = use_pf_wmma ? get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_out_norm_gate_f16") : nullptr;
-    auto* k_qsa_prep = get_kernel("prefill_qwen4_ops.loom", pq, "pq_qsa_prep_rope_kv");
-    auto* k_qsa_attn = get_kernel("prefill_qwen4_ops.loom", pq, "pq_qsa_prefill_causal_q8_1");
+    auto* k_qsa_prep = get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_prep_rope_kv") + qsa_kv_suf());
+    auto* k_qsa_attn = get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_prefill_causal_q8_1") + qsa_kv_suf());
     hrx_hal_kernel_t* k_qsa_attn_f16 = nullptr;
     if (use_pf_wmma) {
-      if (hrx_hal_runtime_is_gfx12(rt) != 0) {
+      if (kv_type == strata::dt::KV_F32 && hrx_hal_runtime_is_gfx12(rt) != 0) {
         std::ostringstream wa_qsa;
         wa_qsa << "config.def @wa.n_head = 16 : index\n"
                << "config.def @wa.n_kv = 2 : index\n"
@@ -3357,7 +3452,7 @@ struct Engine {
                << "config.def @wa.max_m = " << pf_max_m << " : index\n";
         k_qsa_attn_f16 = get_kernel("prefill_wmma_attn_gfx12.loom", wa_qsa.str(), "wmma_fa2_qsa_causal_f16");
       } else {
-        k_qsa_attn_f16 = get_kernel("prefill_qwen4_ops.loom", pq, "pq_qsa_prefill_causal_f16");
+        k_qsa_attn_f16 = get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_prefill_causal_f16") + qsa_kv_suf());
       }
     }
     auto* k_f2h_2048 = use_pf_wmma ? get_kernel("prefill_qwen4_ops.loom", pq_f2048, "pq_f32_to_f16_batch") : nullptr;
@@ -3545,7 +3640,7 @@ struct Engine {
       }
       emit_pf_q4_gemm(pf_mtp_kv_items, p40 + "attn_k.weight", pf_mixed, pf_k_raw, pf_q8_mixed, true, pf_mixed_f16, use_pf_wmma);
       emit_pf_q4_gemm(pf_mtp_kv_items, p40 + "attn_v.weight", pf_mixed, pf_v_raw, pf_q8_mixed, true, pf_mixed_f16, use_pf_wmma);
-      push(pf_mtp_kv_items, get_kernel("prefill_qwen4_ops.loom", pq, "pq_qsa_kv_only_rope_write"),
+      push(pf_mtp_kv_items, get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_kv_only_rope_write") + qsa_kv_suf()),
            {pf_k_raw, pf_v_raw, weights.at(p40 + "attn_k_norm.weight"), b_cos_sin,
             b_qsa_kcache_40, b_qsa_vcache_40, pf_meta});
       push(pf_mtp_kv_items, get_kernel("prefill_qwen4_ops.loom", pq, "pq_extract_last_R"),
@@ -4259,12 +4354,18 @@ static uint64_t resolve_vram_budget_bytes(hrx_hal_runtime_t* rt, int budget_mb, 
   uint64_t tot = 0, avail = 0;
   char err[256] = {};
   if (hrx_hal_query_vram_info(rt, &tot, &avail, err, sizeof(err)) == 0 && avail > 0) {
-    constexpr uint64_t kMargin = 1536ULL * 1024ULL * 1024ULL;
+    // Round 10c: tighten default margin on >=12 GiB GPUs (768 MiB vs 1536 MiB) to reduce GTT offload.
+    uint64_t margin_mb = (avail >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 768ULL : 1024ULL;
+    if (const char* em = std::getenv("STRATA_HRX_VRAM_MARGIN_MB")) {
+      int v = std::atoi(em);
+      if (v >= 256 && v <= 8192) margin_mb = (uint64_t)v;
+    }
+    const uint64_t kMargin = margin_mb * 1024ULL * 1024ULL;
     uint64_t b = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
     if (log_fp) {
-      std::fprintf(log_fp, "[VRAM] HAL observed total=%.3f GiB, avail=%.3f GiB -> auto budget=%.3f GiB\n",
+      std::fprintf(log_fp, "[VRAM] HAL observed total=%.3f GiB, avail=%.3f GiB (margin=%llu MiB) -> auto budget=%.3f GiB\n",
                    tot / (1024.0 * 1024.0 * 1024.0), avail / (1024.0 * 1024.0 * 1024.0),
-                   b / (1024.0 * 1024.0 * 1024.0));
+                   (unsigned long long)margin_mb, b / (1024.0 * 1024.0 * 1024.0));
     }
     return b;
   }
@@ -4326,7 +4427,15 @@ static int run_dense_transformer(GgufFile& model,
                                  float top_p,
                                  int top_k,
                                  int64_t seed,
-                                 const std::string& json_out) {
+                                 const std::string& json_out,
+                                 const std::string& kv_type_str,
+                                 const std::string& kv_offload_str,
+                                 const std::string& dflash_path,
+                                 int dflash_block,
+                                 const std::string& suffix_mode,
+                                 const std::string& iq_repack_mode,
+                                 int prefix_slots,
+                                 const std::string& prefix_cache_dir) {
   hrx_hal_runtime_t* rt = nullptr;
   char err[512] = {};
   if (hrx_hal_runtime_create(device_uri.c_str(), &rt, err, sizeof(err)) != 0) {
@@ -4377,6 +4486,26 @@ static int run_dense_transformer(GgufFile& model,
     dmeta[kv.first] = {kv.second.name, kv.second.dims, kv.second.type, kv.second.offset, kv.second.nbytes};
   }
   uint64_t budget_bytes = resolve_vram_budget_bytes(rt, vram_budget_mb, log_fp);
+  // Reserve exact headroom for DFlash-2 drafter (weights + KV + 96 MiB scratch) when auto-sizing target VRAM
+  const bool want_dflash = !dflash_path.empty();
+  if (want_dflash && vram_budget_mb == 0) {
+    strata::dt::KvType est_kvt = strata::dt::KV_F32;
+    if (!kv_type_str.empty()) strata::dt::parse_kv_type(kv_type_str, est_kvt);
+    uint64_t df_reserve = strata::dflash::estimate_dflash_vram_bytes(dflash_path, est_kvt, dflash_block, (uint64_t)dc.max_seq);
+    const bool is_dynamic = (df_reserve > 0ULL);
+    if (!is_dynamic) df_reserve = 1850ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMinTargetBudget = 1024ULL * 1024ULL * 1024ULL;
+    uint64_t adj = (budget_bytes > df_reserve + kMinTargetBudget)
+                       ? (budget_bytes - df_reserve)
+                       : budget_bytes;
+    if (log_fp) {
+      std::fprintf(log_fp, "[DFLASH2] reserving %.2f GiB VRAM for drafter (%s, target budget %.3f -> %.3f GiB)\n",
+                   df_reserve / (1024.0 * 1024.0 * 1024.0), is_dynamic ? "dynamic" : "fallback",
+                   budget_bytes / (1024.0 * 1024.0 * 1024.0),
+                   adj / (1024.0 * 1024.0 * 1024.0));
+    }
+    budget_bytes = adj;
+  }
 
   std::fprintf(log_fp,
                "[DT] arch=%s, n_layer=%u, n_embd=%u, n_ff=%u, n_head=%u, n_kv=%u, head_dim=%u, vocab=%u, "
@@ -4390,6 +4519,29 @@ static int run_dense_transformer(GgufFile& model,
   int rc = 0;
   {
     strata::dt::DenseTransformerEngine eng;
+    if (!kv_type_str.empty()) {
+      strata::dt::KvType kvt = strata::dt::KV_F32;
+      if (!strata::dt::parse_kv_type(kv_type_str, kvt)) {
+        std::fprintf(stderr, "FATAL [DT] invalid --kv-type '%s' (expected f32|f16|q8_0)\n", kv_type_str.c_str());
+        hrx_hal_runtime_destroy(rt);
+        return 1;
+      }
+      eng.kv_type = kvt;
+    }
+    if (!kv_offload_str.empty()) {
+      strata::dt::KvOffloadMode kvm = strata::dt::KV_OFFLOAD_AUTO;
+      if (!strata::dt::parse_kv_offload_mode(kv_offload_str, kvm)) {
+        std::fprintf(stderr, "FATAL [DT] invalid --kv-offload '%s' (expected auto|vram|gtt)\n", kv_offload_str.c_str());
+        hrx_hal_runtime_destroy(rt);
+        return 1;
+      }
+      eng.kv_offload_mode = kvm;
+    }
+    eng.kv_chunk_hint = (prefill_chunk_req > 0) ? prefill_chunk_req : 512;
+    bool may_use_wmma = (prefill_wmma_mode != "off") && (hrx_hal_runtime_is_gfx12(rt) != 0);
+    if (eng.kv_type == strata::dt::KV_F32 && !may_use_wmma) {
+      eng.kv_allow_swa_ring = false;
+    }
     try {
       eng.init(rt, kernel_dir, dc, dmeta, model.fp, model.file_size, model.data_offset, budget_bytes, offload_policy, log_fp);
     } catch (const std::exception& ex) {
@@ -4403,18 +4555,52 @@ static int run_dense_transformer(GgufFile& model,
     eng.use_pf_wmma = resolve_use_pf_wmma(rt, prefill_wmma_mode, log_fp);
     int def_dt_chunk = (eng.use_pf_wmma && !is_dt_offloaded) ? 512 : 128;
     eng.prefill_chunk = strata::dt::resolve_prefill_chunk(rt, prefill_chunk_req, def_dt_chunk, is_dt_offloaded);
-    if (prefill_wmma_mode == "auto" && eng.use_pf_wmma && dt_offloaded >= 8 && eng.prefill_chunk <= 64) {
+    bool keep_wmma_for_dflash = (want_dflash && bench_pp == 0 && hrx_hal_runtime_is_gfx12(rt) != 0);
+    if (!keep_wmma_for_dflash &&
+        prefill_wmma_mode == "auto" && eng.use_pf_wmma && dt_offloaded >= 8 && eng.prefill_chunk <= 64) {
       if (log_fp) {
         std::fprintf(log_fp,
                      "[PREFILL] GTT/staging offload %d layers (>=8) with chunk=%d (<=64); selecting DP4A batch over WMMA for higher throughput.\n",
                      dt_offloaded, eng.prefill_chunk);
       }
       eng.use_pf_wmma = false;
+    } else if (keep_wmma_for_dflash && eng.use_pf_wmma && dt_offloaded >= 8 && log_fp) {
+      std::fprintf(log_fp,
+                   "[DFLASH2] keeping gfx12 WMMA prefill ON despite %d offloaded layers (chunk=%d) to amortize GTT reads across M=16 verify.\n",
+                   dt_offloaded, eng.prefill_chunk);
+    }
+    if (eng.kv_type == strata::dt::KV_F32 && !eng.use_pf_wmma && eng.kv_swa_ring_cap > 0) {
+      std::fprintf(stderr,
+                   "FATAL [DT] --kv-type f32 with DP4A (non-WMMA) prefill does not support SWA ring buffer. "
+                   "Use --kv-type f16 (default) or --kv-type q8_0 or --prefill-wmma on.\n");
+      hrx_hal_runtime_destroy(rt);
+      return 1;
     }
     eng.profile_pf = profile_pf;
     eng.profile_pf_ops = profile_pf_ops;
     std::fprintf(log_fp, "[DT] prefill_chunk=%d (requested=%d, wmma=%s, profile_pf=%d)\n",
                  eng.prefill_chunk, prefill_chunk_req, eng.use_pf_wmma ? "ON" : "OFF", profile_pf ? 1 : 0);
+
+    // Optional DFlash-2 block-diffusion speculative drafter
+    std::unique_ptr<strata::dflash::DFlashDrafter> drafter;
+    bool dflash_active = false;
+    if (want_dflash && bench_pp == 0) {
+      if (!eng.use_pf_wmma || hrx_hal_runtime_is_gfx12(rt) == 0) {
+        std::fprintf(stderr, "[WARN] [DFLASH2] requires gfx12 WMMA prefill; falling back to standard decode.\n");
+      } else {
+        drafter = std::make_unique<strata::dflash::DFlashDrafter>();
+        if (!drafter->load(rt, kernel_dir, dflash_path, dc, eng.kv_type, dflash_block, (uint64_t)dc.max_seq, log_fp)) {
+          hrx_hal_runtime_destroy(rt);
+          return 1;
+        }
+        eng.enable_dflash_hooks(drafter->cfg.target_layers, (int)drafter->cfg.block_size, log_fp);
+        drafter->ensure_graphs(eng, log_fp);
+        dflash_active = true;
+      }
+    }
+    // Repack IQ3_S tensors in-place into RP_Q4_IQ3S (136 B) using post-DFlash spare VRAM,
+    // strictly before build_graphs() so decode/verify/prefill all see the repacked buffers.
+    eng.repack_iq_to_r4(iq_repack_mode, model.fp, model.data_offset, log_fp);
     eng.build_graphs(log_fp);
 
     auto decode_piece = [&](int32_t tok) -> std::string {
@@ -4513,6 +4699,25 @@ static int run_dense_transformer(GgufFile& model,
       std::vector<int32_t> cache_tokens;
       std::string cache_text;
       bool cache_valid = false;
+      int active_gpu_slot = -1;
+      const bool use_multi_prefix = (prefix_slots >= 2) || !prefix_cache_dir.empty();
+      strata::cache::KvPrefixCache kv_cache;
+      if (use_multi_prefix) {
+        strata::cache::PrefixFingerprint env_fp{};
+        strata::cache::init_fingerprint_magic(env_fp);
+        std::error_code fsec;
+        uint64_t msz = std::filesystem::file_size(std::filesystem::path(model_path), fsec);
+        env_fp.model_size_bytes = fsec ? 0ULL : msz;
+        env_fp.model_name_hash = strata::cache::fnv64_str(std::filesystem::path(model_path).filename().string());
+        env_fp.arch_hash = strata::cache::fnv64_str(dc.arch);
+        env_fp.n_layer = dc.n_layer;
+        env_fp.n_kv = dc.n_head_kv;
+        env_fp.head_dim = dc.head_dim;
+        env_fp.kv_type = (uint32_t)eng.kv_type;
+        env_fp.max_seq = (uint32_t)dc.max_seq;
+        env_fp.layer_caps_hash = eng.compute_layer_caps_hash();
+        kv_cache.configure(prefix_slots, prefix_cache_dir, env_fp);
+      }
       constexpr size_t kMaxLineBytes = 16ULL * 1024 * 1024;
       std::string line;
       auto read_line = [&](std::string& dst, bool& too_long) -> bool {
@@ -4602,21 +4807,75 @@ static int run_dense_transformer(GgufFile& model,
           rng.seed(s);
         }
 
-        bool cache_hit = cache_valid && !cache_tokens.empty() &&
-                         pids.size() > cache_tokens.size() &&
-                         (reused_raw || std::equal(cache_tokens.begin(), cache_tokens.end(), pids.begin()));
-        size_t prefix_cached = cache_hit ? cache_tokens.size() : 0;
+        constexpr size_t kMinLcpTokens = 16;
+        bool gpu_exact_hit = cache_valid && !cache_tokens.empty() &&
+                             pids.size() > cache_tokens.size() &&
+                             (reused_raw || std::equal(cache_tokens.begin(), cache_tokens.end(), pids.begin()));
+        bool cache_hit = gpu_exact_hit;
+        size_t prefix_cached = gpu_exact_hit ? cache_tokens.size() : 0;
+        int prefix_slot = gpu_exact_hit ? active_gpu_slot : -1;
+        int prefix_disk_hit = 0;
+
+        // Check in-place GPU KV LCP rollback when no SWA ring wrap-around has occurred.
+        size_t gpu_lcp = 0;
+        if (!gpu_exact_hit && !dflash_active && cache_valid && !cache_tokens.empty() &&
+            pids.size() >= 2 && cache_tokens.size() <= (size_t)eng.min_layer_kv_cap()) {
+          size_t cand_lcp = std::min(strata::cache::longest_common_prefix_len(cache_tokens, pids),
+                                     pids.size() - 1);
+          if (cand_lcp >= kMinLcpTokens) {
+            gpu_lcp = cand_lcp;
+          }
+        }
+
+        if (!gpu_exact_hit && use_multi_prefix && !dflash_active) {
+          int slot_idx = -1;
+          size_t lcp_len = 0;
+          bool disk_hit = false;
+          // Only overwrite resident GPU KV if a RAM/disk slot provides a strictly longer LCP.
+          const size_t min_needed = std::max(kMinLcpTokens, gpu_lcp + 1);
+          const auto* hit = kv_cache.find_longest_common_prefix(pids, slot_idx, lcp_len, disk_hit, min_needed);
+          if (hit && eng.import_kv_prefix_partial(hit->kv_blob,
+                                                  (uint32_t)hit->token_ids.size(),
+                                                  (uint32_t)lcp_len)) {
+            cache_tokens.assign(hit->token_ids.begin(), hit->token_ids.begin() + (std::ptrdiff_t)lcp_len);
+            cache_text = (lcp_len == hit->token_ids.size()) ? hit->raw_text : std::string();
+            cache_valid = true;
+            cache_hit = true;
+            prefix_cached = lcp_len;
+            prefix_slot = slot_idx;
+            active_gpu_slot = slot_idx;
+            prefix_disk_hit = disk_hit ? 1 : 0;
+          }
+        }
+        if (!cache_hit && gpu_lcp >= kMinLcpTokens) {
+          // Reuse resident GPU KV prefix [0, gpu_lcp) in place with zero H2D transfer.
+          cache_tokens.resize(gpu_lcp);
+          cache_text.clear();
+          cache_valid = true;
+          cache_hit = true;
+          prefix_cached = gpu_lcp;
+          prefix_slot = active_gpu_slot;
+          prefix_disk_hit = 0;
+        }
         if (!cache_hit) {
           eng.reset_states();
           cache_tokens.clear();
           cache_text.clear();
           cache_valid = false;
+          active_gpu_slot = -1;
         }
 
         int32_t next_tok = 0;
         double t0 = now_ms();
         size_t rem_pp = pids.size() - prefix_cached;
-        if (rem_pp >= 2 && eng.prefill_chunk > 1) {
+        bool use_df_req = (dflash_active && req_temp <= 0.0f);
+        if (use_df_req) {
+          auto df_cb = [&](hrx_hal_buffer_t*, int ch, int32_t sp) {
+            drafter->inject_context_pf(ch, sp, nullptr);
+          };
+          next_tok = eng.prefill_tokens(pids.data() + prefix_cached, rem_pp, (int32_t)prefix_cached, nullptr, log_fp, df_cb);
+          for (size_t i = prefix_cached; i < pids.size(); ++i) cache_tokens.push_back(pids[i]);
+        } else if (rem_pp >= 2 && eng.prefill_chunk > 1) {
           next_tok = eng.prefill_tokens(pids.data() + prefix_cached, rem_pp, (int32_t)prefix_cached, nullptr, log_fp);
           for (size_t i = prefix_cached; i < pids.size(); ++i) cache_tokens.push_back(pids[i]);
         } else {
@@ -4628,44 +4887,179 @@ static int run_dense_transformer(GgufFile& model,
         if (req_temp > 0.0f) next_tok = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
         cache_text = rp;
         cache_valid = true;
+        if (use_multi_prefix && !dflash_active && rem_pp >= 1 && !cache_tokens.empty()) {
+          std::vector<uint8_t> pf_blob;
+          if (eng.export_kv_prefix(pf_blob, (uint32_t)cache_tokens.size())) {
+            bool persist = (!prefix_cache_dir.empty() && (prefix_cached == 0 || rem_pp >= 16));
+            int stored_slot = kv_cache.store_slot(cache_tokens, rp, std::move(pf_blob), persist);
+            if (stored_slot >= 0) active_gpu_slot = stored_slot;
+          }
+        }
         double ttft_ms = now_ms() - t0;
 
         std::string accum;
         bool hit_stop = false, hit_custom_stop = false;
         int emitted = 0;
+        int df_rounds = 0, df_total_acc = 0, df_total_drafted = 0, df_suffix_hits = 0;
         double td0 = now_ms();
         int32_t ct = next_tok;
         int32_t cp = (int32_t)pids.size();
-        for (int s = 0; s < avail_max; ++s) {
-          if (model.is_stop_token(ct)) { hit_stop = true; break; }
-          std::string piece = decode_piece(ct);
+        const bool use_df_suffix = (suffix_mode == "1") || (suffix_mode == "auto" && use_df_req);
+        strata::dflash::SuffixDrafter df_suffix;
+        if (use_df_suffix) {
+          df_suffix.reset(cache_tokens, next_tok);
+        }
+        auto emit_one = [&](int32_t tok) -> bool {
+          if (model.is_stop_token(tok)) { hit_stop = true; return false; }
+          std::string piece = decode_piece(tok);
           accum += piece;
           for (const auto& st : stops) {
             if (!st.empty() && accum.size() >= st.size() &&
                 accum.compare(accum.size() - st.size(), st.size(), st) == 0) {
-              hit_stop = true; hit_custom_stop = true; break;
+              hit_stop = true; hit_custom_stop = true; return false;
             }
           }
-          if (hit_stop) break;
           emitted++;
-          std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
-                       ct, json_escape(piece).c_str());
-          std::fflush(json_fp);
-          if (s + 1 == avail_max) break;
-          int32_t fed = ct;
-          ct = eng.forward_token(fed, cp++, nullptr);
-          cache_tokens.push_back(fed);
           cache_text += piece;
-          if (req_temp > 0.0f) ct = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
+          std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
+                       tok, json_escape(piece).c_str());
+          std::fflush(json_fp);
+          return true;
+        };
+        if (use_df_req) {
+          std::vector<int32_t> draft_toks, verify_toks, verify_preds;
+          while (emitted < avail_max && !hit_stop) {
+            if (!emit_one(ct)) break;
+            int rem = avail_max - emitted;
+            if (rem <= 0 || cp + 1 >= dc.max_seq - 4) break;
+            int B = (int)drafter->cfg.block_size;
+            int max_v = std::min(B, (dc.max_seq - 4) - cp);
+            max_v = std::min(max_v, rem + 1);
+            if (max_v <= 1) {
+              drafter->flush_pending_inject(nullptr);
+              int32_t fed = ct;
+              ct = eng.forward_token(fed, cp++, nullptr);
+              cache_tokens.push_back(fed);
+              break;
+            }
+            strata::dflash::SuffixProposal sprop;
+            bool used_suffix = false;
+            if (use_df_suffix) {
+              sprop = df_suffix.peek(ct, max_v);
+              if (sprop.has_draft()) {
+                draft_toks.assign(sprop.ids.begin() + 1, sprop.ids.end());
+                used_suffix = true;
+                df_suffix_hits++;
+              }
+            }
+            int n_draft = 0;
+            int32_t bonus_tok = 0;
+            int n_acc = 0;
+            std::vector<int32_t> acc_nodes, acc_toks;
+            if (eng.is_verify_tree_enabled()) {
+              strata::dflash::DFlashTree tree;
+              if (!used_suffix) {
+                drafter->draft_tree_block(ct, cp, max_v, max_v - 1, eng, tree, nullptr);
+              } else {
+                drafter->flush_pending_inject(nullptr);
+                int nd = std::min<int>((int)draft_toks.size(), max_v - 1);
+                strata::dflash::make_dflash_chain_tree(ct, draft_toks.data(), nd, tree);
+              }
+              n_draft = std::max(0, tree.count - 1);
+              eng.verify_tree_dflash(tree.tokens, tree.depth, tree.mask, tree.count, cp, verify_preds, nullptr, log_fp);
+              n_acc = strata::dflash::verify_dflash2_tree_greedy(tree, verify_preds.data(), acc_nodes, acc_toks, bonus_tok);
+            } else {
+              if (!used_suffix) {
+                drafter->draft_block(ct, cp, eng, draft_toks, nullptr);
+              } else {
+                drafter->flush_pending_inject(nullptr);
+              }
+              n_draft = std::min<int>((int)draft_toks.size(), max_v - 1);
+              verify_toks.clear();
+              verify_toks.reserve((size_t)(1 + n_draft));
+              verify_toks.push_back(ct);
+              for (int i = 0; i < n_draft; ++i) verify_toks.push_back(draft_toks[(size_t)i]);
+              eng.verify_block_dflash(verify_toks.data(), 1 + n_draft, cp, verify_preds, nullptr, log_fp);
+              n_acc = strata::dflash::compute_dflash_accept(draft_toks.data(), n_draft, verify_preds.data(), bonus_tok);
+              acc_toks.assign(draft_toks.begin(), draft_toks.begin() + n_acc);
+            }
+            df_rounds++;
+            df_total_acc += n_acc;
+            df_total_drafted += n_draft;
+            if (use_df_suffix) {
+              int next_cur = (used_suffix && n_acc >= 4) ? (sprop.tentative_cursor + n_acc + 1) : -1;
+              std::vector<int32_t> committed;
+              committed.reserve((size_t)(n_acc + 1));
+              for (int i = 0; i < n_acc; ++i) committed.push_back(acc_toks[(size_t)i]);
+              committed.push_back(bonus_tok);
+              df_suffix.commit((int)committed.size(), committed.data(), next_cur);
+              if (used_suffix) df_suffix.note_suffix_outcome(n_acc);
+              else df_suffix.tick_dflash_round();
+            }
+            cache_tokens.push_back(ct);
+            int emitted_drafts = 0;
+            bool stopped_mid = false;
+            for (int i = 0; i < n_acc; ++i) {
+              int32_t dt = acc_toks[(size_t)i];
+              if (!emit_one(dt)) { stopped_mid = true; break; }
+              cache_tokens.push_back(dt);
+              emitted_drafts++;
+              if (emitted >= avail_max) { stopped_mid = true; break; }
+            }
+            int n_commit = 1 + emitted_drafts;
+            if (eng.is_verify_tree_enabled()) {
+              eng.compact_tree_state(acc_nodes.data(), n_commit, cp, nullptr);
+            }
+            drafter->defer_inject_context_ver(n_commit, cp, nullptr);
+            cp += n_commit;
+            ct = bonus_tok;
+            if (stopped_mid) break;
+          }
+          drafter->flush_pending_inject(nullptr);
+          if (hit_custom_stop) cache_valid = false;
+        } else {
+          for (int s = 0; s < avail_max; ++s) {
+            if (model.is_stop_token(ct)) { hit_stop = true; break; }
+            std::string piece = decode_piece(ct);
+            accum += piece;
+            for (const auto& st : stops) {
+              if (!st.empty() && accum.size() >= st.size() &&
+                  accum.compare(accum.size() - st.size(), st.size(), st) == 0) {
+                hit_stop = true; hit_custom_stop = true; break;
+              }
+            }
+            if (hit_stop) break;
+            emitted++;
+            std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
+                         ct, json_escape(piece).c_str());
+            std::fflush(json_fp);
+            if (s + 1 == avail_max) break;
+            int32_t fed = ct;
+            ct = eng.forward_token(fed, cp++, nullptr);
+            cache_tokens.push_back(fed);
+            cache_text += piece;
+            if (req_temp > 0.0f) ct = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
+          }
+          if (dflash_active) cache_valid = false; // keep DFlash KV strictly synced
         }
-        cache_valid = !hit_custom_stop && ((int)cache_tokens.size() < dc.max_seq - 8);
-        if (!cache_valid) cache_text.clear();
+        cache_valid = cache_valid && !hit_custom_stop && ((int)cache_tokens.size() < dc.max_seq - 8);
+        if (!cache_valid) {
+          cache_text.clear();
+          active_gpu_slot = -1;
+        } else if (use_multi_prefix && !dflash_active && emitted > 0 && !cache_tokens.empty()) {
+          std::vector<uint8_t> turn_blob;
+          if (eng.export_kv_prefix(turn_blob, (uint32_t)cache_tokens.size())) {
+            int turn_slot = kv_cache.store_slot(cache_tokens, cache_text, std::move(turn_blob), /*persist_to_disk=*/false);
+            if (turn_slot >= 0) active_gpu_slot = turn_slot;
+          }
+        }
         double decode_ms = now_ms() - td0;
         double tps = decode_ms > 0.0 ? (1000.0 * emitted / decode_ms) : 0.0;
+        double acc_rate = df_total_drafted > 0 ? (100.0 * df_total_acc / df_total_drafted) : 0.0;
         const char* stop_reason = hit_custom_stop ? "stop" : (hit_stop ? "eos" : "length");
         std::fprintf(json_fp,
-                     "{\"event\":\"done\",\"prompt_tokens\":%zu,\"generated_tokens\":%d,\"prefix_cached\":%zu,\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"tps\":%.2f,\"accept_rate\":0.0,\"finish_reason\":\"%s\",\"stop_reason\":\"%s\"}\n",
-                     pids.size(), emitted, prefix_cached, ttft_ms, decode_ms, tps,
+                     "{\"event\":\"done\",\"prompt_tokens\":%zu,\"generated_tokens\":%d,\"prefix_cached\":%zu,\"prefix_slot\":%d,\"prefix_disk_hit\":%d,\"ttft_ms\":%.2f,\"decode_ms\":%.2f,\"tps\":%.2f,\"accept_rate\":%.2f,\"dflash_rounds\":%d,\"suffix_hits\":%d,\"finish_reason\":\"%s\",\"stop_reason\":\"%s\"}\n",
+                     pids.size(), emitted, prefix_cached, prefix_slot, prefix_disk_hit, ttft_ms, decode_ms, tps, acc_rate, df_rounds, df_suffix_hits,
                      hit_stop ? "stop" : "length", stop_reason);
         std::fflush(json_fp);
       }
@@ -4761,7 +5155,14 @@ static int run_dense_transformer(GgufFile& model,
           }
         } else {
           double t0 = now_ms();
-          next_tok = eng.prefill_tokens(pids.data(), pids.size(), 0, &pp_gpu_us, log_fp);
+          if (dflash_active && temperature <= 0.0f) {
+            auto df_cb = [&](hrx_hal_buffer_t*, int ch, int32_t sp) {
+              drafter->inject_context_pf(ch, sp, nullptr);
+            };
+            next_tok = eng.prefill_tokens(pids.data(), pids.size(), 0, &pp_gpu_us, log_fp, df_cb);
+          } else {
+            next_tok = eng.prefill_tokens(pids.data(), pids.size(), 0, &pp_gpu_us, log_fp);
+          }
           if (temperature > 0.0f) next_tok = eng.sample_last_logits(temperature, top_p, top_k, rng);
           pp_ms = now_ms() - t0;
         }
@@ -4804,26 +5205,197 @@ static int run_dense_transformer(GgufFile& model,
         std::vector<int32_t> gen_ids;
         double gpu_sum_ms = 0.0;
         int gpu_steps = 0;
+        int df_rounds = 0;
+        int df_total_acc = 0;
+        int df_total_drafted = 0;
+        int df_suffix_hits = 0;
+        int df_tree_branch_hits = 0;
+        double df_draft_ms = 0.0, df_verify_ms = 0.0, df_inject_ms = 0.0, df_compact_ms = 0.0;
+        double df_draft_gpu_ms = 0.0, df_verify_gpu_ms = 0.0, df_inject_gpu_ms = 0.0, df_compact_gpu_ms = 0.0;
+        const bool use_df_suffix = (suffix_mode == "1") || (suffix_mode == "auto" && dflash_active);
+        strata::dflash::SuffixDrafter df_suffix;
+        if (use_df_suffix) {
+          df_suffix.reset(pids, next_tok);
+        }
         double tg0 = now_ms();
         int32_t ct = next_tok;
         int32_t cp = (int32_t)pids.size();
-        for (int s = 0; s < lim; ++s) {
-          gen_ids.push_back(ct);
-          std::string piece = decode_piece(ct);
-          gen_text += piece;
-          std::printf("%s", piece.c_str());
-          std::fflush(stdout);
-          if (model.is_stop_token(ct) || s + 1 == lim) break;
-          double gu = 0.0;
-          ct = eng.forward_token(ct, cp++, &gu);
-          gpu_sum_ms += gu / 1000.0;
-          gpu_steps++;
-          if (temperature > 0.0f) ct = eng.sample_last_logits(temperature, top_p, top_k, rng);
+        if (dflash_active && temperature <= 0.0f && lim > 0) {
+          std::vector<int32_t> draft_toks, verify_toks, verify_preds;
+          while ((int)gen_ids.size() < lim) {
+            gen_ids.push_back(ct);
+            std::string piece = decode_piece(ct);
+            gen_text += piece;
+            std::printf("%s", piece.c_str());
+            std::fflush(stdout);
+            if (model.is_stop_token(ct) || (int)gen_ids.size() >= lim) break;
+
+            int rem = lim - (int)gen_ids.size();
+            int B = (int)drafter->cfg.block_size;
+            int max_v = std::min(B, (dc.max_seq - 4) - cp);
+            max_v = std::min(max_v, rem + 1);
+            if (max_v <= 1) {
+              double ti_f = now_ms(), i_f_us = 0.0;
+              drafter->flush_pending_inject(&i_f_us);
+              if (i_f_us > 0.0) { df_inject_ms += (now_ms() - ti_f); df_inject_gpu_ms += i_f_us / 1000.0; }
+              double gu = 0.0;
+              ct = eng.forward_token(ct, cp++, &gu);
+              gpu_sum_ms += gu / 1000.0;
+              gpu_steps++;
+              continue;
+            }
+            strata::dflash::SuffixProposal sprop;
+            bool used_suffix = false;
+            double td_s = now_ms();
+            double d_us = 0.0;
+            if (use_df_suffix) {
+              sprop = df_suffix.peek(ct, max_v);
+              if (sprop.has_draft()) {
+                draft_toks.assign(sprop.ids.begin() + 1, sprop.ids.end());
+                used_suffix = true;
+                df_suffix_hits++;
+              }
+            }
+            int n_draft = 0;
+            int32_t bonus_tok = 0;
+            int n_acc = 0;
+            std::vector<int32_t> acc_nodes, acc_toks;
+            if (eng.is_verify_tree_enabled()) {
+              strata::dflash::DFlashTree tree;
+              if (!used_suffix) {
+                drafter->draft_tree_block(ct, cp, max_v, max_v - 1, eng, tree, &d_us);
+                df_draft_ms += (now_ms() - td_s);
+                df_draft_gpu_ms += d_us / 1000.0;
+              } else {
+                double ti_f = now_ms(), i_f_us = 0.0;
+                drafter->flush_pending_inject(&i_f_us);
+                if (i_f_us > 0.0) { df_inject_ms += (now_ms() - ti_f); df_inject_gpu_ms += i_f_us / 1000.0; }
+                int nd = std::min<int>((int)draft_toks.size(), max_v - 1);
+                strata::dflash::make_dflash_chain_tree(ct, draft_toks.data(), nd, tree);
+              }
+              n_draft = std::max(0, tree.count - 1);
+              double tv_s = now_ms();
+              double v_us = 0.0;
+              eng.verify_tree_dflash(tree.tokens, tree.depth, tree.mask, tree.count, cp, verify_preds, &v_us, log_fp);
+              df_verify_ms += (now_ms() - tv_s);
+              df_verify_gpu_ms += v_us / 1000.0;
+              gpu_sum_ms += v_us / 1000.0;
+              gpu_steps++;
+              n_acc = strata::dflash::verify_dflash2_tree_greedy(tree, verify_preds.data(), acc_nodes, acc_toks, bonus_tok);
+            } else {
+              if (!used_suffix) {
+                drafter->draft_block(ct, cp, eng, draft_toks, &d_us);
+                df_draft_ms += (now_ms() - td_s);
+                df_draft_gpu_ms += d_us / 1000.0;
+              } else {
+                double ti_f = now_ms(), i_f_us = 0.0;
+                drafter->flush_pending_inject(&i_f_us);
+                if (i_f_us > 0.0) { df_inject_ms += (now_ms() - ti_f); df_inject_gpu_ms += i_f_us / 1000.0; }
+              }
+
+              n_draft = std::min<int>((int)draft_toks.size(), max_v - 1);
+              verify_toks.clear();
+              verify_toks.reserve((size_t)(1 + n_draft));
+              verify_toks.push_back(ct);
+              for (int i = 0; i < n_draft; ++i) verify_toks.push_back(draft_toks[(size_t)i]);
+
+              double tv_s = now_ms();
+              double v_us = 0.0;
+              eng.verify_block_dflash(verify_toks.data(), 1 + n_draft, cp, verify_preds, &v_us, log_fp);
+              df_verify_ms += (now_ms() - tv_s);
+              df_verify_gpu_ms += v_us / 1000.0;
+              gpu_sum_ms += v_us / 1000.0;
+              gpu_steps++;
+
+              n_acc = strata::dflash::compute_dflash_accept(draft_toks.data(), n_draft, verify_preds.data(), bonus_tok);
+              acc_toks.assign(draft_toks.begin(), draft_toks.begin() + n_acc);
+            }
+            int n_commit = n_acc + 1;
+
+            if (eng.is_verify_tree_enabled()) {
+              double tc_s = now_ms(), c_us = 0.0;
+              if (eng.compact_tree_state(acc_nodes.data(), n_commit, cp, &c_us)) {
+                df_tree_branch_hits++;
+                df_compact_ms += (now_ms() - tc_s);
+                df_compact_gpu_ms += c_us / 1000.0;
+              }
+            }
+
+            double ti_s = now_ms();
+            double i_us = 0.0;
+            drafter->defer_inject_context_ver(n_commit, cp, &i_us);
+            if (i_us > 0.0) {
+              df_inject_ms += (now_ms() - ti_s);
+              df_inject_gpu_ms += i_us / 1000.0;
+            }
+
+            df_rounds++;
+            df_total_acc += n_acc;
+            df_total_drafted += n_draft;
+            if (use_df_suffix) {
+              int next_cur = (used_suffix && n_acc >= 4) ? (sprop.tentative_cursor + n_acc + 1) : -1;
+              std::vector<int32_t> committed;
+              committed.reserve((size_t)(n_acc + 1));
+              for (int i = 0; i < n_acc; ++i) committed.push_back(acc_toks[(size_t)i]);
+              committed.push_back(bonus_tok);
+              df_suffix.commit((int)committed.size(), committed.data(), next_cur);
+              if (used_suffix) df_suffix.note_suffix_outcome(n_acc);
+              else df_suffix.tick_dflash_round();
+            }
+
+            bool stop_hit = false;
+            for (int i = 0; i < n_acc; ++i) {
+              int32_t dt = acc_toks[(size_t)i];
+              gen_ids.push_back(dt);
+              std::string dp = decode_piece(dt);
+              gen_text += dp;
+              std::printf("%s", dp.c_str());
+              std::fflush(stdout);
+              if (model.is_stop_token(dt) || (int)gen_ids.size() >= lim) { stop_hit = true; break; }
+            }
+            cp += n_commit;
+            ct = bonus_tok;
+            if (stop_hit) break;
+          }
+          drafter->discard_pending_inject();
+        } else {
+          for (int s = 0; s < lim; ++s) {
+            gen_ids.push_back(ct);
+            std::string piece = decode_piece(ct);
+            gen_text += piece;
+            std::printf("%s", piece.c_str());
+            std::fflush(stdout);
+            if (model.is_stop_token(ct) || s + 1 == lim) break;
+            double gu = 0.0;
+            ct = eng.forward_token(ct, cp++, &gu);
+            gpu_sum_ms += gu / 1000.0;
+            gpu_steps++;
+            if (temperature > 0.0f) ct = eng.sample_last_logits(temperature, top_p, top_k, rng);
+          }
         }
         double tg_ms = now_ms() - tg0;
         double e2e_tps = tg_ms > 0.0 ? (1000.0 * gen_ids.size() / tg_ms) : 0.0;
         double mean_gpu_ms = gpu_steps > 0 ? (gpu_sum_ms / gpu_steps) : 0.0;
         double gpu_only_tps = mean_gpu_ms > 0.0 ? (1000.0 / mean_gpu_ms) : e2e_tps;
+        double df_mean_acc = df_rounds > 0 ? ((double)(df_total_acc + df_rounds) / (double)df_rounds) : 0.0;
+        double df_acc_rate = df_total_drafted > 0 ? (100.0 * df_total_acc / df_total_drafted) : 0.0;
+        if (df_rounds > 0) {
+          if (eng.is_verify_tree_enabled()) {
+            std::printf("\n[DFLASH2] rounds=%d total_gen=%zu mean_accept=%.2f accept_rate=%.2f%% suffix_hits=%d/%d "
+                        "tree=1 branch_hits=%d/%d compact_ms=%.2f(gpu=%.2f) "
+                        "draft_ms=%.2f(gpu=%.2f) verify_ms=%.2f(gpu=%.2f) inject_ms=%.2f(gpu=%.2f) e2e_tps=%.2f\n",
+                        df_rounds, gen_ids.size(), df_mean_acc, df_acc_rate, df_suffix_hits, df_rounds,
+                        df_tree_branch_hits, df_rounds, df_compact_ms, df_compact_gpu_ms,
+                        df_draft_ms, df_draft_gpu_ms, df_verify_ms, df_verify_gpu_ms,
+                        df_inject_ms, df_inject_gpu_ms, e2e_tps);
+          } else {
+            std::printf("\n[DFLASH2] rounds=%d total_gen=%zu mean_accept=%.2f accept_rate=%.2f%% suffix_hits=%d/%d "
+                        "draft_ms=%.2f(gpu=%.2f) verify_ms=%.2f(gpu=%.2f) inject_ms=%.2f(gpu=%.2f) e2e_tps=%.2f\n",
+                        df_rounds, gen_ids.size(), df_mean_acc, df_acc_rate, df_suffix_hits, df_rounds,
+                        df_draft_ms, df_draft_gpu_ms, df_verify_ms, df_verify_gpu_ms,
+                        df_inject_ms, df_inject_gpu_ms, e2e_tps);
+          }
+        }
         size_t disp_per_tok = eng.full_items.size();
         if (disp_per_tok == 0) {
           disp_per_tok = eng.prefix_items.size() + eng.head_items.size();
@@ -4855,6 +5427,17 @@ static int run_dense_transformer(GgufFile& model,
              << "  \"dispatches_per_token\": " << disp_per_tok << ",\n"
              << "  \"resident_vram_bytes\": " << eng.resident_vram_bytes << ",\n"
              << "  \"vram_gib\": " << std::setprecision(3) << (eng.resident_vram_bytes / (1024.0 * 1024.0 * 1024.0)) << ",\n"
+             << "  \"kv_type\": \"" << strata::dt::kv_type_name(eng.kv_type) << "\",\n"
+             << "  \"kv_swa_ring\": " << eng.kv_swa_ring_cap << ",\n"
+             << "  \"kv_vram_mib\": " << std::fixed << std::setprecision(1) << (eng.kv_vram_bytes / (1024.0 * 1024.0)) << ",\n"
+             << "  \"kv_gtt_mib\": " << (eng.kv_gtt_bytes / (1024.0 * 1024.0)) << ",\n"
+             << "  \"dflash_enabled\": " << (dflash_active ? "true" : "false") << ",\n"
+             << "  \"dflash_rounds\": " << df_rounds << ",\n"
+             << "  \"dflash_mean_accept\": " << std::setprecision(2) << df_mean_acc << ",\n"
+             << "  \"dflash_accept_rate\": " << df_acc_rate << ",\n"
+             << "  \"dflash_draft_ms\": " << df_draft_ms << ",\n"
+             << "  \"dflash_verify_ms\": " << df_verify_ms << ",\n"
+             << "  \"dflash_inject_ms\": " << df_inject_ms << ",\n"
              << "  \"oracle_top5\": [";
           for (size_t i = 0; i < dt_top5.size(); ++i) {
             if (i > 0) jf << ", ";
@@ -4905,6 +5488,14 @@ int main(int argc, char** argv) {
   bool profile_pf = false;
   bool profile_pf_ops = false;
   std::string offload_policy = "auto";
+  std::string kv_type_str = "f16";
+  std::string kv_offload_str = "auto";
+  std::string dflash_path;
+  int dflash_block = 0;
+  std::string suffix_mode = "auto";
+  std::string iq_repack_mode = "0";
+  int prefix_slots = 1;
+  std::string prefix_cache_dir;
   float temperature = 0.0f;
   float top_p = 1.0f;
   int top_k = 0;
@@ -4939,6 +5530,30 @@ int main(int argc, char** argv) {
   }
   if (const char* env_of = std::getenv("STRATA_HRX_OFFLOAD")) {
     if (env_of[0] != '\0') offload_policy = env_of;
+  }
+  if (const char* env_kvt = std::getenv("STRATA_HRX_KV_TYPE")) {
+    if (env_kvt[0] != '\0') kv_type_str = env_kvt;
+  }
+  if (const char* env_kvo = std::getenv("STRATA_HRX_KV_OFFLOAD")) {
+    if (env_kvo[0] != '\0') kv_offload_str = env_kvo;
+  }
+  if (const char* env_df = std::getenv("STRATA_HRX_DFLASH")) {
+    if (env_df[0] != '\0') dflash_path = env_df;
+  }
+  if (const char* env_dfb = std::getenv("STRATA_HRX_DFLASH_BLOCK")) {
+    if (env_dfb[0] != '\0') dflash_block = std::atoi(env_dfb);
+  }
+  if (const char* env_suf = std::getenv("STRATA_HRX_SUFFIX")) {
+    if (env_suf[0] != '\0') suffix_mode = env_suf;
+  }
+  if (const char* env_rp = std::getenv("STRATA_HRX_IQ_REPACK")) {
+    if (env_rp[0] != '\0') iq_repack_mode = env_rp;
+  }
+  if (const char* env_ps = std::getenv("STRATA_HRX_PREFIX_SLOTS")) {
+    if (env_ps[0] != '\0') prefix_slots = std::max(1, std::atoi(env_ps));
+  }
+  if (const char* env_pcd = std::getenv("STRATA_HRX_PREFIX_CACHE_DIR")) {
+    if (env_pcd[0] != '\0') prefix_cache_dir = env_pcd;
   }
   if (const char* env_pc = std::getenv("STRATA_HRX_PREFILL_CHUNK")) {
     if (env_pc[0] != '\0') prefill_chunk = std::atoi(env_pc);
@@ -4987,13 +5602,17 @@ int main(int argc, char** argv) {
           "  --prompt-ids <i,j,...>  Comma-separated input token IDs\n"
           "  --serve-stdio           Keep model resident in VRAM and serve JSON-lines requests on stdin/stdout\n"
           "  --max-tokens <N>        Maximum generated tokens (default: 32)\n"
-          "  --max-seq <N>           KV cache / RoPE capacity (default: 4096, range: 256..32768, env: STRATA_HRX_MAX_SEQ)\n"
+          "  --max-seq <N>           KV cache / RoPE capacity (default: 4096, range: 256..65536, env: STRATA_HRX_MAX_SEQ)\n"
           "  --prefill-chunk <N>     Batch prefill chunk size (0=auto, 1=legacy T=1 seq, env: STRATA_HRX_PREFILL_CHUNK)\n"
           "  --prefill-wmma <mode>   RDNA4 WMMA prefill mode: auto|on|off (default: auto, env: STRATA_HRX_PREFILL_WMMA)\n"
           "  --bench-pp <N>          Run pure prefill benchmark on N tokens (1 cold + warm median) and print [BENCH-PP]\n"
           "  --bench-pp-iters <N>    Warm median iterations for --bench-pp (default: 5, env: STRATA_HRX_BENCH_PP_ITERS)\n"
           "  --vram-budget-mb <N>    VRAM budget in MiB (0 = auto from HAL free VRAM - 1536 MiB, env: STRATA_HRX_VRAM_BUDGET_MB)\n"
           "  --offload <mode>        Weight offload policy: auto|gtt|staging|none (default: auto, env: STRATA_HRX_OFFLOAD)\n"
+          "  --kv-type <type>        Dense KV cache type: f32|f16|q8_0 (env: STRATA_HRX_KV_TYPE)\n"
+          "  --kv-offload <mode>     Dense KV cache placement: auto|vram|gtt (default: auto, env: STRATA_HRX_KV_OFFLOAD)\n"
+          "  --dflash <path.gguf>    DFlash-2 block-diffusion drafter GGUF (env: STRATA_HRX_DFLASH)\n"
+          "  --dflash-block <N>      Override DFlash-2 block size (default: GGUF dflash.block_size, env: STRATA_HRX_DFLASH_BLOCK)\n"
           "  --temp <F>              Sampling temperature (<=0: greedy GPU argmax/MTP; >0: T=1 nucleus sampling)\n"
           "  --temperature <F>       Alias for --temp\n"
           "  --top-p <F>             Nucleus sampling cumulative probability (default: 1.0)\n"
@@ -5025,6 +5644,10 @@ int main(int argc, char** argv) {
     else if (a == "--bench-pp-iters" && i + 1 < args.size()) bench_pp_iters = std::max(0, std::atoi(args[++i].c_str()));
     else if (a == "--vram-budget-mb" && i + 1 < args.size()) vram_budget_mb = std::atoi(args[++i].c_str());
     else if (a == "--offload" && i + 1 < args.size()) offload_policy = args[++i];
+    else if (a == "--kv-type" && i + 1 < args.size()) kv_type_str = args[++i];
+    else if (a == "--kv-offload" && i + 1 < args.size()) kv_offload_str = args[++i];
+    else if (a == "--dflash" && i + 1 < args.size()) dflash_path = args[++i];
+    else if (a == "--dflash-block" && i + 1 < args.size()) dflash_block = std::atoi(args[++i].c_str());
     else if ((a == "--temp" || a == "--temperature") && i + 1 < args.size()) temperature = (float)std::atof(args[++i].c_str());
     else if (a == "--top-p" && i + 1 < args.size()) top_p = (float)std::atof(args[++i].c_str());
     else if (a == "--top-k" && i + 1 < args.size()) top_k = std::atoi(args[++i].c_str());
@@ -5039,8 +5662,23 @@ int main(int argc, char** argv) {
     else if (a == "--mtp" && i + 1 < args.size()) mtp_k = std::atoi(args[++i].c_str());
     else if (a == "--draft-vocab" && i + 1 < args.size()) draft_vocab = std::atoi(args[++i].c_str());
     else if (a == "--mtp-hnorm" && i + 1 < args.size()) { std::string hm = args[++i]; mtp_hnorm_pooled = (hm == "pooled"); }
-    else if (a == "--suffix") use_suffix = true;
-    else if (a == "--no-suffix") use_suffix = false;
+    else if (a == "--suffix") {
+      if (i + 1 < args.size()) {
+        const std::string& nx = args[i + 1];
+        if (nx == "auto" || nx == "0" || nx == "1" || nx == "on" || nx == "off") {
+          ++i;
+          suffix_mode = (nx == "on") ? "1" : ((nx == "off") ? "0" : nx);
+          use_suffix = (suffix_mode != "0");
+          continue;
+        }
+      }
+      use_suffix = true;
+      suffix_mode = "1";
+    }
+    else if (a == "--no-suffix") { use_suffix = false; suffix_mode = "0"; }
+    else if (a == "--iq-repack" && i + 1 < args.size()) iq_repack_mode = args[++i];
+    else if (a == "--prefix-slots" && i + 1 < args.size()) prefix_slots = std::max(1, std::atoi(args[++i].c_str()));
+    else if (a == "--prefix-cache-dir" && i + 1 < args.size()) prefix_cache_dir = args[++i];
     else if (a == "--exact-kv") mtp_exact_kv = true;
     else if (a == "--bench-synth") bench_synth = true;
     else if (a == "--no-oracle") check_oracle = false;
@@ -5064,8 +5702,8 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (max_seq < 256 || max_seq > 32768) {
-    std::fprintf(stderr, "FATAL --max-seq must be in range 256..32768 (got %d)\n", max_seq);
+  if (max_seq < 256 || max_seq > 65536) {
+    std::fprintf(stderr, "FATAL --max-seq must be in range 256..65536 (got %d)\n", max_seq);
     return 1;
   }
   if (model_path.empty()) {
@@ -5130,7 +5768,10 @@ int main(int argc, char** argv) {
                                    vram_budget_mb, offload_policy, prefill_chunk, prefill_wmma_mode, bench_pp, bench_pp_iters, profile_pf, profile_pf_ops,
                                    serve_stdio, json_fp, log_fp,
                                    prompt_text, prompt_ids, has_prompt_ids, max_tokens,
-                                   temperature, top_p, top_k, seed, json_out);
+                                   temperature, top_p, top_k, seed, json_out,
+                                   kv_type_str, kv_offload_str, dflash_path, dflash_block,
+                                   suffix_mode, iq_repack_mode,
+                                   prefix_slots, prefix_cache_dir);
     if (serve_stdio && json_fp && json_fp != stdout) std::fclose(json_fp);
     return rc;
   }
@@ -5297,6 +5938,22 @@ int main(int argc, char** argv) {
   }
 
   // Query free VRAM BEFORE allocating LUTs, GDN states, and KV caches so total_vram_bytes isn't double-subtracted.
+  if (!kv_type_str.empty()) {
+    strata::dt::KvType kvt = strata::dt::KV_F32;
+    if (!strata::dt::parse_kv_type(kv_type_str, kvt)) {
+      std::fprintf(stderr, "FATAL invalid --kv-type '%s' (expected f32|f16|q8_0)\n", kv_type_str.c_str());
+      return 1;
+    }
+    eng.kv_type = kvt;
+  }
+  if (!kv_offload_str.empty()) {
+    strata::dt::KvOffloadMode kvm = strata::dt::KV_OFFLOAD_AUTO;
+    if (!strata::dt::parse_kv_offload_mode(kv_offload_str, kvm)) {
+      std::fprintf(stderr, "FATAL invalid --kv-offload '%s' (expected auto|vram|gtt)\n", kv_offload_str.c_str());
+      return 1;
+    }
+    eng.kv_offload_mode = kvm;
+  }
   eng.offload_policy = offload_policy;
   if (offload_policy != "none") {
     eng.vram_budget_bytes = resolve_vram_budget_bytes(eng.rt, vram_budget_mb, log_fp);

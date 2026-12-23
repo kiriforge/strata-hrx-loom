@@ -18,11 +18,19 @@ Environment variables (used as defaults when corresponding CLI flags are omitted
   - STRATA_HRX_NGRAM           Optional path to ngram table or "auto" (auto-detected by engine)
   - STRATA_HRX_DEVICE          Optional GPU device selector
   - STRATA_HRX_LOOM_BIN_DIR    Optional directory prepended to PATH for engine runtime DLLs
-  - STRATA_HRX_MAX_SEQ         Optional maximum sequence length passed via --max-seq
-  - STRATA_HRX_PREFILL_CHUNK   Optional prefill batch chunk size passed via --prefill-chunk (>= 1)
-  - STRATA_HRX_VRAM_BUDGET_MB  Optional VRAM budget in MiB passed via --vram-budget-mb (0=auto)
-  - STRATA_HRX_OFFLOAD         Optional offload mode: auto|gtt|staging|none
-  - STRATA_HRX_CHAT_TEMPLATE   Optional chat template override: auto|qwen|gemma|llama3|muse
+  - STRATA_HRX_MAX_SEQ           Optional maximum sequence length passed via --max-seq
+  - STRATA_HRX_PREFILL_CHUNK     Optional prefill batch chunk size passed via --prefill-chunk (>= 1)
+  - STRATA_HRX_VRAM_BUDGET_MB    Optional VRAM budget in MiB passed via --vram-budget-mb (0=auto)
+  - STRATA_HRX_OFFLOAD           Optional offload mode: auto|gtt|staging|none
+  - STRATA_HRX_KV_TYPE           Optional KV cache type: f32|f16|q8_0
+  - STRATA_HRX_KV_OFFLOAD        Optional KV cache placement: auto|vram|gtt
+  - STRATA_HRX_DFLASH            Optional DFlash-2 drafter GGUF path passed via --dflash
+  - STRATA_HRX_DFLASH_BLOCK      Optional DFlash-2 draft block size passed via --dflash-block (>= 1)
+  - STRATA_HRX_SUFFIX            Optional SuffixDrafter mode: auto|0|1
+  - STRATA_HRX_IQ_REPACK         Optional lossless RepackR4 mode: auto|0|1
+  - STRATA_HRX_PREFIX_SLOTS      Optional KV prefix cache slot count (>= 1, default: engine default)
+  - STRATA_HRX_PREFIX_CACHE_DIR  Optional KV prefix cache disk persistence directory
+  - STRATA_HRX_CHAT_TEMPLATE     Optional chat template override: auto|qwen|gemma|llama3|muse
   - STRATA_HRX_ALIAS             Optional public model alias (default: derived from GGUF filename)
   - STRATA_HRX_AUTO_UNLOAD       Optional idle seconds before unloading engine (0=disabled)
   - STRATA_HRX_API_KEY           Optional Bearer / x-api-key API key required for /v1/* endpoints
@@ -74,6 +82,9 @@ DEFAULT_REQUEST_TIMEOUT = 60.0
 DEFAULT_MAX_SEQ_ESTIMATE = 4096
 DEFAULT_CHAT_CACHE_SIZE = 64
 VALID_OFFLOAD_MODES = ("auto", "gtt", "staging", "none")
+VALID_KV_TYPES = ("f32", "f16", "q8_0")
+VALID_KV_OFFLOAD_MODES = ("auto", "vram", "gtt")
+VALID_AUTO_TOGGLE_MODES = ("auto", "0", "1")
 VALID_CHAT_TEMPLATES = ("auto", "qwen", "gemma", "llama3", "muse")
 VALID_REASONING_EFFORTS = ("off", "none", "minimal", "low", "medium", "high", "xhigh")
 
@@ -1005,7 +1016,7 @@ def _build_timings(ev: dict) -> dict:
         prompt_tps = pt * 1000.0 / prompt_ms
     if tps <= 0.0 and decode_ms > 0.0 and gt > 0:
         tps = gt * 1000.0 / decode_ms
-    return {
+    timings = {
         "prompt_tokens": pt,
         "generated_tokens": gt,
         "prefix_cached": ev.get("prefix_cached", 0),
@@ -1017,9 +1028,26 @@ def _build_timings(ev: dict) -> dict:
         "predicted_per_second": round(tps, 3),
         "accept_rate": ev.get("accept_rate", 0.0),
     }
+    for key in (
+        "dflash_rounds",
+        "dflash_mean_accept",
+        "dflash_accept_rate",
+        "dflash_draft_ms",
+        "dflash_verify_ms",
+        "dflash_inject_ms",
+        "mean_accept",
+        "suffix_hits",
+        "prefix_slot",
+        "prefix_disk_hit",
+    ):
+        if key in ev and ev[key] is not None:
+            timings[key] = ev[key]
+    if isinstance(ev.get("dflash"), dict):
+        timings["dflash"] = dict(ev["dflash"])
+    return timings
 
 
-def _validate_worker_paths(exe: str, model: str, ngram: str) -> None:
+def _validate_worker_paths(exe: str, model: str, ngram: str, dflash: str = "") -> None:
     if not exe or not os.path.isfile(exe):
         raise FileNotFoundError(
             f"Engine executable not found: {exe!r}. "
@@ -1039,6 +1067,11 @@ def _validate_worker_paths(exe: str, model: str, ngram: str) -> None:
             f"N-gram file not found: {ngram!r}. "
             "Specify a valid path via --ngram / STRATA_HRX_NGRAM, use 'auto', or omit it."
         )
+    if dflash and not os.path.isfile(dflash):
+        raise FileNotFoundError(
+            f"DFlash drafter file not found: {dflash!r}. "
+            "Specify a valid GGUF path via --dflash / STRATA_HRX_DFLASH or omit it."
+        )
 
 
 class EngineWorker:
@@ -1054,6 +1087,14 @@ class EngineWorker:
         prefill_chunk: int | None = None,
         vram_budget_mb: int | None = None,
         offload: str = "",
+        dflash: str = "",
+        dflash_block: int | None = None,
+        kv_type: str = "",
+        kv_offload: str = "",
+        suffix: str = "",
+        iq_repack: str = "",
+        prefix_slots: int | None = None,
+        prefix_cache_dir: str = "",
         alias: str = "",
         loom_bin_dir: str = "",
         _popen_factory=None,
@@ -1061,8 +1102,26 @@ class EngineWorker:
     ):
         if prefill_chunk is not None and (isinstance(prefill_chunk, bool) or prefill_chunk < 1):
             raise ValueError(f"Invalid prefill_chunk={prefill_chunk!r}: must be an integer >= 1")
+        if dflash_block is not None and (isinstance(dflash_block, bool) or dflash_block < 1):
+            raise ValueError(f"Invalid dflash_block={dflash_block!r}: must be an integer >= 1")
+        kv_type_norm = kv_type.strip().lower() if isinstance(kv_type, str) else ""
+        if kv_type_norm and kv_type_norm not in VALID_KV_TYPES:
+            raise ValueError(f"Invalid kv_type={kv_type!r}: must be one of {', '.join(VALID_KV_TYPES)}")
+        kv_offload_norm = kv_offload.strip().lower() if isinstance(kv_offload, str) else ""
+        if kv_offload_norm and kv_offload_norm not in VALID_KV_OFFLOAD_MODES:
+            raise ValueError(f"Invalid kv_offload={kv_offload!r}: must be one of {', '.join(VALID_KV_OFFLOAD_MODES)}")
+        suffix_norm = suffix.strip().lower() if isinstance(suffix, str) else ""
+        if suffix_norm and suffix_norm not in VALID_AUTO_TOGGLE_MODES:
+            raise ValueError(f"Invalid suffix={suffix!r}: must be one of {', '.join(VALID_AUTO_TOGGLE_MODES)}")
+        iq_repack_norm = iq_repack.strip().lower() if isinstance(iq_repack, str) else ""
+        if iq_repack_norm and iq_repack_norm not in VALID_AUTO_TOGGLE_MODES:
+            raise ValueError(f"Invalid iq_repack={iq_repack!r}: must be one of {', '.join(VALID_AUTO_TOGGLE_MODES)}")
+        if prefix_slots is not None and (isinstance(prefix_slots, bool) or prefix_slots < 1):
+            raise ValueError(f"Invalid prefix_slots={prefix_slots!r}: must be an integer >= 1")
+        prefix_cache_dir_clean = prefix_cache_dir.strip() if isinstance(prefix_cache_dir, str) else ""
+        dflash_clean = dflash.strip() if isinstance(dflash, str) else ""
         if not _skip_path_check:
-            _validate_worker_paths(exe, model, ngram)
+            _validate_worker_paths(exe, model, ngram, dflash=dflash_clean)
 
         self.exe = exe
         self.model = model
@@ -1074,6 +1133,14 @@ class EngineWorker:
         self.prefill_chunk = prefill_chunk
         self.vram_budget_mb = vram_budget_mb
         self.offload = offload
+        self.dflash = dflash_clean
+        self.dflash_block = dflash_block
+        self.kv_type = kv_type_norm
+        self.kv_offload = kv_offload_norm
+        self.suffix = suffix_norm
+        self.iq_repack = iq_repack_norm
+        self.prefix_slots = prefix_slots
+        self.prefix_cache_dir = prefix_cache_dir_clean
         self.alias = alias.strip() if isinstance(alias, str) else ""
         self.loom_bin_dir = loom_bin_dir
         self._popen_factory = _popen_factory or subprocess.Popen
@@ -1123,6 +1190,22 @@ class EngineWorker:
             cmd += ["--vram-budget-mb", str(vram_budget_mb)]
         if offload:
             cmd += ["--offload", offload]
+        if dflash_clean:
+            cmd += ["--dflash", dflash_clean]
+        if dflash_block is not None:
+            cmd += ["--dflash-block", str(dflash_block)]
+        if kv_type_norm:
+            cmd += ["--kv-type", kv_type_norm]
+        if kv_offload_norm:
+            cmd += ["--kv-offload", kv_offload_norm]
+        if suffix_norm:
+            cmd += ["--suffix", suffix_norm]
+        if iq_repack_norm:
+            cmd += ["--iq-repack", iq_repack_norm]
+        if prefix_slots is not None:
+            cmd += ["--prefix-slots", str(prefix_slots)]
+        if prefix_cache_dir_clean:
+            cmd += ["--prefix-cache-dir", prefix_cache_dir_clean]
         self._cmd = cmd
 
         with self.lock:
@@ -1701,6 +1784,14 @@ def make_handler(
                         "waiting": waiting,
                         "arch": w_arch,
                         "chat_template": resolve_chat_template(w_arch, chat_template),
+                        "dflash_enabled": bool(getattr(worker, "dflash", "")),
+                        "dflash_block": getattr(worker, "dflash_block", None),
+                        "kv_type": getattr(worker, "kv_type", "") or None,
+                        "kv_offload": getattr(worker, "kv_offload", "") or None,
+                        "suffix": getattr(worker, "suffix", "") or None,
+                        "iq_repack": getattr(worker, "iq_repack", "") or None,
+                        "prefix_slots": getattr(worker, "prefix_slots", None),
+                        "prefix_cache_dir": getattr(worker, "prefix_cache_dir", "") or None,
                         "engine": engine_info,
                     })
                 else:
@@ -3006,11 +3097,120 @@ def _run_self_test() -> int:
         v_httpd.shutdown()
         v_httpd.server_close()
 
+    # 10. DFlash-2 & KV cache options forwarding, validation, timings passthrough, /health config
+    df_w = EngineWorker(
+        exe="mock_exe",
+        model="Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf",
+        ngram="",
+        mtp=0,
+        draft_vocab=0,
+        device="",
+        max_seq=16384,
+        dflash="dflash-muse.gguf",
+        dflash_block=16,
+        kv_type="q8_0",
+        kv_offload="gtt",
+        suffix="auto",
+        iq_repack="1",
+        prefix_slots=4,
+        prefix_cache_dir="tmp_kv_cache",
+        alias="muse-df",
+        _popen_factory=mock_ul_popen,
+        _skip_path_check=True,
+    )
+    assert "--dflash" in df_w._cmd and df_w._cmd[df_w._cmd.index("--dflash") + 1] == "dflash-muse.gguf"
+    assert "--dflash-block" in df_w._cmd and df_w._cmd[df_w._cmd.index("--dflash-block") + 1] == "16"
+    assert "--kv-type" in df_w._cmd and df_w._cmd[df_w._cmd.index("--kv-type") + 1] == "q8_0"
+    assert "--kv-offload" in df_w._cmd and df_w._cmd[df_w._cmd.index("--kv-offload") + 1] == "gtt"
+    assert "--suffix" in df_w._cmd and df_w._cmd[df_w._cmd.index("--suffix") + 1] == "auto"
+    assert "--iq-repack" in df_w._cmd and df_w._cmd[df_w._cmd.index("--iq-repack") + 1] == "1"
+    assert "--prefix-slots" in df_w._cmd and df_w._cmd[df_w._cmd.index("--prefix-slots") + 1] == "4"
+    assert "--prefix-cache-dir" in df_w._cmd and df_w._cmd[df_w._cmd.index("--prefix-cache-dir") + 1] == "tmp_kv_cache"
+    assert "--dflash" not in uw._cmd and "--dflash-block" not in uw._cmd and "--kv-type" not in uw._cmd and "--kv-offload" not in uw._cmd
+    assert "--suffix" not in uw._cmd and "--iq-repack" not in uw._cmd
+    assert "--prefix-slots" not in uw._cmd and "--prefix-cache-dir" not in uw._cmd
+
+    for bad_kw in (
+        {"dflash_block": 0},
+        {"dflash_block": -1},
+        {"dflash_block": True},
+        {"kv_type": "int4"},
+        {"kv_offload": "cpu"},
+        {"suffix": "yes"},
+        {"iq_repack": "2"},
+        {"prefix_slots": 0},
+        {"prefix_slots": -1},
+        {"prefix_slots": True},
+    ):
+        try:
+            EngineWorker(
+                exe="mock_exe", model="m.gguf", ngram="", mtp=0, draft_vocab=0, device="",
+                _popen_factory=mock_ul_popen, _skip_path_check=True, **bad_kw,
+            )
+            raise AssertionError(f"Expected ValueError for {bad_kw}")
+        except ValueError:
+            pass
+    try:
+        _validate_worker_paths(os.path.abspath(__file__), os.path.abspath(__file__), "", dflash="no_such_dflash.gguf")
+        raise AssertionError("Missing dflash file should fail")
+    except FileNotFoundError as e:
+        assert "STRATA_HRX_DFLASH" in str(e)
+
+    t_df = _build_timings({
+        "prompt_tokens": 50,
+        "generated_tokens": 24,
+        "ttft_ms": 25.0,
+        "decode_ms": 100.0,
+        "tps": 240.0,
+        "accept_rate": 62.5,
+        "dflash_rounds": 4,
+        "dflash_mean_accept": 6.0,
+        "dflash_accept_rate": 62.5,
+        "suffix_hits": 2,
+        "prefix_slot": 1,
+        "prefix_disk_hit": 1,
+        "dflash": {"mean_accept": 6.0, "accept_rate": 62.5},
+    })
+    assert t_df["dflash_rounds"] == 4 and t_df["dflash_mean_accept"] == 6.0 and t_df["dflash_accept_rate"] == 62.5
+    assert t_df["suffix_hits"] == 2 and t_df["prefix_slot"] == 1 and t_df["prefix_disk_hit"] == 1
+    assert t_df["dflash"] == {"mean_accept": 6.0, "accept_rate": 62.5}
+
+    old_ps_env = os.environ.get("STRATA_HRX_PREFIX_SLOTS")
+    try:
+        os.environ["STRATA_HRX_PREFIX_SLOTS"] = "4"
+        assert parse_env_positive_int("STRATA_HRX_PREFIX_SLOTS", None) == 4
+        for bad_ps_env in ("0", "-2", "abc"):
+            os.environ["STRATA_HRX_PREFIX_SLOTS"] = bad_ps_env
+            try:
+                parse_env_positive_int("STRATA_HRX_PREFIX_SLOTS", None)
+                raise AssertionError(f"Expected ValueError for STRATA_HRX_PREFIX_SLOTS={bad_ps_env!r}")
+            except ValueError:
+                pass
+    finally:
+        if old_ps_env is None:
+            os.environ.pop("STRATA_HRX_PREFIX_SLOTS", None)
+        else:
+            os.environ["STRATA_HRX_PREFIX_SLOTS"] = old_ps_env
+
+    df_httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(df_w, raw_think=False))
+    df_port = df_httpd.server_address[1]
+    threading.Thread(target=df_httpd.serve_forever, daemon=True).start()
+    try:
+        code, txt = http_req(df_port, "GET", "/health")
+        dh = json.loads(txt)
+        assert code == 200 and dh["dflash_enabled"] is True and dh["dflash_block"] == 16
+        assert dh["kv_type"] == "q8_0" and dh["kv_offload"] == "gtt"
+        assert dh["suffix"] == "auto" and dh["iq_repack"] == "1"
+        assert dh["prefix_slots"] == 4 and dh["prefix_cache_dir"] == "tmp_kv_cache"
+    finally:
+        df_httpd.shutdown()
+        df_httpd.server_close()
+
     print(
         f"SELF-TEST PASS (v{SERVER_VERSION}): {len(splitter_cases)} splitter cases, {len(muse_cases)} muse cases, ngram auto, "
         "multi-turn LRU cache, crash/respawn/drain, auth/models/400/401/404/413/503 HTTP E2E, "
         "v1.1 arch templates (qwen/gemma/llama3) & offload flags, v1.2 prefill-chunk, v1.3 muse-glimmer, "
-        "v0.1.0 alias/auto-unload/api-unload/tools/reasoning_effort/timings/Anthropic"
+        "v0.1.0 alias/auto-unload/api-unload/tools/reasoning_effort/timings/Anthropic, dflash/kv/suffix/iq-repack/prefix-cache"
     )
     return 0
 
@@ -3021,12 +3221,20 @@ def main():
         env_prefill_chunk = parse_env_positive_int("STRATA_HRX_PREFILL_CHUNK", None)
         env_max_body_bytes = parse_env_positive_int("STRATA_HRX_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES)
         env_vram_budget_mb = parse_env_nonneg_int("STRATA_HRX_VRAM_BUDGET_MB", None)
+        env_dflash_block = parse_env_positive_int("STRATA_HRX_DFLASH_BLOCK", None)
+        env_prefix_slots = parse_env_positive_int("STRATA_HRX_PREFIX_SLOTS", None)
         env_auto_unload = parse_env_nonneg_float("STRATA_HRX_AUTO_UNLOAD", 0.0)
     except ValueError as e:
         print(f"[SERVER] Error: {e}", file=sys.stderr, flush=True)
         sys.exit(1)
 
     env_offload = os.environ.get("STRATA_HRX_OFFLOAD", "").strip().lower()
+    env_kv_type = os.environ.get("STRATA_HRX_KV_TYPE", "").strip().lower()
+    env_kv_offload = os.environ.get("STRATA_HRX_KV_OFFLOAD", "").strip().lower()
+    env_dflash = os.environ.get("STRATA_HRX_DFLASH", "").strip()
+    env_suffix = os.environ.get("STRATA_HRX_SUFFIX", "").strip().lower()
+    env_iq_repack = os.environ.get("STRATA_HRX_IQ_REPACK", "").strip().lower()
+    env_prefix_cache_dir = os.environ.get("STRATA_HRX_PREFIX_CACHE_DIR", "").strip()
     env_chat_template = os.environ.get("STRATA_HRX_CHAT_TEMPLATE", "auto").strip().lower() or "auto"
 
     ap = argparse.ArgumentParser(description="OpenAI-compatible server for standalone HRX-Loom engine")
@@ -3040,6 +3248,14 @@ def main():
     ap.add_argument("--prefill-chunk", type=int, default=env_prefill_chunk, help="Prefill batch chunk size passed to engine (>= 1, or STRATA_HRX_PREFILL_CHUNK)")
     ap.add_argument("--vram-budget-mb", type=int, default=env_vram_budget_mb, help="VRAM budget in MiB for engine offload (0=auto, or STRATA_HRX_VRAM_BUDGET_MB)")
     ap.add_argument("--offload", choices=VALID_OFFLOAD_MODES, default=env_offload or None, help="Offload mode: auto|gtt|staging|none (or STRATA_HRX_OFFLOAD)")
+    ap.add_argument("--kv-type", choices=VALID_KV_TYPES, default=env_kv_type or None, help="KV cache type: f32|f16|q8_0 (or STRATA_HRX_KV_TYPE)")
+    ap.add_argument("--kv-offload", choices=VALID_KV_OFFLOAD_MODES, default=env_kv_offload or None, help="KV cache placement: auto|vram|gtt (or STRATA_HRX_KV_OFFLOAD)")
+    ap.add_argument("--dflash", default=env_dflash, help="Optional DFlash-2 drafter GGUF path (or STRATA_HRX_DFLASH)")
+    ap.add_argument("--dflash-block", type=int, default=env_dflash_block, help="Optional DFlash-2 block size (>= 1, or STRATA_HRX_DFLASH_BLOCK)")
+    ap.add_argument("--suffix", choices=VALID_AUTO_TOGGLE_MODES, default=env_suffix or None, help="SuffixDrafter mode: auto|0|1 (or STRATA_HRX_SUFFIX)")
+    ap.add_argument("--iq-repack", choices=VALID_AUTO_TOGGLE_MODES, default=env_iq_repack or None, help="Lossless RepackR4 mode: auto|0|1 (or STRATA_HRX_IQ_REPACK)")
+    ap.add_argument("--prefix-slots", type=int, default=env_prefix_slots, help="KV prefix cache slot count (>= 1, or STRATA_HRX_PREFIX_SLOTS)")
+    ap.add_argument("--prefix-cache-dir", default=env_prefix_cache_dir, help="Optional KV prefix cache disk persistence directory (or STRATA_HRX_PREFIX_CACHE_DIR)")
     ap.add_argument("--chat-template", choices=VALID_CHAT_TEMPLATES, default=env_chat_template if env_chat_template in VALID_CHAT_TEMPLATES else "auto", help="Chat template override: auto|qwen|gemma|llama3|muse (or STRATA_HRX_CHAT_TEMPLATE)")
     ap.add_argument("--auto-unload", type=float, default=env_auto_unload, help="Idle seconds before unloading engine (0=disabled, or STRATA_HRX_AUTO_UNLOAD)")
     ap.add_argument("--mtp", type=int, default=3)
@@ -3061,6 +3277,24 @@ def main():
 
     if env_offload and env_offload not in VALID_OFFLOAD_MODES and args.offload == env_offload:
         print(f"[SERVER] Error: Invalid STRATA_HRX_OFFLOAD={env_offload!r}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if env_kv_type and env_kv_type not in VALID_KV_TYPES and args.kv_type == env_kv_type:
+        print(f"[SERVER] Error: Invalid STRATA_HRX_KV_TYPE={env_kv_type!r}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if env_kv_offload and env_kv_offload not in VALID_KV_OFFLOAD_MODES and args.kv_offload == env_kv_offload:
+        print(f"[SERVER] Error: Invalid STRATA_HRX_KV_OFFLOAD={env_kv_offload!r}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if env_suffix and env_suffix not in VALID_AUTO_TOGGLE_MODES and args.suffix == env_suffix:
+        print(f"[SERVER] Error: Invalid STRATA_HRX_SUFFIX={env_suffix!r}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if env_iq_repack and env_iq_repack not in VALID_AUTO_TOGGLE_MODES and args.iq_repack == env_iq_repack:
+        print(f"[SERVER] Error: Invalid STRATA_HRX_IQ_REPACK={env_iq_repack!r}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if args.dflash_block is not None and args.dflash_block < 1:
+        print(f"[SERVER] Error: --dflash-block must be an integer >= 1, got {args.dflash_block}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if args.prefix_slots is not None and args.prefix_slots < 1:
+        print(f"[SERVER] Error: --prefix-slots must be an integer >= 1, got {args.prefix_slots}", file=sys.stderr, flush=True)
         sys.exit(1)
     if not math.isfinite(args.auto_unload) or args.auto_unload < 0.0:
         print(f"[SERVER] Error: --auto-unload must be a non-negative number, got {args.auto_unload}", file=sys.stderr, flush=True)
@@ -3091,6 +3325,14 @@ def main():
             prefill_chunk=args.prefill_chunk,
             vram_budget_mb=args.vram_budget_mb,
             offload=args.offload or "",
+            dflash=args.dflash,
+            dflash_block=args.dflash_block,
+            kv_type=args.kv_type or "",
+            kv_offload=args.kv_offload or "",
+            suffix=args.suffix or "",
+            iq_repack=args.iq_repack or "",
+            prefix_slots=args.prefix_slots,
+            prefix_cache_dir=args.prefix_cache_dir,
             alias=args.alias,
             loom_bin_dir=loom_bin_dir,
         )
@@ -3133,6 +3375,10 @@ def main():
         f"mtp={args.mtp}, draft_vocab={args.draft_vocab}, max_seq={args.max_seq}, "
         f"prefill_chunk={args.prefill_chunk}, "
         f"vram_budget_mb={args.vram_budget_mb}, offload={args.offload or 'default'}, "
+        f"kv_type={args.kv_type or 'default'}, kv_offload={args.kv_offload or 'default'}, "
+        f"dflash={args.dflash or 'off'}, dflash_block={args.dflash_block}, "
+        f"suffix={args.suffix or 'default'}, iq_repack={args.iq_repack or 'default'}, "
+        f"prefix_slots={args.prefix_slots}, prefix_cache_dir={args.prefix_cache_dir or 'off'}, "
         f"auto_unload={args.auto_unload}, "
         f"raw_think={args.raw_think}, chat_prefix_cache={not args.no_chat_prefix_cache}, "
         f"auth={'on' if args.api_key else 'off'})",

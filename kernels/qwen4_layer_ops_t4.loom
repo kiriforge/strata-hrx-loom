@@ -2062,3 +2062,453 @@ kernel.def @mtp_eh_norm_pooled_f32() {
   }
   kernel.return
 }
+
+// ===========================================================================
+// exp/dflash-kv Item 2: Qwen4 QSA T=4 Verify F16 & Q8_0 KV Cache Ops (Wave32 & Wave64 safe!)
+//   Q8_0 KV layout: 34 B / 32 elems = [f16 d (2B), 32 x i8 qs (32B)]
+// ===========================================================================
+func.def inline @qt_store_q8_0_kv_blk(%kv_na: buffer, %blk_idx: index, %lane: index, %xv: f32) {
+  %c0 = index.constant 0 : index
+  %c32 = index.constant 32 : index
+  %blk_b = index.constant 34 : offset
+  %qs_off = index.constant 2 : offset
+  %zero = scalar.constant 0.0 : f32
+  %c127 = scalar.constant 127.0 : f32
+  %c_neg127 = scalar.constant -127.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %neg_half = scalar.constant -0.5 : f32
+  %sg = target.subgroup.size : index
+  %is_w32 = index.cmp eq, %sg, %c32 : index
+  scf.if %is_w32 {
+    %ax = scalar.absf %xv : f32
+    %amax = kernel.subgroup.reduce<maxnumf> %ax : f32
+    %dq = scalar.divf %amax, %c127 : f32
+    %nz = scalar.cmpf ogt, %dq, %zero : f32
+    %inv_dr = scalar.divf %c127, %amax : f32
+    %inv_d = scf.select %nz, %inv_dr, %zero : f32
+    %scaled = scalar.mulf %xv, %inv_d : f32
+    %cl0 = scalar.maxnumf %scaled, %c_neg127 : f32
+    %cl1 = scalar.minnumf %cl0, %c127 : f32
+    %is_neg = scalar.cmpf olt, %cl1, %zero : f32
+    %bias = scf.select %is_neg, %neg_half, %half : f32
+    %rnd = scalar.addf %cl1, %bias : f32
+    %qi = scalar.fptosi %rnd : f32 to i32
+    %qb = scalar.trunci %qi : i32 to i8
+    %bo = index.scale %blk_idx, %blk_b : index, offset -> offset
+    %qa = index.add %bo, %qs_off : offset
+    %qv = buffer.view %kv_na[%qa] : buffer -> view<32xi8>
+    view.store %qb, %qv[%lane] : i8, view<32xi8>
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %dv = buffer.view %kv_na[%bo] : buffer -> view<1xf16>
+      %df16 = scalar.fptrunc %dq : f32 to f16
+      view.store %df16, %dv[%c0] : f16, view<1xf16>
+    }
+  } else {
+    %is_lo = index.cmp ult, %lane, %c32 : index
+    %lane32 = index.rem %lane, %c32 : index
+    %ax = scalar.absf %xv : f32
+    %ax0 = scf.select %is_lo, %ax, %zero : f32
+    %amax0 = kernel.subgroup.reduce<maxnumf> %ax0 : f32
+    %ax1 = scf.select %is_lo, %zero, %ax : f32
+    %amax1 = kernel.subgroup.reduce<maxnumf> %ax1 : f32
+    %amax = scf.select %is_lo, %amax0, %amax1 : f32
+    %dq = scalar.divf %amax, %c127 : f32
+    %nz = scalar.cmpf ogt, %dq, %zero : f32
+    %inv_dr = scalar.divf %c127, %amax : f32
+    %inv_d = scf.select %nz, %inv_dr, %zero : f32
+    %scaled = scalar.mulf %xv, %inv_d : f32
+    %cl0 = scalar.maxnumf %scaled, %c_neg127 : f32
+    %cl1 = scalar.minnumf %cl0, %c127 : f32
+    %is_neg = scalar.cmpf olt, %cl1, %zero : f32
+    %bias = scf.select %is_neg, %neg_half, %half : f32
+    %rnd = scalar.addf %cl1, %bias : f32
+    %qi = scalar.fptosi %rnd : f32 to i32
+    %qb = scalar.trunci %qi : i32 to i8
+    %bo = index.scale %blk_idx, %blk_b : index, offset -> offset
+    %qa = index.add %bo, %qs_off : offset
+    %qv = buffer.view %kv_na[%qa] : buffer -> view<32xi8>
+    view.store %qb, %qv[%lane32] : i8, view<32xi8>
+    %is0 = index.cmp eq, %lane32, %c0 : index
+    scf.if %is0 {
+      %dv = buffer.view %kv_na[%bo] : buffer -> view<1xf16>
+      %df16 = scalar.fptrunc %dq : f32 to f16
+      view.store %df16, %dv[%c0] : f16, view<1xf16>
+    }
+  }
+  func.return
+}
+
+func.def inline @qt_load_q8_0_kv_elem(%kv_na: buffer, %slot: index, %kh: index, %d: index, %hkv: index, %hd_b: index) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c32 = index.constant 32 : index
+  %blk_b = index.constant 34 : offset
+  %qs_off = index.constant 2 : offset
+  %sk = index.madd %slot, %hkv, %kh : index
+  %b_in_h = index.div %d, %c32 : index
+  %l32 = index.rem %d, %c32 : index
+  %blk = index.madd %sk, %hd_b, %b_in_h : index
+  %bo = index.scale %blk, %blk_b : index, offset -> offset
+  %qa = index.add %bo, %qs_off : offset
+  %dv = buffer.view %kv_na[%bo] : buffer -> view<1xf16>
+  %qv = buffer.view %kv_na[%qa] : buffer -> view<32xi8>
+  %dh = view.load %dv[%c0] : view<1xf16> -> f16
+  %df = scalar.extf %dh : f16 to f32
+  %qi = view.load %qv[%l32] : view<32xi8> -> i8
+  %q32 = scalar.extsi %qi : i8 to i32
+  %qf = scalar.sitofp %q32 : i32 to f32
+  %res = scalar.mulf %df, %qf : f32
+  func.return %res : f32
+}
+
+kernel.def @qsa_prep_rope_kv_t4_f16kv() {
+  %u = index.constant 1 : index
+  %hq = config.get @qt.qsa_hq : index
+  %hkv = config.get @qt.qsa_hkv : index
+  %hd = config.get @qt.qsa_hd : index
+  %bt = config.get @qt.batch : index
+  %gx = index.add %hq, %hkv : index
+  kernel.launch.config workgroups(%gx, %bt, %u) workgroup_size(%hd, %u, %u) : index
+} launch(%q_full: buffer, %k_raw: buffer, %v_raw: buffer, %qn: buffer, %kn: buffer, %cos_sin: buffer, %pos_buf: buffer, %q_rot: buffer, %k_cache: buffer, %v_cache: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %lds_bytes = index.constant 256 : offset
+  %hq = config.get @qt.qsa_hq : index
+  %hkv = config.get @qt.qsa_hkv : index
+  %hd = config.get @qt.qsa_hd : index
+  %hd2 = index.mul %c2, %hd : index
+  %max_seq = config.get @qt.qsa_max_seq : index
+  %bx = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %one = scalar.constant 1.0 : f32
+  %eps = scalar.constant 1e-6 : f32
+  %hd_i = index.cast %hd : index to i32
+  %hd_f = scalar.sitofp %hd_i : i32 to f32
+  %qf_na, %kr_na, %vr_na, %qn_na, %kn_na, %cs_na, %pb_na, %qr_na, %kc_na, %vc_na = buffer.assume.noalias %q_full, %k_raw, %v_raw, %qn, %kn, %cos_sin, %pos_buf, %q_rot, %k_cache, %v_cache : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %qfv = buffer.view %qf_na[%base] : buffer -> view<4x[%hq]x[%hd2]xf32>
+  %krv = buffer.view %kr_na[%base] : buffer -> view<4x[%hkv]x[%hd]xf32>
+  %vrv = buffer.view %vr_na[%base] : buffer -> view<4x[%hkv]x[%hd]xf32>
+  %qnv = buffer.view %qn_na[%base] : buffer -> view<[%hd]xf32>
+  %knv = buffer.view %kn_na[%base] : buffer -> view<[%hd]xf32>
+  %csv = buffer.view %cs_na[%base] : buffer -> view<[%max_seq]x32x2xf32>
+  %pbv = buffer.view %pb_na[%base] : buffer -> view<1xi32>
+  %qrv = buffer.view %qr_na[%base] : buffer -> view<4x[%hq]x[%hd]xf32>
+  %kcv = buffer.view %kc_na[%base] : buffer -> view<[%max_seq]x[%hkv]x[%hd]xf16>
+  %vcv = buffer.view %vc_na[%base] : buffer -> view<[%max_seq]x[%hkv]x[%hd]xf16>
+  %pos_i = view.load %pbv[%c0] : view<1xi32> -> i32
+  %pos_base = index.cast %pos_i : i32 to index
+  %pos_raw = index.add %pos_base, %t : index
+  %pos = index.assume %pos_raw [ge(%pos_raw, 0), lt(%pos_raw, %max_seq)] : index
+  %is_q = index.cmp ult, %bx, %hq : index
+  %kh_raw = index.sub %bx, %hq : index
+  %kh = scf.select %is_q, %c0, %kh_raw : index
+  %qh = scf.select %is_q, %bx, %c0 : index
+  %vq = view.load %qfv[%t, %qh, %tid] : view<4x[%hq]x[%hd2]xf32> -> f32
+  %vk = view.load %krv[%t, %kh, %tid] : view<4x[%hkv]x[%hd]xf32> -> f32
+  %x = scf.select %is_q, %vq, %vk : f32
+  %wq = view.load %qnv[%tid] : view<[%hd]xf32> -> f32
+  %wk = view.load %knv[%tid] : view<[%hd]xf32> -> f32
+  %w = scf.select %is_q, %wq, %wk : f32
+  %xsq = scalar.mulf %x, %x : f32
+  %tot_sq = kernel.workgroup.reduce<addf> %xsq : f32
+  %mean = scalar.divf %tot_sq, %hd_f : f32
+  %ve = scalar.addf %mean, %eps : f32
+  %rms = scalar.sqrtf %ve : f32
+  %inv = scalar.divf %one, %rms : f32
+  %xn = scalar.mulf %x, %inv : f32
+  %yn = scalar.mulf %xn, %w : f32
+  %lds = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %ldsv = buffer.view %lds[%base] : buffer -> view<64xf32>
+  %in_rot = index.cmp ult, %tid, %c64 : index
+  scf.if %in_rot { view.store %yn, %ldsv[%tid] : f32, view<64xf32> }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %out_val = scf.if %in_rot -> (f32) {
+    %p = index.rem %tid, %c32 : index
+    %p32 = index.add %p, %c32 : index
+    %a = view.load %ldsv[%p] : view<64xf32> -> f32
+    %b = view.load %ldsv[%p32] : view<64xf32> -> f32
+    %cs = view.load %csv[%pos, %p, %c0] : view<[%max_seq]x32x2xf32> -> f32
+    %sn = view.load %csv[%pos, %p, %c1] : view<[%max_seq]x32x2xf32> -> f32
+    %ac = scalar.mulf %a, %cs : f32
+    %bs = scalar.mulf %b, %sn : f32
+    %as = scalar.mulf %a, %sn : f32
+    %bc = scalar.mulf %b, %cs : f32
+    %r_lo = scalar.subf %ac, %bs : f32
+    %r_hi = scalar.addf %as, %bc : f32
+    %is_lo = index.cmp ult, %tid, %c32 : index
+    %rv = scf.select %is_lo, %r_lo, %r_hi : f32
+    scf.yield %rv : f32
+  } else {
+    scf.yield %yn : f32
+  }
+  scf.if %is_q {
+    view.store %out_val, %qrv[%t, %qh, %tid] : f32, view<4x[%hq]x[%hd]xf32>
+  } else {
+    %kh_v = scalar.fptrunc %out_val : f32 to f16
+    view.store %kh_v, %kcv[%pos, %kh, %tid] : f16, view<[%max_seq]x[%hkv]x[%hd]xf16>
+    %vv = view.load %vrv[%t, %kh, %tid] : view<4x[%hkv]x[%hd]xf32> -> f32
+    %vh_v = scalar.fptrunc %vv : f32 to f16
+    view.store %vh_v, %vcv[%pos, %kh, %tid] : f16, view<[%max_seq]x[%hkv]x[%hd]xf16>
+  }
+  kernel.return
+}
+
+kernel.def @qsa_prep_rope_kv_t4_q8kv() {
+  %u = index.constant 1 : index
+  %hq = config.get @qt.qsa_hq : index
+  %hkv = config.get @qt.qsa_hkv : index
+  %hd = config.get @qt.qsa_hd : index
+  %bt = config.get @qt.batch : index
+  %gx = index.add %hq, %hkv : index
+  kernel.launch.config workgroups(%gx, %bt, %u) workgroup_size(%hd, %u, %u) : index
+} launch(%q_full: buffer, %k_raw: buffer, %v_raw: buffer, %qn: buffer, %kn: buffer, %cos_sin: buffer, %pos_buf: buffer, %q_rot: buffer, %k_cache: buffer, %v_cache: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %lds_bytes = index.constant 256 : offset
+  %hq = config.get @qt.qsa_hq : index
+  %hkv = config.get @qt.qsa_hkv : index
+  %hd = config.get @qt.qsa_hd : index
+  %hd_b = index.div %hd, %c32 : index
+  %hd2 = index.mul %c2, %hd : index
+  %max_seq = config.get @qt.qsa_max_seq : index
+  %bx = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %one = scalar.constant 1.0 : f32
+  %eps = scalar.constant 1e-6 : f32
+  %hd_i = index.cast %hd : index to i32
+  %hd_f = scalar.sitofp %hd_i : i32 to f32
+  %qf_na, %kr_na, %vr_na, %qn_na, %kn_na, %cs_na, %pb_na, %qr_na, %kc_na, %vc_na = buffer.assume.noalias %q_full, %k_raw, %v_raw, %qn, %kn, %cos_sin, %pos_buf, %q_rot, %k_cache, %v_cache : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %qfv = buffer.view %qf_na[%base] : buffer -> view<4x[%hq]x[%hd2]xf32>
+  %krv = buffer.view %kr_na[%base] : buffer -> view<4x[%hkv]x[%hd]xf32>
+  %vrv = buffer.view %vr_na[%base] : buffer -> view<4x[%hkv]x[%hd]xf32>
+  %qnv = buffer.view %qn_na[%base] : buffer -> view<[%hd]xf32>
+  %knv = buffer.view %kn_na[%base] : buffer -> view<[%hd]xf32>
+  %csv = buffer.view %cs_na[%base] : buffer -> view<[%max_seq]x32x2xf32>
+  %pbv = buffer.view %pb_na[%base] : buffer -> view<1xi32>
+  %qrv = buffer.view %qr_na[%base] : buffer -> view<4x[%hq]x[%hd]xf32>
+  %pos_i = view.load %pbv[%c0] : view<1xi32> -> i32
+  %pos_base = index.cast %pos_i : i32 to index
+  %pos_raw = index.add %pos_base, %t : index
+  %pos = index.assume %pos_raw [ge(%pos_raw, 0), lt(%pos_raw, %max_seq)] : index
+  %is_q = index.cmp ult, %bx, %hq : index
+  %kh_raw = index.sub %bx, %hq : index
+  %kh = scf.select %is_q, %c0, %kh_raw : index
+  %qh = scf.select %is_q, %bx, %c0 : index
+  %vq = view.load %qfv[%t, %qh, %tid] : view<4x[%hq]x[%hd2]xf32> -> f32
+  %vk = view.load %krv[%t, %kh, %tid] : view<4x[%hkv]x[%hd]xf32> -> f32
+  %x = scf.select %is_q, %vq, %vk : f32
+  %wq = view.load %qnv[%tid] : view<[%hd]xf32> -> f32
+  %wk = view.load %knv[%tid] : view<[%hd]xf32> -> f32
+  %w = scf.select %is_q, %wq, %wk : f32
+  %xsq = scalar.mulf %x, %x : f32
+  %tot_sq = kernel.workgroup.reduce<addf> %xsq : f32
+  %mean = scalar.divf %tot_sq, %hd_f : f32
+  %ve = scalar.addf %mean, %eps : f32
+  %rms = scalar.sqrtf %ve : f32
+  %inv = scalar.divf %one, %rms : f32
+  %xn = scalar.mulf %x, %inv : f32
+  %yn = scalar.mulf %xn, %w : f32
+  %lds = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %ldsv = buffer.view %lds[%base] : buffer -> view<64xf32>
+  %in_rot = index.cmp ult, %tid, %c64 : index
+  scf.if %in_rot { view.store %yn, %ldsv[%tid] : f32, view<64xf32> }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %out_val = scf.if %in_rot -> (f32) {
+    %p = index.rem %tid, %c32 : index
+    %p32 = index.add %p, %c32 : index
+    %a = view.load %ldsv[%p] : view<64xf32> -> f32
+    %b = view.load %ldsv[%p32] : view<64xf32> -> f32
+    %cs = view.load %csv[%pos, %p, %c0] : view<[%max_seq]x32x2xf32> -> f32
+    %sn = view.load %csv[%pos, %p, %c1] : view<[%max_seq]x32x2xf32> -> f32
+    %ac = scalar.mulf %a, %cs : f32
+    %bs = scalar.mulf %b, %sn : f32
+    %as = scalar.mulf %a, %sn : f32
+    %bc = scalar.mulf %b, %cs : f32
+    %r_lo = scalar.subf %ac, %bs : f32
+    %r_hi = scalar.addf %as, %bc : f32
+    %is_lo = index.cmp ult, %tid, %c32 : index
+    %rv = scf.select %is_lo, %r_lo, %r_hi : f32
+    scf.yield %rv : f32
+  } else {
+    scf.yield %yn : f32
+  }
+  scf.if %is_q {
+    view.store %out_val, %qrv[%t, %qh, %tid] : f32, view<4x[%hq]x[%hd]xf32>
+  } else {
+    %sk = index.madd %pos, %hkv, %kh : index
+    %b_in_h = index.div %tid, %c32 : index
+    %blk = index.madd %sk, %hd_b, %b_in_h : index
+    func.call @qt_store_q8_0_kv_blk(%kc_na, %blk, %lane, %out_val) : (buffer, index, index, f32) -> ()
+    %vv = view.load %vrv[%t, %kh, %tid] : view<4x[%hkv]x[%hd]xf32> -> f32
+    func.call @qt_store_q8_0_kv_blk(%vc_na, %blk, %lane, %vv) : (buffer, index, index, f32) -> ()
+  }
+  kernel.return
+}
+
+kernel.def @qsa_decode_attn_gate_q8_1_t4_f16kv() {
+  %u = index.constant 1 : index
+  %hq = config.get @qt.qsa_hq : index
+  %bt = config.get @qt.batch : index
+  %hd = config.get @qt.qsa_hd : index
+  kernel.launch.config workgroups(%hq, %bt, %u) workgroup_size(%hd, %u, %u) : index
+} launch(%q_rot: buffer, %q_full: buffer, %k_cache: buffer, %v_cache: buffer, %pos_buf: buffer, %y: buffer, %q8_out: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %hq = config.get @qt.qsa_hq : index
+  %hkv = config.get @qt.qsa_hkv : index
+  %hd = config.get @qt.qsa_hd : index
+  %hd2 = index.mul %c2, %hd : index
+  %gqa = index.div %hq, %hkv : index
+  %max_seq = config.get @qt.qsa_max_seq : index
+  %h = kernel.workgroup.id<x> : index
+  %bt_i = kernel.workgroup.id<y> : index
+  %d = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %kh = index.div %h, %gqa : index
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %neg_inf = scalar.constant -1e+30 : f32
+  %hd_i = index.cast %hd : index to i32
+  %hd_f = scalar.sitofp %hd_i : i32 to f32
+  %sqrt_hd = scalar.sqrtf %hd_f : f32
+  %scale = scalar.divf %one, %sqrt_hd : f32
+  %qr_na, %qf_na, %kc_na, %vc_na, %pb_na, %y_na, %q_na = buffer.assume.noalias %q_rot, %q_full, %k_cache, %v_cache, %pos_buf, %y, %q8_out : buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %qrv = buffer.view %qr_na[%base] : buffer -> view<4x[%hq]x[%hd]xf32>
+  %qfv = buffer.view %qf_na[%base] : buffer -> view<4x[%hq]x[%hd2]xf32>
+  %kcv = buffer.view %kc_na[%base] : buffer -> view<[%max_seq]x[%hkv]x[%hd]xf16>
+  %vcv = buffer.view %vc_na[%base] : buffer -> view<[%max_seq]x[%hkv]x[%hd]xf16>
+  %pbv = buffer.view %pb_na[%base] : buffer -> view<1xi32>
+  %yv = buffer.view %y_na[%base] : buffer -> view<4x[%hq]x[%hd]xf32>
+  %pos_i = view.load %pbv[%c0] : view<1xi32> -> i32
+  %pos_base = index.cast %pos_i : i32 to index
+  %pos_raw = index.add %pos_base, %bt_i : index
+  %pos = index.assume %pos_raw [ge(%pos_raw, 0), lt(%pos_raw, %max_seq)] : index
+  %t_end = index.add %pos, %c1 : index
+  %qd = view.load %qrv[%bt_i, %h, %d] : view<4x[%hq]x[%hd]xf32> -> f32
+  %m_fin, %l_fin, %acc_fin = scf.for %t = [%c0 to %t_end step %c1](%m = %neg_inf : f32, %l = %zero : f32, %acc = %zero : f32) -> (f32, f32, f32) {
+    %kdh = view.load %kcv[%t, %kh, %d] : view<[%max_seq]x[%hkv]x[%hd]xf16> -> f16
+    %kd = scalar.extf %kdh : f16 to f32
+    %pr = scalar.mulf %qd, %kd : f32
+    %dot = kernel.workgroup.reduce<addf> %pr : f32
+    %sc = scalar.mulf %dot, %scale : f32
+    %m_new = scalar.maxnumf %m, %sc : f32
+    %dm = scalar.subf %m, %m_new : f32
+    %alpha = scalar.expf<afn> %dm : f32
+    %ds = scalar.subf %sc, %m_new : f32
+    %beta = scalar.expf<afn> %ds : f32
+    %l_sc = scalar.mulf %l, %alpha : f32
+    %l_new = scalar.addf %l_sc, %beta : f32
+    %vdh = view.load %vcv[%t, %kh, %d] : view<[%max_seq]x[%hkv]x[%hd]xf16> -> f16
+    %vd = scalar.extf %vdh : f16 to f32
+    %a_sc = scalar.mulf %acc, %alpha : f32
+    %bv = scalar.mulf %beta, %vd : f32
+    %a_new = scalar.addf %a_sc, %bv : f32
+    scf.yield %m_new, %l_new, %a_new : f32, f32, f32
+  }
+  %o = scalar.divf %acc_fin, %l_fin : f32
+  %gd_idx = index.add %hd, %d : index
+  %gate = view.load %qfv[%bt_i, %h, %gd_idx] : view<4x[%hq]x[%hd2]xf32> -> f32
+  %sg = func.call @qt_sigmoid(%gate) : (f32) -> (f32)
+  %out = scalar.mulf %o, %sg : f32
+  view.store %out, %yv[%bt_i, %h, %d] : f32, view<4x[%hq]x[%hd]xf32>
+  %nb_per_h = index.div %hd, %c32 : index
+  %nb_per_t = index.mul %hq, %nb_per_h : index
+  %qt = index.mul %bt_i, %nb_per_t : index
+  %qb0 = index.mul %h, %nb_per_h : index
+  %qb1 = index.add %qt, %qb0 : index
+  %blk_in_h = index.div %d, %c32 : index
+  %qb = index.add %qb1, %blk_in_h : index
+  func.call @qt_store_q8_1_warp(%q_na, %qb, %lane, %out) : (buffer, index, index, f32) -> ()
+  kernel.return
+}
+
+kernel.def @qsa_decode_attn_gate_q8_1_t4_q8kv() {
+  %u = index.constant 1 : index
+  %hq = config.get @qt.qsa_hq : index
+  %bt = config.get @qt.batch : index
+  %hd = config.get @qt.qsa_hd : index
+  kernel.launch.config workgroups(%hq, %bt, %u) workgroup_size(%hd, %u, %u) : index
+} launch(%q_rot: buffer, %q_full: buffer, %k_cache: buffer, %v_cache: buffer, %pos_buf: buffer, %y: buffer, %q8_out: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %hq = config.get @qt.qsa_hq : index
+  %hkv = config.get @qt.qsa_hkv : index
+  %hd = config.get @qt.qsa_hd : index
+  %hd_b = index.div %hd, %c32 : index
+  %hd2 = index.mul %c2, %hd : index
+  %gqa = index.div %hq, %hkv : index
+  %max_seq = config.get @qt.qsa_max_seq : index
+  %h = kernel.workgroup.id<x> : index
+  %bt_i = kernel.workgroup.id<y> : index
+  %d = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %kh = index.div %h, %gqa : index
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %neg_inf = scalar.constant -1e+30 : f32
+  %hd_i = index.cast %hd : index to i32
+  %hd_f = scalar.sitofp %hd_i : i32 to f32
+  %sqrt_hd = scalar.sqrtf %hd_f : f32
+  %scale = scalar.divf %one, %sqrt_hd : f32
+  %qr_na, %qf_na, %kc_na, %vc_na, %pb_na, %y_na, %q_na = buffer.assume.noalias %q_rot, %q_full, %k_cache, %v_cache, %pos_buf, %y, %q8_out : buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %qrv = buffer.view %qr_na[%base] : buffer -> view<4x[%hq]x[%hd]xf32>
+  %qfv = buffer.view %qf_na[%base] : buffer -> view<4x[%hq]x[%hd2]xf32>
+  %pbv = buffer.view %pb_na[%base] : buffer -> view<1xi32>
+  %yv = buffer.view %y_na[%base] : buffer -> view<4x[%hq]x[%hd]xf32>
+  %pos_i = view.load %pbv[%c0] : view<1xi32> -> i32
+  %pos_base = index.cast %pos_i : i32 to index
+  %pos_raw = index.add %pos_base, %bt_i : index
+  %pos = index.assume %pos_raw [ge(%pos_raw, 0), lt(%pos_raw, %max_seq)] : index
+  %t_end = index.add %pos, %c1 : index
+  %qd = view.load %qrv[%bt_i, %h, %d] : view<4x[%hq]x[%hd]xf32> -> f32
+  %m_fin, %l_fin, %acc_fin = scf.for %t = [%c0 to %t_end step %c1](%m = %neg_inf : f32, %l = %zero : f32, %acc = %zero : f32) -> (f32, f32, f32) {
+    %kd = func.call @qt_load_q8_0_kv_elem(%kc_na, %t, %kh, %d, %hkv, %hd_b) : (buffer, index, index, index, index, index) -> (f32)
+    %pr = scalar.mulf %qd, %kd : f32
+    %dot = kernel.workgroup.reduce<addf> %pr : f32
+    %sc = scalar.mulf %dot, %scale : f32
+    %m_new = scalar.maxnumf %m, %sc : f32
+    %dm = scalar.subf %m, %m_new : f32
+    %alpha = scalar.expf<afn> %dm : f32
+    %ds = scalar.subf %sc, %m_new : f32
+    %beta = scalar.expf<afn> %ds : f32
+    %l_sc = scalar.mulf %l, %alpha : f32
+    %l_new = scalar.addf %l_sc, %beta : f32
+    %vd = func.call @qt_load_q8_0_kv_elem(%vc_na, %t, %kh, %d, %hkv, %hd_b) : (buffer, index, index, index, index, index) -> (f32)
+    %a_sc = scalar.mulf %acc, %alpha : f32
+    %bv = scalar.mulf %beta, %vd : f32
+    %a_new = scalar.addf %a_sc, %bv : f32
+    scf.yield %m_new, %l_new, %a_new : f32, f32, f32
+  }
+  %o = scalar.divf %acc_fin, %l_fin : f32
+  %gd_idx = index.add %hd, %d : index
+  %gate = view.load %qfv[%bt_i, %h, %gd_idx] : view<4x[%hq]x[%hd2]xf32> -> f32
+  %sg = func.call @qt_sigmoid(%gate) : (f32) -> (f32)
+  %out = scalar.mulf %o, %sg : f32
+  view.store %out, %yv[%bt_i, %h, %d] : f32, view<4x[%hq]x[%hd]xf32>
+  %nb_per_h = index.div %hd, %c32 : index
+  %nb_per_t = index.mul %hq, %nb_per_h : index
+  %qt = index.mul %bt_i, %nb_per_t : index
+  %qb0 = index.mul %h, %nb_per_h : index
+  %qb1 = index.add %qt, %qb0 : index
+  %blk_in_h = index.div %d, %c32 : index
+  %qb = index.add %qb1, %blk_in_h : index
+  func.call @qt_store_q8_1_warp(%q_na, %qb, %lane, %out) : (buffer, index, index, f32) -> ()
+  kernel.return
+}
