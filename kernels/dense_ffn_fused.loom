@@ -964,3 +964,445 @@ kernel.def @gemv_gu_act_iq2_s_dp4a() {
   }
   kernel.return
 }
+
+// ===========================================================================
+// Epilogue Fusion: gate+up+act -> direct Q8_1 block store (1 WG = 32 rows = 1 Q8_1 blk)
+// Safe for Wave32 (nw=8, rpw=4) AND Wave64 (nw=4, rpw=8). Zero extra LDS for reduction.
+// ===========================================================================
+func.def inline @gu_store_q8_1_from_lds32(%q_na: buffer, %lds_out: buffer, %q8_blk: index, %subg: index, %lane: index) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %blk_b = index.constant 36 : offset
+  %qs_off = index.constant 4 : offset
+  %zero = scalar.constant 0.0 : f32
+  %c127 = scalar.constant 127.0 : f32
+  %c_neg127 = scalar.constant -127.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %neg_half = scalar.constant -0.5 : f32
+  %is_s0 = index.cmp eq, %subg, %c0 : index
+  scf.if %is_s0 {
+    %lv = buffer.view %lds_out[%base] : buffer -> view<32xf32>
+    %is_l32 = index.cmp ult, %lane, %c32 : index
+    %xv = scf.if %is_l32 -> (f32) {
+      %r = view.load %lv[%lane] : view<32xf32> -> f32
+      scf.yield %r : f32
+    } else {
+      scf.yield %zero : f32
+    }
+    %ax = scalar.absf %xv : f32
+    // Wave64 lanes 32..63 contribute 0.0, which is neutral for maxnumf(|x|) and addf(x).
+    %amax = kernel.subgroup.reduce<maxnumf> %ax : f32
+    %sx = kernel.subgroup.reduce<addf> %xv : f32
+    scf.if %is_l32 {
+      %dq = scalar.divf %amax, %c127 : f32
+      %nz = scalar.cmpf ogt, %dq, %zero : f32
+      %inv_dr = scalar.divf %c127, %amax : f32
+      %inv_d = scf.select %nz, %inv_dr, %zero : f32
+      %scaled = scalar.mulf %xv, %inv_d : f32
+      %cl0 = scalar.maxnumf %scaled, %c_neg127 : f32
+      %cl1 = scalar.minnumf %cl0, %c127 : f32
+      %is_neg = scalar.cmpf olt, %cl1, %zero : f32
+      %bias = scf.select %is_neg, %neg_half, %half : f32
+      %rnd = scalar.addf %cl1, %bias : f32
+      %qi = scalar.fptosi %rnd : f32 to i32
+      %qb = scalar.trunci %qi : i32 to i8
+      %bo = index.scale %q8_blk, %blk_b : index, offset -> offset
+      %qa = index.add %bo, %qs_off : offset
+      %qv = buffer.view %q_na[%qa] : buffer -> view<32xi8>
+      view.store %qb, %qv[%lane] : i8, view<32xi8>
+      %is0 = index.cmp eq, %lane, %c0 : index
+      scf.if %is0 {
+        %hv = buffer.view %q_na[%bo] : buffer -> view<2xf16>
+        %df16 = scalar.fptrunc %dq : f32 to f16
+        %sf16 = scalar.fptrunc %sx : f32 to f16
+        view.store %df16, %hv[%c0] : f16, view<2xf16>
+        view.store %sf16, %hv[%c1] : f16, view<2xf16>
+      }
+    }
+  }
+  func.return
+}
+
+// 1Q. Q4_K (144 B / 256w) gate+up+act -> Q8_1 (rows % 32 == 0)
+kernel.def @gemv_gu_act_q4_k_q8_1() {
+  %u = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %rows = config.get @gu.rows : index
+  %wg = config.get @gu.wg : index
+  %gx = index.div %rows, %c32 : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%wg_w: buffer, %wu_w: buffer, %x_q8: buffer, %out_q8: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %blk_b = index.constant 144 : offset
+  %lds_out_b = index.constant 128 : offset
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @gu.rows : index
+  %bpr = config.get @gu.bpr : index
+  %wg = config.get @gu.wg : index
+  %act = config.get @gu.act : index
+  %is_gelu = index.cmp eq, %act, %c1 : index
+  %sg = target.subgroup.size : index
+  %nw = index.div %wg, %sg : index
+  %rpw = index.div %c32, %nw : index
+  %bpi = index.div %sg, %c16 : index
+  %bx = kernel.workgroup.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %tid = kernel.workitem.id<x> : index
+  %row_base = index.mul %bx, %c32 : index
+  %ld2 = index.div %lane, %c2 : index
+  %grp = index.rem %ld2, %c8 : index
+  %half = index.rem %lane, %c2 : index
+  %sub = index.rem %lane, %c16 : index
+  %lblk = index.div %lane, %c16 : index
+  %is_l0 = index.cmp eq, %lane, %c0 : index
+  %gw_na, %uw_na, %q_na, %q_out_na = buffer.assume.noalias %wg_w, %wu_w, %x_q8, %out_q8 : buffer, buffer, buffer, buffer
+  %lds_out = buffer.alloca<workgroup> align(16) %lds_out_b : buffer
+  %lov = buffer.view %lds_out[%base] : buffer -> view<32xf32>
+  %lr_base = index.mul %subg, %rpw : index
+  scf.for %ri = [%c0 to %rpw step %c1] {
+    %local_r = index.add %lr_base, %ri : index
+    %row = index.add %row_base, %local_r : index
+    %rblk = index.mul %row, %bpr : index
+    %sum_g, %sum_u = scf.for %bi = [%lblk to %bpr step %bpi](%a = %zero : f32, %b = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @load_q8_1_half(%q_na, %q8b, %half) : (buffer, index, index) -> (vector<16xi8>, f32)
+      %dg = func.call @q4_k_sub16_dp4a(%gw_na, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %du = func.call @q4_k_sub16_dp4a(%uw_na, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %na = scalar.addf<reassoc|contract> %a, %dg : f32
+      %nb = scalar.addf<reassoc|contract> %b, %du : f32
+      scf.yield %na, %nb : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %sum_g : f32
+    %udot = kernel.subgroup.reduce<addf> %sum_u : f32
+    scf.if %is_l0 {
+      %y = func.call @gu_act_mul(%gdot, %udot, %is_gelu) : (f32, f32, i1) -> (f32)
+      view.store %y, %lov[%local_r] : f32, view<32xf32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.call @gu_store_q8_1_from_lds32(%q_out_na, %lds_out, %bx, %subg, %lane) : (buffer, buffer, index, index, index) -> ()
+  kernel.return
+}
+
+// 2Q. RP_Q4_IQ3S (136 B / 256w) gate+up+act -> Q8_1 (zero LUT)
+kernel.def @gemv_gu_act_rp_iq3s_q8_1() {
+  %u = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %rows = config.get @gu.rows : index
+  %wg = config.get @gu.wg : index
+  %gx = index.div %rows, %c32 : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%wg_w: buffer, %wu_w: buffer, %x_q8: buffer, %out_q8: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %blk_b = index.constant 136 : offset
+  %lds_out_b = index.constant 128 : offset
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @gu.rows : index
+  %bpr = config.get @gu.bpr : index
+  %wg = config.get @gu.wg : index
+  %act = config.get @gu.act : index
+  %is_gelu = index.cmp eq, %act, %c1 : index
+  %sg = target.subgroup.size : index
+  %nw = index.div %wg, %sg : index
+  %rpw = index.div %c32, %nw : index
+  %bpi = index.div %sg, %c16 : index
+  %bx = kernel.workgroup.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %tid = kernel.workitem.id<x> : index
+  %row_base = index.mul %bx, %c32 : index
+  %ld2 = index.div %lane, %c2 : index
+  %grp = index.rem %ld2, %c8 : index
+  %half = index.rem %lane, %c2 : index
+  %sub = index.rem %lane, %c16 : index
+  %lblk = index.div %lane, %c16 : index
+  %is_l0 = index.cmp eq, %lane, %c0 : index
+  %qs_idx = index.mul %grp, %c4 : index
+  %sb_sh_i = index.mul %grp, %c4 : index
+  %sb_sh = index.cast %sb_sh_i : index to i32
+  %hsh_i = index.mul %half, %c4 : index
+  %hsh = index.cast %hsh_i : index to i32
+  %gw_na, %uw_na, %q_na, %q_out_na = buffer.assume.noalias %wg_w, %wu_w, %x_q8, %out_q8 : buffer, buffer, buffer, buffer
+  %lds_out = buffer.alloca<workgroup> align(16) %lds_out_b : buffer
+  %lov = buffer.view %lds_out[%base] : buffer -> view<32xf32>
+  %lr_base = index.mul %subg, %rpw : index
+  scf.for %ri = [%c0 to %rpw step %c1] {
+    %local_r = index.add %lr_base, %ri : index
+    %row = index.add %row_base, %local_r : index
+    %rblk = index.mul %row, %bpr : index
+    %sum_g, %sum_u = scf.for %bi = [%lblk to %bpr step %bpi](%a = %zero : f32, %b = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @diq_load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %cg, %sg_g = func.call @gu_rp_iq3s_chunk16(%gw_na, %boff, %qs_idx, %sb_sh, %hsh) : (buffer, offset, index, i32, i32) -> (vector<16xi8>, f32)
+      %cu, %sg_u = func.call @gu_rp_iq3s_chunk16(%uw_na, %boff, %qs_idx, %sb_sh, %hsh) : (buffer, offset, index, i32, i32) -> (vector<16xi8>, f32)
+      %dg = func.call @diq_dot4i_s8_scaled(%cg, %qv, %sg_g, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %du = func.call @diq_dot4i_s8_scaled(%cu, %qv, %sg_u, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %na = scalar.addf<reassoc|contract> %a, %dg : f32
+      %nb = scalar.addf<reassoc|contract> %b, %du : f32
+      scf.yield %na, %nb : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %sum_g : f32
+    %udot = kernel.subgroup.reduce<addf> %sum_u : f32
+    scf.if %is_l0 {
+      %y = func.call @gu_act_mul(%gdot, %udot, %is_gelu) : (f32, f32, i1) -> (f32)
+      view.store %y, %lov[%local_r] : f32, view<32xf32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.call @gu_store_q8_1_from_lds32(%q_out_na, %lds_out, %bx, %subg, %lane) : (buffer, buffer, index, index, index) -> ()
+  kernel.return
+}
+
+// 3Q. IQ3_S (110 B / 256w) gate+up+act -> Q8_1 (grid 512 x i32 in LDS)
+kernel.def @gemv_gu_act_iq3_s_q8_1() {
+  %u = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %rows = config.get @gu.rows : index
+  %wg = config.get @gu.wg : index
+  %gx = index.div %rows, %c32 : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%wg_w: buffer, %wu_w: buffer, %grid: buffer, %x_q8: buffer, %out_q8: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %blk_b = index.constant 110 : offset
+  %lds_out_b = index.constant 128 : offset
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @gu.rows : index
+  %bpr = config.get @gu.bpr : index
+  %wg = config.get @gu.wg : index
+  %act = config.get @gu.act : index
+  %is_gelu = index.cmp eq, %act, %c1 : index
+  %sg = target.subgroup.size : index
+  %nw = index.div %wg, %sg : index
+  %rpw = index.div %c32, %nw : index
+  %bpi = index.div %sg, %c16 : index
+  %bx = kernel.workgroup.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %tid = kernel.workitem.id<x> : index
+  %row_base = index.mul %bx, %c32 : index
+  %ld2 = index.div %lane, %c2 : index
+  %grp = index.rem %ld2, %c8 : index
+  %half = index.rem %lane, %c2 : index
+  %sub = index.rem %lane, %c16 : index
+  %lblk = index.div %lane, %c16 : index
+  %is_l0 = index.cmp eq, %lane, %c0 : index
+  %gw_na, %uw_na, %g_na, %q_na, %q_out_na = buffer.assume.noalias %wg_w, %wu_w, %grid, %x_q8, %out_q8 : buffer, buffer, buffer, buffer, buffer
+  %g_lds_b = index.constant 2048 : offset
+  %g_lds = buffer.alloca<workgroup> align(16) %g_lds_b : buffer
+  %gv = func.call @diq_load_grid512_lds(%g_na, %g_lds, %tid, %wg) : (buffer, buffer, index, index) -> (view<512xi32>)
+  %lds_out = buffer.alloca<workgroup> align(16) %lds_out_b : buffer
+  %lov = buffer.view %lds_out[%base] : buffer -> view<32xf32>
+  %lr_base = index.mul %subg, %rpw : index
+  scf.for %ri = [%c0 to %rpw step %c1] {
+    %local_r = index.add %lr_base, %ri : index
+    %row = index.add %row_base, %local_r : index
+    %rblk = index.mul %row, %bpr : index
+    %sum_g, %sum_u = scf.for %bi = [%lblk to %bpr step %bpi](%a = %zero : f32, %b = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @diq_load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %cg, %sg_g = func.call @diq_iq3_s_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
+      %cu, %sg_u = func.call @diq_iq3_s_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
+      %dg = func.call @diq_dot4i_s8_scaled(%cg, %qv, %sg_g, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %du = func.call @diq_dot4i_s8_scaled(%cu, %qv, %sg_u, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %na = scalar.addf<reassoc|contract> %a, %dg : f32
+      %nb = scalar.addf<reassoc|contract> %b, %du : f32
+      scf.yield %na, %nb : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %sum_g : f32
+    %udot = kernel.subgroup.reduce<addf> %sum_u : f32
+    scf.if %is_l0 {
+      %y = func.call @gu_act_mul(%gdot, %udot, %is_gelu) : (f32, f32, i1) -> (f32)
+      view.store %y, %lov[%local_r] : f32, view<32xf32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.call @gu_store_q8_1_from_lds32(%q_out_na, %lds_out, %bx, %subg, %lane) : (buffer, buffer, index, index, index) -> ()
+  kernel.return
+}
+
+// 4Q. IQ3_XXS (98 B / 256w) gate+up+act -> Q8_1 (grid 256 x i32 in LDS)
+kernel.def @gemv_gu_act_iq3_xxs_q8_1() {
+  %u = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %rows = config.get @gu.rows : index
+  %wg = config.get @gu.wg : index
+  %gx = index.div %rows, %c32 : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%wg_w: buffer, %wu_w: buffer, %grid: buffer, %x_q8: buffer, %out_q8: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %blk_b = index.constant 98 : offset
+  %lds_out_b = index.constant 128 : offset
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @gu.rows : index
+  %bpr = config.get @gu.bpr : index
+  %wg = config.get @gu.wg : index
+  %act = config.get @gu.act : index
+  %is_gelu = index.cmp eq, %act, %c1 : index
+  %sg = target.subgroup.size : index
+  %nw = index.div %wg, %sg : index
+  %rpw = index.div %c32, %nw : index
+  %bpi = index.div %sg, %c16 : index
+  %bx = kernel.workgroup.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %tid = kernel.workitem.id<x> : index
+  %row_base = index.mul %bx, %c32 : index
+  %ld2 = index.div %lane, %c2 : index
+  %grp = index.rem %ld2, %c8 : index
+  %half = index.rem %lane, %c2 : index
+  %sub = index.rem %lane, %c16 : index
+  %lblk = index.div %lane, %c16 : index
+  %is_l0 = index.cmp eq, %lane, %c0 : index
+  %gw_na, %uw_na, %g_na, %q_na, %q_out_na = buffer.assume.noalias %wg_w, %wu_w, %grid, %x_q8, %out_q8 : buffer, buffer, buffer, buffer, buffer
+  %g_lds_b = index.constant 1024 : offset
+  %g_lds = buffer.alloca<workgroup> align(16) %g_lds_b : buffer
+  %gv = func.call @diq_load_grid256_lds(%g_na, %g_lds, %tid, %wg) : (buffer, buffer, index, index) -> (view<256xi32>)
+  %lds_out = buffer.alloca<workgroup> align(16) %lds_out_b : buffer
+  %lov = buffer.view %lds_out[%base] : buffer -> view<32xf32>
+  %lr_base = index.mul %subg, %rpw : index
+  scf.for %ri = [%c0 to %rpw step %c1] {
+    %local_r = index.add %lr_base, %ri : index
+    %row = index.add %row_base, %local_r : index
+    %rblk = index.mul %row, %bpr : index
+    %sum_g, %sum_u = scf.for %bi = [%lblk to %bpr step %bpi](%a = %zero : f32, %b = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @diq_load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %cg, %sg_g = func.call @diq_iq3_xxs_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<256xi32>) -> (vector<16xi8>, f32)
+      %cu, %sg_u = func.call @diq_iq3_xxs_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<256xi32>) -> (vector<16xi8>, f32)
+      %dg = func.call @diq_dot4i_s8_scaled(%cg, %qv, %sg_g, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %du = func.call @diq_dot4i_s8_scaled(%cu, %qv, %sg_u, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %na = scalar.addf<reassoc|contract> %a, %dg : f32
+      %nb = scalar.addf<reassoc|contract> %b, %du : f32
+      scf.yield %na, %nb : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %sum_g : f32
+    %udot = kernel.subgroup.reduce<addf> %sum_u : f32
+    scf.if %is_l0 {
+      %y = func.call @gu_act_mul(%gdot, %udot, %is_gelu) : (f32, f32, i1) -> (f32)
+      view.store %y, %lov[%local_r] : f32, view<32xf32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.call @gu_store_q8_1_from_lds32(%q_out_na, %lds_out, %bx, %subg, %lane) : (buffer, buffer, index, index, index) -> ()
+  kernel.return
+}
+
+// 5Q. IQ2_S (82 B / 256w) gate+up+act -> Q8_1 (grid 2048 x i32 in LDS)
+kernel.def @gemv_gu_act_iq2_s_q8_1() {
+  %u = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %rows = config.get @gu.rows : index
+  %wg = config.get @gu.wg : index
+  %gx = index.div %rows, %c32 : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%wg_w: buffer, %wu_w: buffer, %grid: buffer, %x_q8: buffer, %out_q8: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %blk_b = index.constant 82 : offset
+  %lds_out_b = index.constant 128 : offset
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @gu.rows : index
+  %bpr = config.get @gu.bpr : index
+  %wg = config.get @gu.wg : index
+  %act = config.get @gu.act : index
+  %is_gelu = index.cmp eq, %act, %c1 : index
+  %sg = target.subgroup.size : index
+  %nw = index.div %wg, %sg : index
+  %rpw = index.div %c32, %nw : index
+  %bpi = index.div %sg, %c16 : index
+  %bx = kernel.workgroup.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %tid = kernel.workitem.id<x> : index
+  %row_base = index.mul %bx, %c32 : index
+  %ld2 = index.div %lane, %c2 : index
+  %grp = index.rem %ld2, %c8 : index
+  %half = index.rem %lane, %c2 : index
+  %sub = index.rem %lane, %c16 : index
+  %lblk = index.div %lane, %c16 : index
+  %is_l0 = index.cmp eq, %lane, %c0 : index
+  %gw_na, %uw_na, %g_na, %q_na, %q_out_na = buffer.assume.noalias %wg_w, %wu_w, %grid, %x_q8, %out_q8 : buffer, buffer, buffer, buffer, buffer
+  %g_lds_b = index.constant 8192 : offset
+  %g_lds = buffer.alloca<workgroup> align(16) %g_lds_b : buffer
+  %gv = func.call @diq_load_grid2048_lds(%g_na, %g_lds, %tid, %wg) : (buffer, buffer, index, index) -> (view<2048xi32>)
+  %lds_out = buffer.alloca<workgroup> align(16) %lds_out_b : buffer
+  %lov = buffer.view %lds_out[%base] : buffer -> view<32xf32>
+  %lr_base = index.mul %subg, %rpw : index
+  scf.for %ri = [%c0 to %rpw step %c1] {
+    %local_r = index.add %lr_base, %ri : index
+    %row = index.add %row_base, %local_r : index
+    %rblk = index.mul %row, %bpr : index
+    %sum_g, %sum_u = scf.for %bi = [%lblk to %bpr step %bpi](%a = %zero : f32, %b = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @diq_load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %cg, %sg_g = func.call @diq_iq2_s_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<2048xi32>) -> (vector<16xi8>, f32)
+      %cu, %sg_u = func.call @diq_iq2_s_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<2048xi32>) -> (vector<16xi8>, f32)
+      %dg = func.call @diq_dot4i_s8_scaled(%cg, %qv, %sg_g, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %du = func.call @diq_dot4i_s8_scaled(%cu, %qv, %sg_u, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %na = scalar.addf<reassoc|contract> %a, %dg : f32
+      %nb = scalar.addf<reassoc|contract> %b, %du : f32
+      scf.yield %na, %nb : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %sum_g : f32
+    %udot = kernel.subgroup.reduce<addf> %sum_u : f32
+    scf.if %is_l0 {
+      %y = func.call @gu_act_mul(%gdot, %udot, %is_gelu) : (f32, f32, i1) -> (f32)
+      view.store %y, %lov[%local_r] : f32, view<32xf32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.call @gu_store_q8_1_from_lds32(%q_out_na, %lds_out, %bx, %subg, %lane) : (buffer, buffer, index, index, index) -> ()
+  kernel.return
+}

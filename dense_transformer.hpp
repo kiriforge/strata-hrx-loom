@@ -1438,7 +1438,9 @@ struct DenseTransformerEngine {
       b_kv_part = alloc_vram((size_t)cfg.n_head * (size_t)dec_kv_split * ((size_t)cfg.head_dim + 2ULL) * 4ULL, false);
     }
     if (log_fp) {
-      std::fprintf(log_fp, "[DT] decode opt: kv_split=%d ffn_gu_fused=%d\n", dec_kv_split, use_ffn_gu_fused() ? 1 : 0);
+      std::fprintf(log_fp, "[DT] decode opt: kv_split=%d ffn_gu_fused=%d gqa_q8=%d gu_q8=%d\n",
+                   dec_kv_split, use_ffn_gu_fused() ? 1 : 0,
+                   use_gqa_combine_q8() ? 1 : 0, use_ffn_gu_q8() ? 1 : 0);
     }
 
     // Precompute RoPE tables (Global + SWA if Gemma 2/3)
@@ -2184,22 +2186,36 @@ struct DenseTransformerEngine {
     if (wgate) {
       emit_gemv_q8(list, tmeta.at(pfx + "attn_gate.weight"), wgate, b_q8_embd, b_attn_gate, b_xn, (wgate == lw.wgate) && ((lw.rp_mask & (1u << 4)) != 0));
     }
-    // 4. GQA Decode Attention (Global or SWA, KV ring + F32/F16/Q8_0)
+    // 4+5. GQA Decode Attention (+ optional fused Combine + [sigmoid(gate)] + Q8_1) -> O projection
+    bool gqa_fused_q8 = false;
     if (dec_kv_split > 1 && b_kv_part && (kv_type == KV_F16 || kv_type == KV_Q8_0)) {
       std::string dcs = dc + "config.def @dt.kv_split = " + std::to_string(dec_kv_split) + " : index\n";
       const char* sp_sym = (kv_type == KV_F16) ? "dt_gqa_attn_f16kv_split" : "dt_gqa_attn_q8kv_split";
       push(list, get_kernel("dense_transformer_ops.loom", dcs, sp_sym),
            {b_q, lw.kcache, lw.vcache, b_kv_part, b_pos, layer_attn_params4[l]});
-      push(list, get_kernel("dense_transformer_ops.loom", dcs, "dt_gqa_split_combine"), {b_kv_part, b_attn_out});
+      if (use_gqa_combine_q8() && (cfg.head_dim % 32) == 0 &&
+          is_quant_type(tmeta.at(pfx + "attn_output.weight").type)) {
+        if (wgate) {
+          push(list, get_kernel("dense_transformer_ops.loom", dcs, "dt_gqa_split_combine_gated_q8_1"),
+               {b_kv_part, b_attn_gate, b_q8_qdim});
+        } else {
+          push(list, get_kernel("dense_transformer_ops.loom", dcs, "dt_gqa_split_combine_q8_1"),
+               {b_kv_part, b_q8_qdim});
+        }
+        gqa_fused_q8 = true;
+      } else {
+        push(list, get_kernel("dense_transformer_ops.loom", dcs, "dt_gqa_split_combine"), {b_kv_part, b_attn_out});
+      }
     } else {
       push(list, k_gqa, {b_q, lw.kcache, lw.vcache, b_attn_out, b_pos, layer_attn_params4[l]});
     }
-    // 5. Optional fused sigmoid(gate) + Q8_1 -> O projection
-    if (wgate) {
-      push(list, get_kernel("dense_transformer_ops.loom", dc, "dt_gated_attn_to_q8_1"),
-           {b_attn_out, b_attn_gate, b_q8_qdim});
-    } else {
-      push(list, k_q_qdim, {b_attn_out, b_q8_qdim});
+    if (!gqa_fused_q8) {
+      if (wgate) {
+        push(list, get_kernel("dense_transformer_ops.loom", dc, "dt_gated_attn_to_q8_1"),
+             {b_attn_out, b_attn_gate, b_q8_qdim});
+      } else {
+        push(list, k_q_qdim, {b_attn_out, b_q8_qdim});
+      }
     }
     emit_gemv_q8(list, tmeta.at(pfx + "attn_output.weight"), wo, b_q8_qdim, b_proj_out, b_attn_out, (wo == lw.wo) && ((lw.rp_mask & (1u << 3)) != 0));
     // 6+7. Residual (+ optional fused Post-Attn RMSNorm + Pre-FFN RMSNorm + Q8_1)
@@ -2220,8 +2236,12 @@ struct DenseTransformerEngine {
       const auto& tud = tmeta.at(pfx + "ffn_up.weight");
       bool rp_g = (wg == lw.wg) && ((lw.rp_mask & (1u << 5)) != 0);
       bool rp_u = (wu == lw.wu) && ((lw.rp_mask & (1u << 6)) != 0);
-      const char* gu_sym = select_ffn_gu_sym(tgd.type, tud.type, rp_g, rp_u, tgd.dims[0], tud.dims[0],
-                                             tgd.dims[1], tud.dims[1], use_ffn_gu_fused());
+      const char* gu_q8_sym = select_ffn_gu_q8_sym(tgd.type, tud.type, rp_g, rp_u, tgd.dims[0], tud.dims[0],
+                                                   tgd.dims[1], tud.dims[1],
+                                                   use_ffn_gu_q8() && is_quant_type(tmeta.at(pfx + "ffn_down.weight").type));
+      const char* gu_sym = gu_q8_sym ? gu_q8_sym
+                                     : select_ffn_gu_sym(tgd.type, tud.type, rp_g, rp_u, tgd.dims[0], tud.dims[0],
+                                                         tgd.dims[1], tud.dims[1], use_ffn_gu_fused());
       if (gu_sym && tgd.dims[1] == cfg.n_ff) {
         std::ostringstream gc;
         gc << "config.def @gu.rows = " << tgd.dims[1] << " : index\n"
@@ -2240,10 +2260,13 @@ struct DenseTransformerEngine {
           grid = b_iq2s_grid;
         }
         auto* k_gu = get_kernel("dense_ffn_fused.loom", gc.str(), gu_sym);
-        if (grid) push(list, k_gu, {wg, wu, grid, b_q8_embd, b_ff_gate});
-        else push(list, k_gu, {wg, wu, b_q8_embd, b_ff_gate});
-        auto* k_q_ff = get_kernel("dense_gemvs.loom", "config.def @dg.cols = " + std::to_string(cfg.n_ff) + " : index\n", "quantize_f32_to_q8_1");
-        push(list, k_q_ff, {b_ff_gate, b_q8_ff});
+        hrx_hal_buffer_t* gu_out = gu_q8_sym ? b_q8_ff : b_ff_gate;
+        if (grid) push(list, k_gu, {wg, wu, grid, b_q8_embd, gu_out});
+        else push(list, k_gu, {wg, wu, b_q8_embd, gu_out});
+        if (!gu_q8_sym) {
+          auto* k_q_ff = get_kernel("dense_gemvs.loom", "config.def @dg.cols = " + std::to_string(cfg.n_ff) + " : index\n", "quantize_f32_to_q8_1");
+          push(list, k_q_ff, {b_ff_gate, b_q8_ff});
+        }
       } else {
         emit_gemv_q8(list, tgd, wg, b_q8_embd, b_ff_gate, b_xn, rp_g);
         emit_gemv_q8(list, tud, wu, b_q8_embd, b_ff_up, b_xn, rp_u);
@@ -2305,6 +2328,8 @@ struct DenseTransformerEngine {
         return {it.bufs[3]};
       if (sym == "dt_gqa_attn_f16kv_split" || sym == "dt_gqa_attn_q8kv_split") return {it.bufs[3]};
       if (sym == "dt_gqa_split_combine") return {it.bufs[1]};
+      if (sym == "dt_gqa_split_combine_q8_1") return {it.bufs[1]};
+      if (sym == "dt_gqa_split_combine_gated_q8_1") return {it.bufs[2]};
       if (sym == "dt_gated_attn_to_q8_1") return {it.bufs[0], it.bufs[2]};
       if (sym == "quantize_f32_to_q8_1") return {it.bufs[1]};
       if (sym == "dt_residual_add_f32" || sym == "dt_residual_rmsnorm_add_f32") return {it.bufs[0]};
@@ -2910,6 +2935,8 @@ struct DenseTransformerEngine {
     return (v <= 1) ? 1 : v;
   }
   static bool use_ffn_gu_fused() { return env_flag("STRATA_HRX_FFN_GU_FUSED", true); }
+  static bool use_gqa_combine_q8() { return env_flag("STRATA_HRX_GQA_COMBINE_Q8", true); }
+  static bool use_ffn_gu_q8() { return env_flag("STRATA_HRX_FFN_GU_Q8", true); }
   static bool use_wmma_16x64() { return env_flag("STRATA_HRX_WMMA_16X64", false); }
   static int vf_gu_fused_env() {
     if (const char* e = std::getenv("STRATA_HRX_VF_GU_FUSED")) {
@@ -2949,6 +2976,21 @@ struct DenseTransformerEngine {
     if (tg == 21) return "gemv_gu_act_iq3_s_dp4a";
     if (tg == 18) return "gemv_gu_act_iq3_xxs_dp4a";
     if (tg == 22) return "gemv_gu_act_iq2_s_dp4a";
+    return nullptr;
+  }
+
+  // Decode T=1 fused gate+up+act -> direct Q8_1 GEMV symbol (dense_ffn_fused.loom). nullptr => fallback.
+  static const char* select_ffn_gu_q8_sym(uint32_t tg, uint32_t tu, bool rp_g, bool rp_u,
+                                          uint64_t cols_g, uint64_t cols_u, uint64_t rows_g, uint64_t rows_u,
+                                          bool enable) {
+    if (!enable || tg != tu || cols_g != cols_u || rows_g != rows_u ||
+        (cols_g % 256) != 0 || (rows_g % 32) != 0) return nullptr;
+    if (rp_g != rp_u) return nullptr;
+    if (rp_g) return (tg == 21) ? "gemv_gu_act_rp_iq3s_q8_1" : nullptr;
+    if (tg == 12) return "gemv_gu_act_q4_k_q8_1";
+    if (tg == 21) return "gemv_gu_act_iq3_s_q8_1";
+    if (tg == 18) return "gemv_gu_act_iq3_xxs_q8_1";
+    if (tg == 22) return "gemv_gu_act_iq2_s_q8_1";
     return nullptr;
   }
 

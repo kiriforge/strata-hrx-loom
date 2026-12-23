@@ -2676,3 +2676,125 @@ kernel.def @dt_gqa_split_combine() {
   view.store %o, %ov[%h, %d] : f32, view<[%nh]x[%hd]xf32>
   kernel.return
 }
+
+// 7J. Split-KV combine + direct Q8_1 quantize epilogue (Wave32/Wave64 safe via @dt_store_q8_1_blk).
+//     part: f32 [nh][ns][hd + 2] = (unnormalized acc[hd], m, l); out_q8: [nh * hd / 32] x 36 B Q8_1.
+//     Requires head_dim % 32 == 0 (host checks). Empty splits (l <= 0) skipped; all-empty -> 0.
+kernel.def @dt_gqa_split_combine_q8_1() {
+  %u = index.constant 1 : index
+  %nh = config.get @dt.n_head : index
+  %hd = config.get @dt.head_dim : index
+  kernel.launch.config workgroups(%nh, %u, %u) workgroup_size(%hd, %u, %u) : index
+} launch(%part: buffer, %out_q8: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %neg_inf = scalar.constant -1e+30 : f32
+  %nh = config.get @dt.n_head : index
+  %hd = config.get @dt.head_dim : index
+  %ns = config.get @dt.kv_split : index
+  %hd1 = index.add %hd, %c1 : index
+  %hd2 = index.add %hd, %c2 : index
+  %h = kernel.workgroup.id<x> : index
+  %d = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %pt_na, %q_na = buffer.assume.noalias %part, %out_q8 : buffer, buffer
+  %ptv = buffer.view %pt_na[%base] : buffer -> view<[%nh]x[%ns]x[%hd2]xf32>
+  %m_glob = scf.for %s = [%c0 to %ns step %c1](%mg = %neg_inf : f32) -> (f32) {
+    %ms = view.load %ptv[%h, %s, %hd] : view<[%nh]x[%ns]x[%hd2]xf32> -> f32
+    %ls = view.load %ptv[%h, %s, %hd1] : view<[%nh]x[%ns]x[%hd2]xf32> -> f32
+    %has = scalar.cmpf ogt, %ls, %zero : f32
+    %mc = scf.select %has, %ms, %neg_inf : f32
+    %mn = scalar.maxnumf %mg, %mc : f32
+    scf.yield %mn : f32
+  }
+  %l_tot, %o_tot = scf.for %s = [%c0 to %ns step %c1](%lt = %zero : f32, %ot = %zero : f32) -> (f32, f32) {
+    %ms = view.load %ptv[%h, %s, %hd] : view<[%nh]x[%ns]x[%hd2]xf32> -> f32
+    %ls = view.load %ptv[%h, %s, %hd1] : view<[%nh]x[%ns]x[%hd2]xf32> -> f32
+    %as = view.load %ptv[%h, %s, %d] : view<[%nh]x[%ns]x[%hd2]xf32> -> f32
+    %has = scalar.cmpf ogt, %ls, %zero : f32
+    %dm = scalar.subf %ms, %m_glob : f32
+    %ew = scalar.expf<afn> %dm : f32
+    %fac = scf.select %has, %ew, %zero : f32
+    %lc = scalar.mulf<contract> %ls, %fac : f32
+    %ac = scalar.mulf<contract> %as, %fac : f32
+    %l_n = scalar.addf<reassoc|contract> %lt, %lc : f32
+    %o_n = scalar.addf<reassoc|contract> %ot, %ac : f32
+    scf.yield %l_n, %o_n : f32, f32
+  }
+  %has_l = scalar.cmpf ogt, %l_tot, %zero : f32
+  %l_safe = scf.select %has_l, %l_tot, %one : f32
+  %o_r = scalar.divf %o_tot, %l_safe : f32
+  %o = scf.select %has_l, %o_r, %zero : f32
+  %gi = index.madd %h, %hd, %d : index
+  %qb = index.div %gi, %c32 : index
+  func.call @dt_store_q8_1_blk(%q_na, %qb, %lane, %o) : (buffer, index, index, f32) -> ()
+  kernel.return
+}
+
+// 7K. Split-KV combine + sigmoid(gate) + direct Q8_1 quantize epilogue (eliminates b_attn_out round-trip).
+//     part: f32 [nh][ns][hd + 2]; gate: f32 [nh * hd]; out_q8: [nh * hd / 32] x 36 B Q8_1.
+kernel.def @dt_gqa_split_combine_gated_q8_1() {
+  %u = index.constant 1 : index
+  %nh = config.get @dt.n_head : index
+  %hd = config.get @dt.head_dim : index
+  kernel.launch.config workgroups(%nh, %u, %u) workgroup_size(%hd, %u, %u) : index
+} launch(%part: buffer, %gate: buffer, %out_q8: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %neg_inf = scalar.constant -1e+30 : f32
+  %nh = config.get @dt.n_head : index
+  %hd = config.get @dt.head_dim : index
+  %ns = config.get @dt.kv_split : index
+  %adim = index.mul %nh, %hd : index
+  %hd1 = index.add %hd, %c1 : index
+  %hd2 = index.add %hd, %c2 : index
+  %h = kernel.workgroup.id<x> : index
+  %d = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %pt_na, %g_na, %q_na = buffer.assume.noalias %part, %gate, %out_q8 : buffer, buffer, buffer
+  %ptv = buffer.view %pt_na[%base] : buffer -> view<[%nh]x[%ns]x[%hd2]xf32>
+  %gv = buffer.view %g_na[%base] : buffer -> view<[%adim]xf32>
+  %m_glob = scf.for %s = [%c0 to %ns step %c1](%mg = %neg_inf : f32) -> (f32) {
+    %ms = view.load %ptv[%h, %s, %hd] : view<[%nh]x[%ns]x[%hd2]xf32> -> f32
+    %ls = view.load %ptv[%h, %s, %hd1] : view<[%nh]x[%ns]x[%hd2]xf32> -> f32
+    %has = scalar.cmpf ogt, %ls, %zero : f32
+    %mc = scf.select %has, %ms, %neg_inf : f32
+    %mn = scalar.maxnumf %mg, %mc : f32
+    scf.yield %mn : f32
+  }
+  %l_tot, %o_tot = scf.for %s = [%c0 to %ns step %c1](%lt = %zero : f32, %ot = %zero : f32) -> (f32, f32) {
+    %ms = view.load %ptv[%h, %s, %hd] : view<[%nh]x[%ns]x[%hd2]xf32> -> f32
+    %ls = view.load %ptv[%h, %s, %hd1] : view<[%nh]x[%ns]x[%hd2]xf32> -> f32
+    %as = view.load %ptv[%h, %s, %d] : view<[%nh]x[%ns]x[%hd2]xf32> -> f32
+    %has = scalar.cmpf ogt, %ls, %zero : f32
+    %dm = scalar.subf %ms, %m_glob : f32
+    %ew = scalar.expf<afn> %dm : f32
+    %fac = scf.select %has, %ew, %zero : f32
+    %lc = scalar.mulf<contract> %ls, %fac : f32
+    %ac = scalar.mulf<contract> %as, %fac : f32
+    %l_n = scalar.addf<reassoc|contract> %lt, %lc : f32
+    %o_n = scalar.addf<reassoc|contract> %ot, %ac : f32
+    scf.yield %l_n, %o_n : f32, f32
+  }
+  %has_l = scalar.cmpf ogt, %l_tot, %zero : f32
+  %l_safe = scf.select %has_l, %l_tot, %one : f32
+  %o_r = scalar.divf %o_tot, %l_safe : f32
+  %o_base = scf.select %has_l, %o_r, %zero : f32
+  %gi = index.madd %h, %hd, %d : index
+  %g = view.load %gv[%gi] : view<[%adim]xf32> -> f32
+  %sg = func.call @dt_sigmoid(%g) : (f32) -> (f32)
+  %o = scalar.mulf %o_base, %sg : f32
+  %qb = index.div %gi, %c32 : index
+  func.call @dt_store_q8_1_blk(%q_na, %qb, %lane, %o) : (buffer, index, index, f32) -> ()
+  kernel.return
+}

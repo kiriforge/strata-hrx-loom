@@ -699,6 +699,16 @@ static void test_dflash_suffix_and_repack_r4() {
     assert(E::resolve_vf_gu_fused(/*has_offload=*/true, -1) == false);
     assert(E::resolve_vf_gu_fused(/*has_offload=*/true, 1) == true);
     assert(E::resolve_vf_gu_fused(/*has_offload=*/false, 0) == false);
+    // Round 8: Decode fused gate+up+act -> direct Q8_1 (requires rows % 32 == 0)
+    assert(std::string(E::select_ffn_gu_q8_sym(12, 12, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_q4_k_q8_1");
+    assert(std::string(E::select_ffn_gu_q8_sym(21, 21, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_iq3_s_q8_1");
+    assert(std::string(E::select_ffn_gu_q8_sym(18, 18, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_iq3_xxs_q8_1");
+    assert(std::string(E::select_ffn_gu_q8_sym(22, 22, false, false, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_iq2_s_q8_1");
+    assert(std::string(E::select_ffn_gu_q8_sym(21, 21, true, true, 6656, 6656, 19968, 19968, true)) == "gemv_gu_act_rp_iq3s_q8_1");
+    assert(E::select_ffn_gu_q8_sym(12, 12, false, false, 6656, 6656, 19952, 19952, true) == nullptr); // rows % 32 != 0
+    assert(E::select_ffn_gu_q8_sym(21, 21, true, false, 6656, 6656, 19968, 19968, true) == nullptr);  // mixed rp
+    assert(E::select_ffn_gu_q8_sym(12, 21, false, false, 6656, 6656, 19968, 19968, true) == nullptr); // type mismatch
+    assert(E::select_ffn_gu_q8_sym(12, 12, false, false, 6656, 6656, 19968, 19968, false) == nullptr);
   }
   std::printf("[PASS] test_dflash_suffix_and_repack_r4\n");
 }
