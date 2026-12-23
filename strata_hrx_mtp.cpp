@@ -4594,13 +4594,16 @@ static int run_dense_transformer(GgufFile& model,
           return 1;
         }
         eng.enable_dflash_hooks(drafter->cfg.target_layers, (int)drafter->cfg.block_size, log_fp);
-        drafter->ensure_graphs(eng, log_fp);
         dflash_active = true;
       }
     }
-    // Repack IQ3_S tensors in-place into RP_Q4_IQ3S (136 B) using post-DFlash spare VRAM,
-    // strictly before build_graphs() so decode/verify/prefill all see the repacked buffers.
+    // Round 13b: Repack IQ tensors in-place using post-DFlash spare VRAM strictly BEFORE
+    // drafter->ensure_graphs() and eng.build_graphs() so PF-DENSE-FULL, VF-DFLASH-T16, and
+    // FULL-DENSE all record against the repacked buffers and RP_Q4 kernels (and before pf_ws alloc).
     eng.repack_iq_to_r4(iq_repack_mode, model.fp, model.data_offset, log_fp);
+    if (dflash_active) {
+      drafter->ensure_graphs(eng, log_fp);
+    }
     eng.build_graphs(log_fp);
 
     auto decode_piece = [&](int32_t tok) -> std::string {
@@ -5495,7 +5498,7 @@ int main(int argc, char** argv) {
   std::string dflash_path;
   int dflash_block = 0;
   std::string suffix_mode = "auto";
-  std::string iq_repack_mode = "0";
+  std::string iq_repack_mode = "auto";
   int prefix_slots = 1;
   std::string prefix_cache_dir;
   float temperature = 0.0f;

@@ -1949,7 +1949,12 @@ struct DenseTransformerEngine {
     const bool is_g12 = (hrx_hal_runtime_is_gfx12(rt) != 0);
     const uint32_t type_mask = repack::parse_repack_type_mask(std::getenv("STRATA_HRX_REPACK_TYPES"));
     if (type_mask == 0u) return;
-    const bool allow_dflash = env_flag("STRATA_HRX_REPACK_ALLOW_DFLASH", false) &&
+    // Round 13b: enable DFlash-aware budget by default in auto/1 mode on gfx12 full-VRAM models.
+    // Runs strictly before drafter->ensure_graphs() & eng.build_graphs() so pf_ws is not double-counted
+    // and all graphs (PF-DENSE-FULL, VF-DFLASH-T16, FULL-DENSE) see repacked buffers.
+    const bool default_allow_dflash = (mode == "auto" || mode == "1") && is_g12 &&
+                                      (n_layers_gtt == 0 && n_layers_staging == 0);
+    const bool allow_dflash = env_flag("STRATA_HRX_REPACK_ALLOW_DFLASH", default_allow_dflash) &&
                               (n_layers_gtt == 0 && n_layers_staging == 0);
     double t0 = now_ms();
     struct Cand {
@@ -1962,12 +1967,18 @@ struct DenseTransformerEngine {
       uint64_t rp_bytes;
       uint64_t delta_bytes;
     };
-    std::vector<Cand> cands;
-    auto maybe_add = [&](LayerWeights& lw, uint8_t bit, const DenseTensorDesc& td, hrx_hal_buffer_t** slot) {
-      if (!slot || !(*slot) || (lw.rp_mask & bit) != 0) return;
-      if (!repack::is_repack_type_allowed(type_mask, td.type)) return;
-      if (!is_g12 && td.type != repack::kIq3sTypeId) return;
-      if (td.dims.size() < 2 || (td.dims[0] % 256) != 0) return;
+    struct CandGroup {
+      std::vector<Cand> items;
+      uint64_t total_delta = 0;
+      uint64_t sort_bytes = 0;
+      uint32_t type = 0;
+      bool is_gu_pair = false;
+    };
+    auto make_cand = [&](LayerWeights& lw, uint8_t bit, const DenseTensorDesc& td, hrx_hal_buffer_t** slot, Cand& out) -> bool {
+      if (!slot || !(*slot) || (lw.rp_mask & bit) != 0) return false;
+      if (!repack::is_repack_type_allowed(type_mask, td.type)) return false;
+      if (!is_g12 && td.type != repack::kIq3sTypeId) return false;
+      if (td.dims.size() < 2 || (td.dims[0] % 256) != 0) return false;
       size_t nblk = ((size_t)td.dims[0] / 256ULL) * (size_t)td.dims[1];
       uint64_t orig_bs = 0, rp_bs = 0;
       if (td.type == repack::kIq2sTypeId) {
@@ -1980,43 +1991,87 @@ struct DenseTransformerEngine {
         orig_bs = repack::kIq3sSrcBlockBytes;
         rp_bs = repack::kIq3sRpBlockBytes;
       } else {
-        return;
+        return false;
       }
       uint64_t rpb = (uint64_t)nblk * rp_bs;
       uint64_t origb = (uint64_t)nblk * orig_bs;
-      cands.push_back({&lw, bit, &td, slot, nblk, origb, rpb, rpb - origb});
+      out = {&lw, bit, &td, slot, nblk, origb, rpb, rpb - origb};
+      return true;
+    };
+    std::vector<CandGroup> groups;
+    int eligible_tensors = 0;
+    auto push_single = [&](const Cand& c) {
+      CandGroup g;
+      g.items.push_back(c);
+      g.total_delta = c.delta_bytes;
+      g.sort_bytes = c.desc->nbytes;
+      g.type = c.desc->type;
+      g.is_gu_pair = false;
+      groups.push_back(std::move(g));
+      eligible_tensors++;
+    };
+    auto maybe_add_single = [&](LayerWeights& lw, uint8_t bit, const DenseTensorDesc& td, hrx_hal_buffer_t** slot) {
+      Cand c{};
+      if (make_cand(lw, bit, td, slot, c)) push_single(c);
     };
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
       auto& lw = layers[l];
       if (lw.loc != LOC_VRAM) continue;
       std::string pfx = "blk." + std::to_string(l) + ".";
-      maybe_add(lw, 1u << 0, tmeta.at(pfx + "attn_q.weight"), &lw.wq);
-      maybe_add(lw, 1u << 1, tmeta.at(pfx + "attn_k.weight"), &lw.wk);
-      maybe_add(lw, 1u << 2, tmeta.at(pfx + "attn_v.weight"), &lw.wv);
-      maybe_add(lw, 1u << 3, tmeta.at(pfx + "attn_output.weight"), &lw.wo);
-      if (has_attn_gate && lw.wgate) maybe_add(lw, 1u << 4, tmeta.at(pfx + "attn_gate.weight"), &lw.wgate);
-      maybe_add(lw, 1u << 5, tmeta.at(pfx + "ffn_gate.weight"), &lw.wg);
-      maybe_add(lw, 1u << 6, tmeta.at(pfx + "ffn_up.weight"), &lw.wu);
-      maybe_add(lw, 1u << 7, tmeta.at(pfx + "ffn_down.weight"), &lw.wd);
+      maybe_add_single(lw, 1u << 0, tmeta.at(pfx + "attn_q.weight"), &lw.wq);
+      maybe_add_single(lw, 1u << 1, tmeta.at(pfx + "attn_k.weight"), &lw.wk);
+      maybe_add_single(lw, 1u << 2, tmeta.at(pfx + "attn_v.weight"), &lw.wv);
+      maybe_add_single(lw, 1u << 3, tmeta.at(pfx + "attn_output.weight"), &lw.wo);
+      if (has_attn_gate && lw.wgate) maybe_add_single(lw, 1u << 4, tmeta.at(pfx + "attn_gate.weight"), &lw.wgate);
+      // Round 13a/13b: pair matching ffn_gate + ffn_up atomically so rp_g == rp_u is preserved for fused verify kernels.
+      Cand cg{}, cu{};
+      bool has_g = make_cand(lw, 1u << 5, tmeta.at(pfx + "ffn_gate.weight"), &lw.wg, cg);
+      bool has_u = make_cand(lw, 1u << 6, tmeta.at(pfx + "ffn_up.weight"), &lw.wu, cu);
+      if (has_g && has_u && cg.desc->type == cu.desc->type && cg.desc->dims == cu.desc->dims) {
+        CandGroup grp;
+        grp.items.push_back(cg);
+        grp.items.push_back(cu);
+        grp.total_delta = cg.delta_bytes + cu.delta_bytes;
+        grp.sort_bytes = cg.desc->nbytes + cu.desc->nbytes;
+        grp.type = cg.desc->type;
+        grp.is_gu_pair = true;
+        groups.push_back(std::move(grp));
+        eligible_tensors += 2;
+      } else {
+        if (has_g) push_single(cg);
+        if (has_u) push_single(cu);
+      }
+      maybe_add_single(lw, 1u << 7, tmeta.at(pfx + "ffn_down.weight"), &lw.wd);
     }
-    n_r4_eligible = (int)cands.size();
-    if (cands.empty()) return;
+    n_r4_eligible = eligible_tensors;
+    if (groups.empty()) return;
 
-    // Priority order: IQ2_S (22) -> IQ3_XXS (18) -> IQ3_S (21), largest tensors first within each type.
-    std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-      int pa = repack::repack_type_priority(a.desc->type);
-      int pb = repack::repack_type_priority(b.desc->type);
+    // Round 13a/13b Verify-ROI priority:
+    //   0: fused IQ3_S gate+up pairs (highest verify ms/MiB ROI; eliminates 512-entry LDS LUT + halves global loads)
+    //   1: IQ2_S tensors (largest first)
+    //   2: single IQ3_S tensors (largest first)
+    //   3: IQ3_XXS tensors (largest first)
+    auto group_priority = [](const CandGroup& g) -> int {
+      if (g.is_gu_pair && g.type == repack::kIq3sTypeId) return 0;
+      if (g.type == repack::kIq2sTypeId) return 1;
+      if (g.type == repack::kIq3sTypeId) return 2;
+      if (g.type == repack::kIq3xxsTypeId) return 3;
+      return 4;
+    };
+    std::stable_sort(groups.begin(), groups.end(), [&](const CandGroup& a, const CandGroup& b) {
+      int pa = group_priority(a);
+      int pb = group_priority(b);
       if (pa != pb) return pa < pb;
-      return a.desc->nbytes > b.desc->nbytes;
+      return a.sort_bytes > b.sort_bytes;
     });
 
-    // Budget strictly against vram_budget_bytes (Windows PAL raw free may ignore other-process VRAM)
-    // and cap net delta bytes to prevent WDDM page-outs while keeping prefill_chunk=512 intact.
-    // When STRATA_HRX_REPACK_ALLOW_DFLASH=1 on full-VRAM models, allow up to min(max_delta_cap, phys_total - 2 GiB - resident).
+    // Budget against live VRAM headroom while keeping prefill_chunk=512 workspace intact.
+    // Note: pf_ws already includes +128 MiB cushion; in allow_dflash mode keep pf_ws + 128 MiB live reserve
+    // (total 256 MiB above raw prefill buffers) and hard_limit = q_tot - 2 GiB.
     int pf_hint = (prefill_chunk > 0) ? std::max(prefill_chunk, 512) : 512;
     uint64_t pf_ws = estimate_pf_workspace_bytes(cfg.n_embd, cfg.q_dim, cfg.kv_dim, cfg.n_ff, pf_hint);
     uint64_t margin = pf_ws + (1024ULL * 1024ULL * 1024ULL);
-    uint64_t max_delta_cap = (mode == "1") ? (1024ULL * 1024ULL * 1024ULL) : (384ULL * 1024ULL * 1024ULL);
+    uint64_t max_delta_cap = (mode == "1") ? (1024ULL * 1024ULL * 1024ULL) : (768ULL * 1024ULL * 1024ULL);
     if (const char* ecap = std::getenv("STRATA_HRX_REPACK_MAX_MIB")) {
       int mib = std::atoi(ecap);
       if (mib >= 0) max_delta_cap = (uint64_t)mib * 1024ULL * 1024ULL;
@@ -2025,13 +2080,15 @@ struct DenseTransformerEngine {
     char q_err[128] = {};
     const bool has_q = (hrx_hal_query_vram_info(rt, &q_tot, &q_free, q_err, sizeof(q_err)) == 0);
     const uint64_t kReserve2G = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t kLiveCushion = 128ULL * 1024ULL * 1024ULL;
     uint64_t hard_limit = vram_budget_bytes;
     uint64_t avail = 0;
     if (allow_dflash && has_q && q_tot > kReserve2G) {
       hard_limit = q_tot - kReserve2G;
-      avail = (hard_limit > resident_vram_bytes) ? (hard_limit - resident_vram_bytes) : 0ULL;
+      avail = (hard_limit > resident_vram_bytes + pf_ws) ? (hard_limit - resident_vram_bytes - pf_ws) : 0ULL;
       if (q_free > 0) {
-        uint64_t live_avail = (q_free > pf_ws) ? (q_free - pf_ws) : 0ULL;
+        uint64_t live_reserve = pf_ws + kLiveCushion;
+        uint64_t live_avail = (q_free > live_reserve) ? (q_free - live_reserve) : 0ULL;
         avail = std::min(avail, live_avail);
       }
     } else {
@@ -2044,66 +2101,95 @@ struct DenseTransformerEngine {
       }
     }
     avail = std::min(avail, max_delta_cap);
+    const uint64_t init_avail = avail;
 
     std::vector<uint8_t> raw_buf, rp_buf;
     char err[512] = {};
-    for (const auto& c : cands) {
-      if (c.delta_bytes > avail) continue;
-      if (resident_vram_bytes + c.delta_bytes + pf_ws > hard_limit) continue;
-      // Ensure transient allocation (new + old briefly live) fits safely; otherwise skip gracefully.
-      hrx_hal_buffer_t* nb = alloc_vram((size_t)c.rp_bytes, false, /*allow_fail=*/true);
-      if (!nb) break;
-      raw_buf.resize((size_t)c.desc->nbytes);
-      uint64_t fpos = data_offset + c.desc->offset;
-      if (dt_fseek64(gguf_fp, (int64_t)fpos, SEEK_SET) != 0 ||
-          std::fread(raw_buf.data(), 1, (size_t)c.desc->nbytes, gguf_fp) != (size_t)c.desc->nbytes) {
-        drop_buf(nb, (size_t)c.rp_bytes, true);
-        break;
-      }
-      bool rp_ok = false;
-      if (c.desc->type == repack::kIq2sTypeId) {
-        rp_ok = repack::repack_iq2s_to_rp108_parallel(raw_buf.data(), c.n_blocks, rp_buf);
-      } else if (c.desc->type == repack::kIq3xxsTypeId) {
-        rp_ok = repack::repack_iq3xxs_to_rp136_parallel(raw_buf.data(), c.n_blocks, rp_buf);
-      } else if (c.desc->type == repack::kIq3sTypeId) {
-        rp_ok = repack::repack_iq3s_to_rp136_parallel(raw_buf.data(), c.n_blocks, rp_buf);
-      }
-      if (!rp_ok) {
-        drop_buf(nb, (size_t)c.rp_bytes, true);
-        continue;
-      }
-      const size_t kChunk = 64ULL * 1024ULL * 1024ULL;
-      size_t off = 0, rem = rp_buf.size();
-      bool up_ok = true;
-      while (rem > 0) {
-        size_t n = std::min(rem, kChunk);
-        if (hrx_hal_buffer_upload_slice(rt, nb, off, rp_buf.data() + off, n, err, sizeof(err)) != 0) {
-          up_ok = false;
+    int n_gu_pairs_repacked = 0;
+    for (const auto& grp : groups) {
+      if (grp.total_delta > avail) continue;
+      if (resident_vram_bytes + grp.total_delta + pf_ws > hard_limit) continue;
+      // Transactionally allocate & upload all items in the group before committing so gu pairs stay atomic.
+      std::vector<hrx_hal_buffer_t*> new_bufs;
+      new_bufs.reserve(grp.items.size());
+      bool grp_ok = true;
+      bool alloc_failed = false;
+      for (const auto& c : grp.items) {
+        hrx_hal_buffer_t* nb = alloc_vram((size_t)c.rp_bytes, false, /*allow_fail=*/true);
+        if (!nb) {
+          grp_ok = false;
+          alloc_failed = true;
           break;
         }
-        off += n; rem -= n;
+        new_bufs.push_back(nb);
+        raw_buf.resize((size_t)c.desc->nbytes);
+        uint64_t fpos = data_offset + c.desc->offset;
+        if (dt_fseek64(gguf_fp, (int64_t)fpos, SEEK_SET) != 0 ||
+            std::fread(raw_buf.data(), 1, (size_t)c.desc->nbytes, gguf_fp) != (size_t)c.desc->nbytes) {
+          grp_ok = false;
+          alloc_failed = true;
+          break;
+        }
+        bool rp_ok = false;
+        if (c.desc->type == repack::kIq2sTypeId) {
+          rp_ok = repack::repack_iq2s_to_rp108_parallel(raw_buf.data(), c.n_blocks, rp_buf);
+        } else if (c.desc->type == repack::kIq3xxsTypeId) {
+          rp_ok = repack::repack_iq3xxs_to_rp136_parallel(raw_buf.data(), c.n_blocks, rp_buf);
+        } else if (c.desc->type == repack::kIq3sTypeId) {
+          rp_ok = repack::repack_iq3s_to_rp136_parallel(raw_buf.data(), c.n_blocks, rp_buf);
+        }
+        if (!rp_ok) {
+          grp_ok = false;
+          break;
+        }
+        const size_t kChunk = 64ULL * 1024ULL * 1024ULL;
+        size_t off = 0, rem = rp_buf.size();
+        bool up_ok = true;
+        while (rem > 0) {
+          size_t n = std::min(rem, kChunk);
+          if (hrx_hal_buffer_upload_slice(rt, nb, off, rp_buf.data() + off, n, err, sizeof(err)) != 0) {
+            up_ok = false;
+            break;
+          }
+          off += n; rem -= n;
+        }
+        if (!up_ok) {
+          grp_ok = false;
+          alloc_failed = true;
+          break;
+        }
       }
-      if (!up_ok) {
-        drop_buf(nb, (size_t)c.rp_bytes, true);
-        break;
+      if (!grp_ok) {
+        for (size_t k = 0; k < new_bufs.size(); ++k) {
+          drop_buf(new_bufs[k], (size_t)grp.items[k].rp_bytes, true);
+        }
+        if (alloc_failed) break;
+        continue;
       }
-      hrx_hal_buffer_t* old_b = *(c.slot);
-      *(c.slot) = nb;
-      c.lw->rp_mask |= c.bit;
-      drop_buf(old_b, (size_t)c.orig_bytes, true);
-      avail -= c.delta_bytes;
-      r4_vram_bytes += c.delta_bytes;
-      n_r4_repacked++;
-      if (c.desc->type == repack::kIq2sTypeId) n_r4_iq2s++;
-      else if (c.desc->type == repack::kIq3xxsTypeId) n_r4_iq3xxs++;
-      else if (c.desc->type == repack::kIq3sTypeId) n_r4_iq3s++;
+      for (size_t k = 0; k < grp.items.size(); ++k) {
+        const auto& c = grp.items[k];
+        hrx_hal_buffer_t* old_b = *(c.slot);
+        *(c.slot) = new_bufs[k];
+        c.lw->rp_mask |= c.bit;
+        drop_buf(old_b, (size_t)c.orig_bytes, true);
+        r4_vram_bytes += c.delta_bytes;
+        n_r4_repacked++;
+        if (c.desc->type == repack::kIq2sTypeId) n_r4_iq2s++;
+        else if (c.desc->type == repack::kIq3xxsTypeId) n_r4_iq3xxs++;
+        else if (c.desc->type == repack::kIq3sTypeId) n_r4_iq3s++;
+      }
+      avail -= grp.total_delta;
+      if (grp.is_gu_pair) n_gu_pairs_repacked++;
     }
     if (log_fp) {
+      constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
       std::fprintf(log_fp,
-                   "[REPACK-R4] mode=%s fmt=vperm/RP_Q4 repacked=%d/%d (iq2s=%d iq3xxs=%d iq3s=%d, +%.3f GiB delta, %.0f ms)\n",
-                   mode.c_str(), n_r4_repacked, n_r4_eligible,
+                   "[REPACK-R4] mode=%s fmt=vperm/RP_Q4 repacked=%d/%d (gu_pairs=%d iq2s=%d iq3xxs=%d iq3s=%d, +%.3f/%.3f GiB delta, q_tot=%.3f q_free=%.3f res=%.3f pf_ws=%.3f hard=%.3f, %.0f ms)\n",
+                   mode.c_str(), n_r4_repacked, n_r4_eligible, n_gu_pairs_repacked,
                    n_r4_iq2s, n_r4_iq3xxs, n_r4_iq3s,
-                   r4_vram_bytes / (1024.0 * 1024.0 * 1024.0), now_ms() - t0);
+                   r4_vram_bytes / kGiB, init_avail / kGiB,
+                   q_tot / kGiB, q_free / kGiB, resident_vram_bytes / kGiB,
+                   pf_ws / kGiB, hard_limit / kGiB, now_ms() - t0);
     }
   }
 

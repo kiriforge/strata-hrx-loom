@@ -12824,8 +12824,12 @@ kernel.def target(@rdna4_w32) @wmma_gemm_gu_rp_iq3s_16x16_opt_act() {
         %qsa_g = index.add %bo_g, %qs_off : offset
         %hv_g = buffer.view %wgw_na[%bo_g] : buffer -> view<2xi32, align(4)>
         %qsv_g = buffer.view %wgw_na[%qsa_g] : buffer -> view<32xi32, align(4)>
+        %hv_u = buffer.view %wuw_na[%bo_g] : buffer -> view<2xi32, align(4)>
+        %qsv_u = buffer.view %wuw_na[%qsa_g] : buffer -> view<32xi32, align(4)>
         %hdr_g = vector.load %hv_g[%c0] : view<2xi32, align(4)> -> vector<2xi32>
         %rv_g = vector.load %qsv_g[%qw] : view<32xi32, align(4)> -> vector<2xi32>
+        %hdr_u = vector.load %hv_u[%c0] : view<2xi32, align(4)> -> vector<2xi32>
+        %rv_u = vector.load %qsv_u[%qw] : view<32xi32, align(4)> -> vector<2xi32>
         %s2_g, %b15_g = func.call @wd_rp_iq3s_hdr_sb(%hdr_g, %sg) : (vector<2xi32>, index) -> (f32, f32)
         %_r7grp_iq3s_5 = vector.splat %s2_g : vector<4xf32>
         %_r7grp_iq3s_6 = vector.splat %b15_g : vector<4xf32>
@@ -12834,13 +12838,6 @@ kernel.def target(@rdna4_w32) @wmma_gemm_gu_rp_iq3s_16x16_opt_act() {
         %bf1_g = vector.fragment<rhs> %w1_g shape [%c16, %c16] : vector<8xf16>
         %m0_g = vector.mma %xa0, %bf0_g, %ga : vector<8xf16>, vector<8xf16>, vector<8xf32>
         %m1_g = vector.mma %xa1, %bf1_g, %m0_g : vector<8xf16>, vector<8xf16>, vector<8xf32>
-        %lb_u = index.add %w_rb, %bi : index
-        %bo_u = index.scale %lb_u, %blk_b : index, offset -> offset
-        %qsa_u = index.add %bo_u, %qs_off : offset
-        %hv_u = buffer.view %wuw_na[%bo_u] : buffer -> view<2xi32, align(4)>
-        %qsv_u = buffer.view %wuw_na[%qsa_u] : buffer -> view<32xi32, align(4)>
-        %hdr_u = vector.load %hv_u[%c0] : view<2xi32, align(4)> -> vector<2xi32>
-        %rv_u = vector.load %qsv_u[%qw] : view<32xi32, align(4)> -> vector<2xi32>
         %s2_u, %b15_u = func.call @wd_rp_iq3s_hdr_sb(%hdr_u, %sg) : (vector<2xi32>, index) -> (f32, f32)
         %_r7grp_iq3s_7 = vector.splat %s2_u : vector<4xf32>
         %_r7grp_iq3s_8 = vector.splat %b15_u : vector<4xf32>
