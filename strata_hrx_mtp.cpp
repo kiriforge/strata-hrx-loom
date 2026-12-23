@@ -268,7 +268,9 @@ static float fp16_to_f32(uint16_t h) {
 enum GgmlType : uint32_t {
   GGML_F32 = 0,
   GGML_F16 = 1,
+  GGML_Q4_0 = 2,
   GGML_Q8_0 = 8,
+  GGML_Q3_K = 11,
   GGML_Q4_K = 12,
   GGML_Q5_K = 13,
   GGML_Q6_K = 14,
@@ -317,8 +319,8 @@ static const char* ggml_type_name(uint32_t t) {
 static size_t ggml_type_block_elems(uint32_t t) {
   switch (t) {
     case GGML_F32: case GGML_F16: case GGML_BF16: return 1;
-    case GGML_Q8_0: case GGML_IQ4_NL: return 32;
-    case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+    case GGML_Q4_0: case GGML_Q8_0: case GGML_IQ4_NL: return 32;
+    case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
     case GGML_IQ2_XXS: case GGML_IQ2_XS: case GGML_IQ3_XXS:
     case GGML_IQ1_S: case GGML_IQ1_M: case GGML_IQ3_S: case GGML_IQ2_S: case GGML_IQ4_XS: return 256;
     default: return 0;
@@ -329,8 +331,10 @@ static size_t ggml_type_block_bytes(uint32_t t) {
   switch (t) {
     case GGML_F32: return 4;
     case GGML_F16: case GGML_BF16: return 2;
+    case GGML_Q4_0: return 18;
     case GGML_Q8_0: return 34;
     case GGML_IQ4_NL: return 18;
+    case GGML_Q3_K: return 110;
     case GGML_Q4_K: return 144;
     case GGML_Q5_K: return 176;
     case GGML_Q6_K: return 210;
@@ -4481,7 +4485,8 @@ static int run_dense_transformer(GgufFile& model,
                                  const std::string& suffix_mode,
                                  const std::string& iq_repack_mode,
                                  int prefix_slots,
-                                 const std::string& prefix_cache_dir) {
+                                 const std::string& prefix_cache_dir,
+                                 const std::string& dump_logits_path) {
   hrx_hal_runtime_t* rt = nullptr;
   char err[512] = {};
   if (hrx_hal_runtime_create(device_uri.c_str(), &rt, err, sizeof(err)) != 0) {
@@ -5249,6 +5254,23 @@ static int run_dense_transformer(GgufFile& model,
         double pp_tps = pp_ms > 0.0 ? (1000.0 * pids.size() / pp_ms) : 0.0;
         double pp_gpu_tps = pp_gpu_ms > 0.0 ? (1000.0 * pids.size() / pp_gpu_ms) : 0.0;
 
+        std::vector<float> dumped_logits;
+        uint32_t dumped_steps = 0;
+        auto capture_dump_logits = [&]() {
+          if (dump_logits_path.empty() || dc.vocab_size == 0) return;
+          size_t off = dumped_logits.size();
+          dumped_logits.resize(off + (size_t)dc.vocab_size, 0.0f);
+          char derr[512] = {};
+          if (hrx_hal_buffer_download(rt, eng.b_logits, dumped_logits.data() + off,
+                                      (size_t)dc.vocab_size * sizeof(float), derr, sizeof(derr)) == 0) {
+            ++dumped_steps;
+          } else {
+            dumped_logits.resize(off);
+            std::fprintf(stderr, "[WARN] --dump-logits download failed: %s\n", derr);
+          }
+        };
+        capture_dump_logits();
+
         struct DtTopEntry { int32_t id; float logit; float logprob; std::string raw; };
         std::vector<DtTopEntry> dt_top5;
         if (!json_out.empty() && dc.vocab_size > 0) {
@@ -5448,6 +5470,7 @@ static int run_dense_transformer(GgufFile& model,
             if (model.is_stop_token(ct) || s + 1 == lim) break;
             double gu = 0.0;
             ct = eng.forward_token(ct, cp++, &gu);
+            capture_dump_logits();
             gpu_sum_ms += gu / 1000.0;
             gpu_steps++;
             if (temperature > 0.0f) ct = eng.sample_last_logits(temperature, top_p, top_k, rng);
@@ -5480,6 +5503,19 @@ static int run_dense_transformer(GgufFile& model,
         if (disp_per_tok == 0) {
           disp_per_tok = eng.prefix_items.size() + eng.head_items.size();
           for (const auto& lv : eng.staging_layer_items) disp_per_tok += lv.size();
+        }
+        if (!dump_logits_path.empty() && dumped_steps > 0) {
+          FILE* dfp = std::fopen(dump_logits_path.c_str(), "wb");
+          if (dfp) {
+            const uint32_t hdr[3] = {0x53544C47u, dc.vocab_size, dumped_steps}; // "STLG"
+            std::fwrite(hdr, sizeof(uint32_t), 3, dfp);
+            std::fwrite(dumped_logits.data(), sizeof(float), dumped_logits.size(), dfp);
+            std::fclose(dfp);
+            std::printf("\n[DUMP-LOGITS] wrote %u steps x %u vocab to %s\n",
+                        dumped_steps, dc.vocab_size, dump_logits_path.c_str());
+          } else {
+            std::fprintf(stderr, "[WARN] --dump-logits failed to open %s for writing\n", dump_logits_path.c_str());
+          }
         }
         std::printf("\n\n=== DENSE TRANSFORMER SUMMARY ===\n");
         std::printf("  Arch              : %s\n", dc.arch.c_str());
@@ -5553,6 +5589,7 @@ int main(int argc, char** argv) {
   std::string model_path;
   std::string ngram_path;
   std::string json_out;
+  std::string dump_logits_path;
   std::string prompt_text;
   std::string prompt_file;
   std::vector<int32_t> prompt_ids = {760, 6511, 314, 6124, 369}; // "The capital of Japan is"
@@ -5707,6 +5744,7 @@ int main(int argc, char** argv) {
           "  --bench-synth           Run steady-state high-acceptance tg128 benchmark after decode\n"
           "  --no-oracle             Skip top-5 logit download after prompt\n"
           "  --json-out <file.json>  Save structured metrics & token IDs for verify_gate.py\n"
+          "  --dump-logits <file>    Dump raw FP32 logits (prefill + decode steps) for synthetic GPU verification\n"
           "  --version               Print version and exit\n"
           "Env toggles: STRATA_HRX_KERNEL_DIR STRATA_HRX_LOOM_BIN_DIR STRATA_HRX_BARRIER_SCOPE=1 STRATA_HRX_BARRIER_MODE=2 STRATA_HRX_MMAP=1 STRATA_HRX_PROFILE=1 STRATA_HRX_PROFILE_T4=1\n");
       return 0;
@@ -5733,6 +5771,7 @@ int main(int argc, char** argv) {
     else if (a == "--top-k" && i + 1 < args.size()) top_k = std::atoi(args[++i].c_str());
     else if (a == "--seed" && i + 1 < args.size()) seed = std::atoll(args[++i].c_str());
     else if (a == "--json-out" && i + 1 < args.size()) json_out = args[++i];
+    else if (a == "--dump-logits" && i + 1 < args.size()) dump_logits_path = args[++i];
     else if (a == "--dp4a") use_dp4a = true;
     else if (a == "--dp4a-all") { use_dp4a = true; use_dp4a_all = true; }
     else if (a == "--dp4a-max") { use_dp4a = true; use_dp4a_all = true; use_fuse_v2 = true; }
@@ -5851,7 +5890,7 @@ int main(int argc, char** argv) {
                                    temperature, top_p, top_k, seed, json_out,
                                    kv_type_str, kv_offload_str, dflash_path, dflash_block,
                                    suffix_mode, iq_repack_mode,
-                                   prefix_slots, prefix_cache_dir);
+                                   prefix_slots, prefix_cache_dir, dump_logits_path);
     if (serve_stdio && json_fp && json_fp != stdout) std::fclose(json_fp);
     return rc;
   }

@@ -1,0 +1,891 @@
+#!/usr/bin/env python3
+"""
+Strata HRX-Loom v0.3.0 Phase 2d: Synthetic GGUF Real-GPU Verification Harness.
+
+Generates 6 lightweight (~1-2 MB) synthetic GGUF v3 models covering all v0.3.0
+quantization and architecture extensions, runs an exact FP32 Python reference
+forward pass, and (when --exe is given) executes strata_hrx_mtp.exe on the GPU
+with --dump-logits to verify cosine similarity, max abs error, and Top-1 match
+across both batch prefill (step 0) and T=1 decode (step 1).
+
+Models:
+  1. synth_q40_iq4nl_q3k : llama arch with mixed Q4_0 / IQ4_NL / Q3_K weights (Phase 1a)
+  2. synth_mistral3_yarn : mistral3 arch with YaRN RoPE scaling (Phase 2a)
+  3. synth_granite       : granite arch with embed/attn/residual/logit scales (Phase 2a)
+  4. synth_phi3_longrope : phi3 arch with fused attn_qkv & ffn_up(gate+up) + LongRoPE (Phase 2b)
+  5. synth_olmo2         : olmo2 arch with Post-Norm-only + Whole-Vector QK-Norm (Phase 2b)
+  6. synth_gemma4_ple    : gemma4 arch with dual head_dim, per-layer n_kv, p-RoPE,
+                           V-Norm, k_eq_v, Shared KV, layer_output_scale, PLE (Phase 2c-1 + 2c-2)
+"""
+
+import argparse
+import math
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+# GGUF v3 constants
+GGUF_MAGIC = b"GGUF"
+GGUF_VERSION = 3
+GGUF_ALIGN = 32
+
+GGUF_TYPE_UINT32 = 4
+GGUF_TYPE_FLOAT32 = 6
+GGUF_TYPE_STRING = 8
+GGUF_TYPE_ARRAY = 9
+
+GGML_F32 = 0
+GGML_Q4_0 = 2
+GGML_Q8_0 = 8
+GGML_Q3_K = 11
+GGML_IQ4_NL = 20
+
+KVALUES_IQ4NL = np.array(
+    [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113],
+    dtype=np.float32,
+)
+
+DUMP_MAGIC = 0x53544C47  # "STLG"
+
+
+def _pack_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def _pad_to(buf: bytearray, align: int = GGUF_ALIGN) -> None:
+    rem = len(buf) % align
+    if rem != 0:
+        buf.extend(b"\x00" * (align - rem))
+
+
+def make_f32_tensor(rng: np.random.Generator, shape: Tuple[int, ...], scale: float = 0.1,
+                    bias: float = 0.0) -> Tuple[int, bytes, np.ndarray]:
+    arr = (rng.standard_normal(shape).astype(np.float32) * scale + bias).astype(np.float32)
+    return GGML_F32, arr.tobytes(), arr
+
+
+def make_q8_0_tensor(rng: np.random.Generator, rows: int, cols: int, scale: float = 0.04) -> Tuple[int, bytes, np.ndarray]:
+    assert cols % 32 == 0
+    nblk = cols // 32
+    d_fp16 = (rng.uniform(0.5, 1.0, size=(rows, nblk)) * (scale / 64.0)).astype(np.float16)
+    qs = rng.integers(-64, 65, size=(rows, nblk, 32), dtype=np.int8)
+    # Pack bytes: [fp16 d (2B) | 32 * int8 (32B)] = 34 B/blk
+    d_bytes = np.frombuffer(d_fp16.tobytes(), dtype=np.uint8).reshape(rows, nblk, 2)
+    q_bytes = qs.view(np.uint8)
+    raw = np.concatenate([d_bytes, q_bytes], axis=2).tobytes()
+    # Exact dequant
+    deq = (d_fp16.astype(np.float32)[:, :, None] * qs.astype(np.float32)).reshape(rows, cols)
+    return GGML_Q8_0, raw, deq
+
+
+def make_q4_0_tensor(rng: np.random.Generator, rows: int, cols: int, scale: float = 0.05) -> Tuple[int, bytes, np.ndarray]:
+    assert cols % 32 == 0
+    nblk = cols // 32
+    d_fp16 = (rng.uniform(0.5, 1.0, size=(rows, nblk)) * (scale / 4.0)).astype(np.float16)
+    lo = rng.integers(0, 16, size=(rows, nblk, 16), dtype=np.uint8)
+    hi = rng.integers(0, 16, size=(rows, nblk, 16), dtype=np.uint8)
+    packed = (lo | (hi << 4)).astype(np.uint8)
+    d_bytes = np.frombuffer(d_fp16.tobytes(), dtype=np.uint8).reshape(rows, nblk, 2)
+    raw = np.concatenate([d_bytes, packed], axis=2).tobytes()
+    vals = np.concatenate([lo.astype(np.float32) - 8.0, hi.astype(np.float32) - 8.0], axis=2)
+    deq = (d_fp16.astype(np.float32)[:, :, None] * vals).reshape(rows, cols)
+    return GGML_Q4_0, raw, deq
+
+
+def make_iq4_nl_tensor(rng: np.random.Generator, rows: int, cols: int, scale: float = 0.05) -> Tuple[int, bytes, np.ndarray]:
+    assert cols % 32 == 0
+    nblk = cols // 32
+    d_fp16 = (rng.uniform(0.5, 1.0, size=(rows, nblk)) * (scale / 64.0)).astype(np.float16)
+    lo = rng.integers(0, 16, size=(rows, nblk, 16), dtype=np.uint8)
+    hi = rng.integers(0, 16, size=(rows, nblk, 16), dtype=np.uint8)
+    packed = (lo | (hi << 4)).astype(np.uint8)
+    d_bytes = np.frombuffer(d_fp16.tobytes(), dtype=np.uint8).reshape(rows, nblk, 2)
+    raw = np.concatenate([d_bytes, packed], axis=2).tobytes()
+    vals = np.concatenate([KVALUES_IQ4NL[lo], KVALUES_IQ4NL[hi]], axis=2)
+    deq = (d_fp16.astype(np.float32)[:, :, None] * vals).reshape(rows, cols)
+    return GGML_IQ4_NL, raw, deq
+
+
+def make_q3_k_tensor(rng: np.random.Generator, rows: int, cols: int, scale: float = 0.05) -> Tuple[int, bytes, np.ndarray]:
+    """Generate valid Q3_K (110 B / 256) blocks and exact dequant matching dense_transformer.hpp:299-327."""
+    assert cols % 256 == 0
+    nblk = cols // 256
+    hm = rng.integers(0, 256, size=(rows, nblk, 32), dtype=np.uint8)
+    qs = rng.integers(0, 256, size=(rows, nblk, 64), dtype=np.uint8)
+    sc = rng.integers(0, 256, size=(rows, nblk, 12), dtype=np.uint8)
+    d_fp16 = (rng.uniform(0.5, 1.0, size=(rows, nblk)) * (scale / 64.0)).astype(np.float16)
+    d_bytes = np.frombuffer(d_fp16.tobytes(), dtype=np.uint8).reshape(rows, nblk, 2)
+    raw = np.concatenate([hm, qs, sc, d_bytes], axis=2).tobytes()
+
+    # Exact dequant matching dense_transformer.hpp:299-327
+    d_all = d_fp16.astype(np.float32)  # (rows, nblk)
+    deq = np.zeros((rows, nblk, 256), dtype=np.float32)
+    for sb in range(16):
+        if sb < 8:
+            lo4 = (sc[:, :, sb] & 0x0F).astype(np.int32)
+        else:
+            lo4 = ((sc[:, :, sb - 8] >> 4) & 0x0F).astype(np.int32)
+        hi2 = (((sc[:, :, 8 + (sb & 3)] >> (2 * (sb >> 2))) & 0x03).astype(np.int32)) << 4
+        dl = d_all * ((lo4 | hi2) - 32).astype(np.float32)  # (rows, nblk)
+        half = sb >> 3
+        j4 = (sb & 7) >> 1
+        lo_hi = sb & 1
+        qsh = j4 * 2
+        hsh = half * 4 + j4
+        qp = qs[:, :, half * 32 + lo_hi * 16 : half * 32 + lo_hi * 16 + 16]
+        hp = hm[:, :, lo_hi * 16 : lo_hi * 16 + 16]
+        q2 = ((qp >> qsh) & 3).astype(np.int32)
+        h1 = ((hp >> hsh) & 1).astype(np.int32)
+        deq[:, :, sb * 16 : sb * 16 + 16] = dl[:, :, None] * ((q2 | (h1 << 2)) - 4).astype(np.float32)
+    return GGML_Q3_K, raw, deq.reshape(rows, cols)
+
+
+def make_weight(rng: np.random.Generator, qtype: int, rows: int, cols: int, scale: float = 0.05) -> Tuple[int, bytes, np.ndarray]:
+    if qtype == GGML_Q8_0:
+        return make_q8_0_tensor(rng, rows, cols, scale)
+    if qtype == GGML_Q4_0:
+        return make_q4_0_tensor(rng, rows, cols, scale)
+    if qtype == GGML_IQ4_NL:
+        return make_iq4_nl_tensor(rng, rows, cols, scale)
+    if qtype == GGML_Q3_K:
+        return make_q3_k_tensor(rng, rows, cols, scale)
+    if qtype == GGML_F32:
+        return make_f32_tensor(rng, (rows, cols), scale)
+    raise ValueError(f"Unsupported qtype {qtype}")
+
+
+def write_gguf(path: str, kv_items: List[Tuple[str, int, object]],
+               tensors: List[Tuple[str, List[int], int, bytes]]) -> None:
+    """Write a valid GGUF v3 file with 32-byte aligned tensor data."""
+    hdr = bytearray()
+    hdr.extend(GGUF_MAGIC)
+    hdr.extend(struct.pack("<IQQ", GGUF_VERSION, len(tensors), len(kv_items)))
+
+    for k, vtype, val in kv_items:
+        hdr.extend(_pack_str(k))
+        hdr.extend(struct.pack("<I", vtype))
+        if vtype == GGUF_TYPE_UINT32:
+            hdr.extend(struct.pack("<I", int(val)))
+        elif vtype == GGUF_TYPE_FLOAT32:
+            hdr.extend(struct.pack("<f", float(val)))
+        elif vtype == GGUF_TYPE_STRING:
+            hdr.extend(_pack_str(str(val)))
+        elif vtype == GGUF_TYPE_ARRAY:
+            elem_type, elems = val
+            hdr.extend(struct.pack("<IQ", elem_type, len(elems)))
+            if elem_type == GGUF_TYPE_STRING:
+                for s in elems:
+                    hdr.extend(_pack_str(str(s)))
+            elif elem_type == GGUF_TYPE_UINT32:
+                for u in elems:
+                    hdr.extend(struct.pack("<I", int(u)))
+            else:
+                raise ValueError(f"Unsupported array elem_type {elem_type}")
+        else:
+            raise ValueError(f"Unsupported kv vtype {vtype}")
+
+    # Compute 32-byte aligned tensor offsets
+    offsets: List[int] = []
+    cur_off = 0
+    for _, _, _, raw in tensors:
+        offsets.append(cur_off)
+        cur_off += len(raw)
+        rem = cur_off % GGUF_ALIGN
+        if rem != 0:
+            cur_off += GGUF_ALIGN - rem
+
+    for (name, dims, qtype, _), off in zip(tensors, offsets):
+        hdr.extend(_pack_str(name))
+        hdr.extend(struct.pack("<I", len(dims)))
+        for d in dims:
+            hdr.extend(struct.pack("<Q", int(d)))
+        hdr.extend(struct.pack("<IQ", qtype, off))
+
+    _pad_to(hdr, GGUF_ALIGN)
+
+    with open(path, "wb") as f:
+        f.write(hdr)
+        for _, _, _, raw in tensors:
+            f.write(raw)
+            rem = len(raw) % GGUF_ALIGN
+            if rem != 0:
+                f.write(b"\x00" * (GGUF_ALIGN - rem))
+
+
+# ---------------------------------------------------------------------------
+# Exact FP32 Reference Forward Pass
+# ---------------------------------------------------------------------------
+
+def rms_norm(x: np.ndarray, w: Optional[np.ndarray], eps: float) -> np.ndarray:
+    ms = np.mean(x * x, axis=-1, keepdims=True, dtype=np.float32)
+    y = x / np.sqrt(ms + np.float32(eps))
+    return y * w if w is not None else y
+
+
+def silu(x: np.ndarray) -> np.ndarray:
+    return x / (1.0 + np.exp(-x))
+
+
+def gelu_tanh(x: np.ndarray) -> np.ndarray:
+    c = math.sqrt(2.0 / math.pi)
+    return 0.5 * x * (1.0 + np.tanh(c * (x + 0.044715 * x * x * x)))
+
+
+def compute_rope_cos_sin(max_seq: int, head_dim: int, base: float, scale: float = 1.0,
+                         scaling_type: str = "", orig_ctx: int = 0,
+                         rope_factors: Optional[np.ndarray] = None,
+                         rot_dim: int = 0) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact match to DenseConfig::compute_rope_cos_sin in dense_transformer.hpp:966-1015."""
+    hd2 = head_dim // 2
+    rot_pairs = (rot_dim // 2) if (0 < rot_dim < head_dim) else hd2
+    cos_t = np.ones((max_seq, hd2), dtype=np.float32)
+    sin_t = np.zeros((max_seq, hd2), dtype=np.float32)
+    is_yarn = (rope_factors is None and scaling_type == "yarn" and scale > 1.0)
+    yarn_low = 0.0
+    yarn_high = float(max(0, rot_pairs - 1))
+    mscale = 1.0
+    if is_yarn:
+        two_pi = 2.0 * math.pi
+        n_ctx_orig = float(orig_ctx) if orig_ctx > 0 else float(max_seq)
+        log_base = math.log(float(base))
+        def corr_dim(n_rot: float) -> float:
+            return float(head_dim) * math.log(n_ctx_orig / (n_rot * two_pi)) / (2.0 * log_base)
+        yarn_low = max(0.0, math.floor(corr_dim(32.0)))
+        yarn_high = min(float(max(0, rot_pairs - 1)), math.ceil(corr_dim(1.0)))
+        mscale = 0.1 * math.log(float(scale)) + 1.0
+
+    for pos in range(max_seq):
+        for i in range(rot_pairs):
+            freq = float(base) ** (-2.0 * float(i) / float(head_dim))
+            if rope_factors is not None:
+                fac = float(rope_factors[i]) if float(rope_factors[i]) > 0.0 else 1.0
+                ang = float(pos) * (freq / fac)
+            elif is_yarn:
+                denom = max(0.001, yarn_high - yarn_low)
+                y = (float(i) - yarn_low) / denom
+                ramp = 0.0 if y < 0.0 else (1.0 if y > 1.0 else y)
+                extrap_mix = 1.0 - ramp
+                eff_freq = freq * ((1.0 - extrap_mix) / float(scale) + extrap_mix)
+                ang = float(pos) * eff_freq
+            else:
+                p = float(pos) / (float(scale) if scale > 0.0 else 1.0)
+                ang = p * freq
+            cos_t[pos, i] = np.float32(math.cos(ang) * mscale)
+            sin_t[pos, i] = np.float32(math.sin(ang) * mscale)
+    return cos_t, sin_t
+
+
+def apply_rope(x: np.ndarray, pos: int, cos_t: np.ndarray, sin_t: np.ndarray, neox: bool) -> np.ndarray:
+    # x: (n_heads, head_dim)
+    hd = x.shape[-1]
+    hd2 = hd // 2
+    c = cos_t[pos]  # (hd2,)
+    s = sin_t[pos]  # (hd2,)
+    out = x.copy()
+    if neox:
+        x0 = x[:, :hd2]
+        x1 = x[:, hd2:]
+        out[:, :hd2] = x0 * c - x1 * s
+        out[:, hd2:] = x0 * s + x1 * c
+    else:
+        x0 = x[:, 0::2]
+        x1 = x[:, 1::2]
+        out[:, 0::2] = x0 * c - x1 * s
+        out[:, 1::2] = x0 * s + x1 * c
+    return out
+
+
+def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
+                       prompt_ids: List[int], n_decode_steps: int = 1) -> Tuple[List[np.ndarray], List[int]]:
+    """Run exact FP32 forward pass for prompt prefill + n_decode_steps greedy decode steps."""
+    arch = cfg["arch"]
+    n_layer = cfg["n_layer"]
+    n_embd = cfg["n_embd"]
+    n_head = cfg["n_head"]
+    rms_eps = cfg["rms_eps"]
+    is_gemma = arch == "gemma4"
+    neox = arch in ("gemma4", "phi3", "qwen2", "qwen3")
+    res_scale = cfg.get("residual_scale", 1.0)
+    ple_dim = cfg.get("ple_dim", 0)
+    swa_window = cfg.get("swa_window", 0)
+    swa_pattern = cfg.get("swa_pattern", [])
+    shared_kv_layers = cfg.get("shared_kv_layers", 0)
+
+    def layer_is_global(l: int) -> bool:
+        if l < len(swa_pattern):
+            return swa_pattern[l] == 0
+        return True
+
+    def layer_head_dim(l: int) -> int:
+        if not layer_is_global(l) and cfg.get("head_dim_swa", 0) > 0:
+            return cfg["head_dim_swa"]
+        return cfg["head_dim"]
+
+    def layer_n_kv(l: int) -> int:
+        nkv_pl = cfg.get("n_head_kv_per_layer")
+        if nkv_pl:
+            return nkv_pl[l]
+        return cfg["n_head_kv"]
+
+    def layer_kv_donor(l: int) -> int:
+        if shared_kv_layers <= 0 or shared_kv_layers >= n_layer:
+            return -1
+        first_shared = n_layer - shared_kv_layers
+        if l < first_shared:
+            return -1
+        ig = layer_is_global(l)
+        for d in range(first_shared - 1, -1, -1):
+            if layer_is_global(d) == ig:
+                return d
+        return -1
+
+    # Embed scale
+    if cfg.get("embedding_scale", 0.0) > 0.0:
+        emb_scale = cfg["embedding_scale"]
+    elif is_gemma:
+        emb_scale = math.sqrt(float(n_embd))
+    else:
+        emb_scale = 1.0
+
+    # Attention scale
+    if cfg.get("attention_scale", 0.0) > 0.0:
+        attn_scale_global = cfg["attention_scale"]
+    elif is_gemma:
+        attn_scale_global = 1.0
+    else:
+        attn_scale_global = 1.0 / math.sqrt(float(cfg["head_dim"]))
+
+    # Logit scale (Granite divides by meta_logit_scale)
+    if arch == "granite" and cfg.get("logit_scale", 0.0) > 0.0:
+        logit_scale = 1.0 / cfg["logit_scale"]
+    else:
+        logit_scale = cfg.get("logit_scale", 1.0) or 1.0
+
+    # Precompute RoPE tables per layer
+    max_seq = 256
+    rope_factors = weights.get("rope_factors_short.weight")
+    rope_tables = []
+    for l in range(n_layer):
+        is_g = layer_is_global(l)
+        hd = layer_head_dim(l)
+        base = cfg["rope_freq_base"] if is_g else cfg.get("rope_freq_base_swa", cfg["rope_freq_base"])
+        rdim = cfg.get("rope_dim_count", 0) if is_g else cfg.get("rope_dim_count_swa", 0)
+        sc_type = cfg.get("rope_scaling_type", "")
+        sc_fac = cfg.get("rope_scaling_factor", 1.0)
+        orig_ctx = cfg.get("rope_orig_ctx_len", 0)
+        rope_tables.append(compute_rope_cos_sin(max_seq, hd, base, sc_fac, sc_type, orig_ctx, rope_factors, rdim))
+
+    # KV caches: list of [K_list, V_list] per layer
+    k_cache: List[List[np.ndarray]] = [[] for _ in range(n_layer)]
+    v_cache: List[List[np.ndarray]] = [[] for _ in range(n_layer)]
+
+    tok_embd = weights["token_embd.weight"]  # (vocab, n_embd)
+    out_norm = weights["output_norm.weight"]
+    out_w = weights["output.weight"]
+
+    def step_token(tok_id: int, pos: int) -> np.ndarray:
+        x = tok_embd[tok_id].astype(np.float32) * np.float32(emb_scale)
+
+        # Gemma 4 PLE input prep at layer 0 (before layer 0 modifies x)
+        ple_in = None
+        if ple_dim > 0:
+            ple_tok_row = weights["per_layer_token_embd.weight"][tok_id].astype(np.float32) * np.float32(math.sqrt(ple_dim))
+            ple_tok = ple_tok_row.reshape(n_layer, ple_dim)
+            ple_proj = (weights["per_layer_model_proj.weight"] @ x).reshape(n_layer, ple_dim)
+            ple_proj_scaled = ple_proj * np.float32(1.0 / math.sqrt(float(n_embd)))
+            ple_nw = weights["per_layer_proj_norm.weight"]
+            ple_in = np.zeros((n_layer, ple_dim), dtype=np.float32)
+            inv_s2 = np.float32(1.0 / math.sqrt(2.0))
+            for l in range(n_layer):
+                ple_in[l] = (ple_tok[l] + rms_norm(ple_proj_scaled[l], ple_nw, rms_eps)) * inv_s2
+
+        for l in range(n_layer):
+            pfx = f"blk.{l}."
+            hd = layer_head_dim(l)
+            n_kv = layer_n_kv(l)
+            donor = layer_kv_donor(l)
+            is_g = layer_is_global(l)
+
+            # Pre-attention norm (omitted on OLMo-2 Post-Norm-only)
+            h = rms_norm(x, weights[pfx + "attn_norm.weight"], rms_eps) if (pfx + "attn_norm.weight") in weights else x
+
+            # Q projection
+            q = (weights[pfx + "attn_q.weight"] @ h).reshape(n_head, hd)
+
+            if donor >= 0:
+                k_hist = k_cache[donor]
+                v_hist = v_cache[donor]
+            else:
+                k_raw = (weights[pfx + "attn_k.weight"] @ h).reshape(n_kv, hd)
+                k_eq_v = (pfx + "attn_v.weight") not in weights
+                v_raw = k_raw.copy() if k_eq_v else (weights[pfx + "attn_v.weight"] @ h).reshape(n_kv, hd)
+                if is_gemma:
+                    v_raw = rms_norm(v_raw, None, rms_eps)  # parameter-free V-Norm
+
+                # QK-Norm
+                if arch == "olmo2":
+                    # Whole-vector QK-Norm
+                    q = rms_norm(q.reshape(-1), weights[pfx + "attn_q_norm.weight"], rms_eps).reshape(n_head, hd)
+                    k_raw = rms_norm(k_raw.reshape(-1), weights[pfx + "attn_k_norm.weight"], rms_eps).reshape(n_kv, hd)
+                elif (pfx + "attn_q_norm.weight") in weights:
+                    q = rms_norm(q, weights[pfx + "attn_q_norm.weight"], rms_eps)
+                    k_raw = rms_norm(k_raw, weights[pfx + "attn_k_norm.weight"], rms_eps)
+
+                cos_t, sin_t = rope_tables[l]
+                q = apply_rope(q, pos, cos_t, sin_t, neox)
+                k_rot = apply_rope(k_raw, pos, cos_t, sin_t, neox)
+                k_cache[l].append(k_rot)
+                v_cache[l].append(v_raw)
+                k_hist = k_cache[l]
+                v_hist = v_cache[l]
+
+            if donor >= 0:
+                # Still apply Q-norm and RoPE to Q on shared-KV layer!
+                if (pfx + "attn_q_norm.weight") in weights:
+                    q = rms_norm(q, weights[pfx + "attn_q_norm.weight"], rms_eps)
+                cos_t, sin_t = rope_tables[l]
+                q = apply_rope(q, pos, cos_t, sin_t, neox)
+
+            # Attention over KV history (with SWA window if applicable)
+            n_kv_eff = k_hist[0].shape[0]
+            group = n_head // n_kv_eff
+            start_t = 0
+            if not is_g and swa_window > 0:
+                start_t = max(0, pos - swa_window + 1)
+            scale_a = attn_scale_global if (is_gemma or cfg.get("attention_scale", 0.0) > 0.0) else (1.0 / math.sqrt(float(hd)))
+            attn_out = np.zeros((n_head, hd), dtype=np.float32)
+            for h_i in range(n_head):
+                kv_i = h_i // group
+                ks = np.stack([k_hist[t][kv_i] for t in range(start_t, pos + 1)], axis=0)  # (T, hd)
+                vs = np.stack([v_hist[t][kv_i] for t in range(start_t, pos + 1)], axis=0)  # (T, hd)
+                scores = (ks @ q[h_i]) * np.float32(scale_a)
+                scores = scores - np.max(scores)
+                probs = np.exp(scores)
+                probs = probs / np.sum(probs)
+                attn_out[h_i] = probs @ vs
+
+            o_proj = weights[pfx + "attn_output.weight"] @ attn_out.reshape(-1)
+            if (pfx + "post_attention_norm.weight") in weights:
+                o_proj = rms_norm(o_proj, weights[pfx + "post_attention_norm.weight"], rms_eps)
+            x = x + np.float32(res_scale) * o_proj
+
+            # FFN
+            h_ff = rms_norm(x, weights[pfx + "ffn_norm.weight"], rms_eps) if (pfx + "ffn_norm.weight") in weights else x
+            gate = weights[pfx + "ffn_gate.weight"] @ h_ff
+            up = weights[pfx + "ffn_up.weight"] @ h_ff
+            act = (gelu_tanh(gate) if is_gemma else silu(gate)) * up
+            ff_out = weights[pfx + "ffn_down.weight"] @ act
+            if (pfx + "post_ffw_norm.weight") in weights:
+                ff_out = rms_norm(ff_out, weights[pfx + "post_ffw_norm.weight"], rms_eps)
+            x = x + np.float32(res_scale) * ff_out
+
+            # Gemma 4 PLE per-layer gate -> proj -> post_norm -> residual
+            if ple_in is not None and (pfx + "inp_gate.weight") in weights:
+                pg = weights[pfx + "inp_gate.weight"] @ x
+                pg = gelu_tanh(pg) * ple_in[l]
+                pp = weights[pfx + "proj.weight"] @ pg
+                if (pfx + "post_norm.weight") in weights:
+                    pp = rms_norm(pp, weights[pfx + "post_norm.weight"], rms_eps)
+                x = x + pp
+
+            # Gemma 4 layer_output_scale
+            if (pfx + "layer_output_scale.weight") in weights:
+                x = x * weights[pfx + "layer_output_scale.weight"][0]
+
+        x_final = rms_norm(x, out_norm, rms_eps)
+        logits = (out_w @ x_final) * np.float32(logit_scale)
+        return logits.astype(np.float32)
+
+    # Prefill all prompt tokens
+    logits = None
+    for pos, tid in enumerate(prompt_ids):
+        logits = step_token(tid, pos)
+    assert logits is not None
+    step_logits = [logits]
+    cur_tok = int(np.argmax(logits))
+    gen_ids = [cur_tok]
+    pos = len(prompt_ids)
+
+    # Decode steps
+    for _ in range(n_decode_steps):
+        logits = step_token(cur_tok, pos)
+        step_logits.append(logits)
+        cur_tok = int(np.argmax(logits))
+        gen_ids.append(cur_tok)
+        pos += 1
+
+    return step_logits, gen_ids
+
+
+# ---------------------------------------------------------------------------
+# 6 Synthetic Model Builders
+# ---------------------------------------------------------------------------
+
+def _base_kv(arch: str, n_layer: int, n_embd: int, n_ff: int, n_head: int,
+             n_head_kv, head_dim: int, vocab: int, rms_eps: float = 1e-5,
+             rope_base: float = 10000.0, ctx_len: int = 256) -> List[Tuple[str, int, object]]:
+    tokens = ["<unk>", "<s>", "</s>"] + [f"t{i}" for i in range(3, vocab)]
+    kv = [
+        ("general.architecture", GGUF_TYPE_STRING, arch),
+        (f"{arch}.block_count", GGUF_TYPE_UINT32, n_layer),
+        (f"{arch}.embedding_length", GGUF_TYPE_UINT32, n_embd),
+        (f"{arch}.feed_forward_length", GGUF_TYPE_UINT32, n_ff),
+        (f"{arch}.attention.head_count", GGUF_TYPE_UINT32, n_head),
+        (f"{arch}.attention.key_length", GGUF_TYPE_UINT32, head_dim),
+        (f"{arch}.attention.layer_norm_rms_epsilon", GGUF_TYPE_FLOAT32, rms_eps),
+        (f"{arch}.context_length", GGUF_TYPE_UINT32, ctx_len),
+        (f"{arch}.rope.freq_base", GGUF_TYPE_FLOAT32, rope_base),
+        ("tokenizer.ggml.model", GGUF_TYPE_STRING, "gpt2"),
+        ("tokenizer.ggml.tokens", GGUF_TYPE_ARRAY, (GGUF_TYPE_STRING, tokens)),
+        ("tokenizer.ggml.bos_token_id", GGUF_TYPE_UINT32, 1),
+        ("tokenizer.ggml.eos_token_id", GGUF_TYPE_UINT32, 2),
+    ]
+    if isinstance(n_head_kv, list):
+        kv.append((f"{arch}.attention.head_count_kv", GGUF_TYPE_ARRAY, (GGUF_TYPE_UINT32, n_head_kv)))
+    else:
+        kv.append((f"{arch}.attention.head_count_kv", GGUF_TYPE_UINT32, int(n_head_kv)))
+    return kv
+
+
+def build_synth_model(name: str, seed: int) -> Tuple[dict, List[Tuple[str, int, object]], List[Tuple[str, List[int], int, bytes]], Dict[str, np.ndarray]]:
+    rng = np.random.default_rng(seed)
+    vocab = 256
+    n_embd = 256
+    n_ff = 256
+    n_head = 4
+    n_head_kv = 2
+    head_dim = 64
+    rms_eps = 1e-5
+    tensors: List[Tuple[str, List[int], int, bytes]] = []
+    weights: Dict[str, np.ndarray] = {}
+
+    def add_2d(tname: str, qtype: int, rows: int, cols: int, scale: float = 0.05, store_ref: bool = True) -> np.ndarray:
+        qt, raw, deq = make_weight(rng, qtype, rows, cols, scale)
+        tensors.append((tname, [cols, rows], qt, raw))
+        if store_ref:
+            weights[tname] = deq
+        return deq
+
+    def add_1d(tname: str, length: int, scale: float = 0.05, bias: float = 1.0) -> np.ndarray:
+        qt, raw, arr = make_f32_tensor(rng, (length,), scale=scale, bias=bias)
+        tensors.append((tname, [length], qt, raw))
+        weights[tname] = arr
+        return arr
+
+    if name == "synth_q40_iq4nl_q3k":
+        arch, n_layer = "llama", 2
+        kv = _base_kv(arch, n_layer, n_embd, n_ff, n_head, n_head_kv, head_dim, vocab, rms_eps)
+        cfg = dict(arch=arch, n_layer=n_layer, n_embd=n_embd, n_ff=n_ff, n_head=n_head,
+                   n_head_kv=n_head_kv, head_dim=head_dim, rms_eps=rms_eps, rope_freq_base=10000.0)
+        add_2d("token_embd.weight", GGML_Q4_0, vocab, n_embd, scale=0.2)
+        for l in range(n_layer):
+            p = f"blk.{l}."
+            add_1d(p + "attn_norm.weight", n_embd)
+            add_2d(p + "attn_q.weight", GGML_Q4_0, n_head * head_dim, n_embd)
+            add_2d(p + "attn_k.weight", GGML_IQ4_NL, n_head_kv * head_dim, n_embd)
+            add_2d(p + "attn_v.weight", GGML_Q3_K, n_head_kv * head_dim, n_embd)
+            add_2d(p + "attn_output.weight", GGML_Q4_0, n_embd, n_head * head_dim)
+            add_1d(p + "ffn_norm.weight", n_embd)
+            add_2d(p + "ffn_gate.weight", GGML_IQ4_NL, n_ff, n_embd)
+            add_2d(p + "ffn_up.weight", GGML_Q3_K, n_ff, n_embd)
+            add_2d(p + "ffn_down.weight", GGML_Q4_0, n_embd, n_ff)
+        add_1d("output_norm.weight", n_embd)
+        add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
+
+    elif name == "synth_mistral3_yarn":
+        arch, n_layer = "mistral3", 2
+        kv = _base_kv(arch, n_layer, n_embd, n_ff, n_head, n_head_kv, head_dim, vocab, rms_eps, rope_base=1000000.0)
+        kv.extend([
+            (f"{arch}.rope.scaling.type", GGUF_TYPE_STRING, "yarn"),
+            (f"{arch}.rope.scaling.factor", GGUF_TYPE_FLOAT32, 4.0),
+            (f"{arch}.rope.scaling.original_context_length", GGUF_TYPE_UINT32, 128),
+        ])
+        cfg = dict(arch=arch, n_layer=n_layer, n_embd=n_embd, n_ff=n_ff, n_head=n_head,
+                   n_head_kv=n_head_kv, head_dim=head_dim, rms_eps=rms_eps, rope_freq_base=1000000.0,
+                   rope_scaling_type="yarn", rope_scaling_factor=4.0, rope_orig_ctx_len=128)
+        add_2d("token_embd.weight", GGML_Q8_0, vocab, n_embd, scale=0.2)
+        for l in range(n_layer):
+            p = f"blk.{l}."
+            add_1d(p + "attn_norm.weight", n_embd)
+            add_2d(p + "attn_q.weight", GGML_Q8_0, n_head * head_dim, n_embd)
+            add_2d(p + "attn_k.weight", GGML_Q8_0, n_head_kv * head_dim, n_embd)
+            add_2d(p + "attn_v.weight", GGML_Q8_0, n_head_kv * head_dim, n_embd)
+            add_2d(p + "attn_output.weight", GGML_Q8_0, n_embd, n_head * head_dim)
+            add_1d(p + "ffn_norm.weight", n_embd)
+            add_2d(p + "ffn_gate.weight", GGML_Q8_0, n_ff, n_embd)
+            add_2d(p + "ffn_up.weight", GGML_Q8_0, n_ff, n_embd)
+            add_2d(p + "ffn_down.weight", GGML_Q8_0, n_embd, n_ff)
+        add_1d("output_norm.weight", n_embd)
+        add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
+
+    elif name == "synth_granite":
+        arch, n_layer = "granite", 2
+        kv = _base_kv(arch, n_layer, n_embd, n_ff, n_head, n_head_kv, head_dim, vocab, rms_eps)
+        kv.extend([
+            (f"{arch}.embedding_scale", GGUF_TYPE_FLOAT32, 12.0),
+            (f"{arch}.attention.scale", GGUF_TYPE_FLOAT32, 0.125),
+            (f"{arch}.residual_scale", GGUF_TYPE_FLOAT32, 0.22),
+            (f"{arch}.logit_scale", GGUF_TYPE_FLOAT32, 16.0),
+        ])
+        cfg = dict(arch=arch, n_layer=n_layer, n_embd=n_embd, n_ff=n_ff, n_head=n_head,
+                   n_head_kv=n_head_kv, head_dim=head_dim, rms_eps=rms_eps, rope_freq_base=10000.0,
+                   embedding_scale=12.0, attention_scale=0.125, residual_scale=0.22, logit_scale=16.0)
+        add_2d("token_embd.weight", GGML_Q8_0, vocab, n_embd, scale=0.05)
+        for l in range(n_layer):
+            p = f"blk.{l}."
+            add_1d(p + "attn_norm.weight", n_embd)
+            add_2d(p + "attn_q.weight", GGML_Q8_0, n_head * head_dim, n_embd)
+            add_2d(p + "attn_k.weight", GGML_Q8_0, n_head_kv * head_dim, n_embd)
+            add_2d(p + "attn_v.weight", GGML_Q8_0, n_head_kv * head_dim, n_embd)
+            add_2d(p + "attn_output.weight", GGML_Q8_0, n_embd, n_head * head_dim)
+            add_1d(p + "ffn_norm.weight", n_embd)
+            add_2d(p + "ffn_gate.weight", GGML_Q8_0, n_ff, n_embd)
+            add_2d(p + "ffn_up.weight", GGML_Q8_0, n_ff, n_embd)
+            add_2d(p + "ffn_down.weight", GGML_Q8_0, n_embd, n_ff)
+        add_1d("output_norm.weight", n_embd)
+        add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
+
+    elif name == "synth_phi3_longrope":
+        arch, n_layer = "phi3", 2
+        kv = _base_kv(arch, n_layer, n_embd, n_ff, n_head, n_head_kv, head_dim, vocab, rms_eps)
+        cfg = dict(arch=arch, n_layer=n_layer, n_embd=n_embd, n_ff=n_ff, n_head=n_head,
+                   n_head_kv=n_head_kv, head_dim=head_dim, rms_eps=rms_eps, rope_freq_base=10000.0)
+        add_2d("token_embd.weight", GGML_Q8_0, vocab, n_embd, scale=0.2)
+        add_1d("rope_factors_short.weight", head_dim // 2, scale=0.15, bias=1.25)
+        q_dim = n_head * head_dim
+        kv_dim = n_head_kv * head_dim
+        for l in range(n_layer):
+            p = f"blk.{l}."
+            add_1d(p + "attn_norm.weight", n_embd)
+            # Fused attn_qkv.weight (virtual split in dense_transformer.hpp)
+            qkv_deq = add_2d(p + "attn_qkv.weight", GGML_Q8_0, q_dim + 2 * kv_dim, n_embd, store_ref=False)
+            weights[p + "attn_q.weight"] = qkv_deq[:q_dim]
+            weights[p + "attn_k.weight"] = qkv_deq[q_dim : q_dim + kv_dim]
+            weights[p + "attn_v.weight"] = qkv_deq[q_dim + kv_dim :]
+            add_2d(p + "attn_output.weight", GGML_Q8_0, n_embd, q_dim)
+            add_1d(p + "ffn_norm.weight", n_embd)
+            # Fused ffn_up.weight = [gate; up] (2 * n_ff rows)
+            gu_deq = add_2d(p + "ffn_up.weight", GGML_Q8_0, 2 * n_ff, n_embd, store_ref=False)
+            weights[p + "ffn_gate.weight"] = gu_deq[:n_ff]
+            weights[p + "ffn_up.weight"] = gu_deq[n_ff:]
+            add_2d(p + "ffn_down.weight", GGML_Q8_0, n_embd, n_ff)
+        add_1d("output_norm.weight", n_embd)
+        add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
+
+    elif name == "synth_olmo2":
+        arch, n_layer = "olmo2", 2
+        kv = _base_kv(arch, n_layer, n_embd, n_ff, n_head, n_head_kv, head_dim, vocab, rms_eps)
+        cfg = dict(arch=arch, n_layer=n_layer, n_embd=n_embd, n_ff=n_ff, n_head=n_head,
+                   n_head_kv=n_head_kv, head_dim=head_dim, rms_eps=rms_eps, rope_freq_base=10000.0)
+        add_2d("token_embd.weight", GGML_Q8_0, vocab, n_embd, scale=0.2)
+        q_dim = n_head * head_dim
+        kv_dim = n_head_kv * head_dim
+        for l in range(n_layer):
+            p = f"blk.{l}."
+            # OLMo-2: Post-Norm only (NO attn_norm / ffn_norm) + Whole-Vector QK-Norm
+            add_2d(p + "attn_q.weight", GGML_Q8_0, q_dim, n_embd)
+            add_2d(p + "attn_k.weight", GGML_Q8_0, kv_dim, n_embd)
+            add_2d(p + "attn_v.weight", GGML_Q8_0, kv_dim, n_embd)
+            add_1d(p + "attn_q_norm.weight", q_dim)
+            add_1d(p + "attn_k_norm.weight", kv_dim)
+            add_2d(p + "attn_output.weight", GGML_Q8_0, n_embd, q_dim)
+            add_1d(p + "post_attention_norm.weight", n_embd)
+            add_2d(p + "ffn_gate.weight", GGML_Q8_0, n_ff, n_embd)
+            add_2d(p + "ffn_up.weight", GGML_Q8_0, n_ff, n_embd)
+            add_2d(p + "ffn_down.weight", GGML_Q8_0, n_embd, n_ff)
+            add_1d(p + "post_ffw_norm.weight", n_embd)
+        add_1d("output_norm.weight", n_embd)
+        add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
+
+    elif name == "synth_gemma4_ple":
+        arch, n_layer = "gemma4", 4
+        nkv_pl = [2, 2, 1, 1]
+        swa_pattern = [1, 1, 0, 0]  # L0,L1=SWA (hd=32, nkv=2); L2=Global (hd=64, nkv=1, k_eq_v); L3=Global (shared KV from L2)
+        head_dim_swa = 32
+        ple_dim = 64
+        kv = _base_kv(arch, n_layer, n_embd, n_ff, n_head, nkv_pl, head_dim, vocab, rms_eps=1e-6, rope_base=1000000.0)
+        kv.extend([
+            (f"{arch}.attention.key_length_swa", GGUF_TYPE_UINT32, head_dim_swa),
+            (f"{arch}.attention.sliding_window", GGUF_TYPE_UINT32, 128),
+            (f"{arch}.attention.sliding_window_pattern", GGUF_TYPE_ARRAY, (GGUF_TYPE_UINT32, swa_pattern)),
+            (f"{arch}.attention.shared_kv_layers", GGUF_TYPE_UINT32, 1),
+            (f"{arch}.rope.freq_base_swa", GGUF_TYPE_FLOAT32, 10000.0),
+            (f"{arch}.rope.dimension_count", GGUF_TYPE_UINT32, 32),      # p-RoPE 50% on global
+            (f"{arch}.rope.dimension_count_swa", GGUF_TYPE_UINT32, 32),  # full RoPE on SWA
+            (f"{arch}.embedding_length_per_layer_input", GGUF_TYPE_UINT32, ple_dim),
+        ])
+        cfg = dict(arch=arch, n_layer=n_layer, n_embd=n_embd, n_ff=n_ff, n_head=n_head,
+                   n_head_kv=2, n_head_kv_per_layer=nkv_pl, head_dim=head_dim, head_dim_swa=head_dim_swa,
+                   rms_eps=1e-6, rope_freq_base=1000000.0, rope_freq_base_swa=10000.0,
+                   rope_dim_count=32, rope_dim_count_swa=32, swa_window=128, swa_pattern=swa_pattern,
+                   shared_kv_layers=1, ple_dim=ple_dim)
+        add_2d("token_embd.weight", GGML_Q8_0, vocab, n_embd, scale=0.05)
+        # Global PLE tensors
+        add_2d("per_layer_token_embd.weight", GGML_Q8_0, vocab, n_layer * ple_dim, scale=0.05)
+        add_2d("per_layer_model_proj.weight", GGML_Q8_0, n_layer * ple_dim, n_embd, scale=0.05)
+        add_1d("per_layer_proj_norm.weight", ple_dim)
+        for l in range(n_layer):
+            p = f"blk.{l}."
+            is_g = (swa_pattern[l] == 0)
+            hd = head_dim if is_g else head_dim_swa
+            nkv = nkv_pl[l]
+            q_dim = n_head * hd
+            kv_dim = nkv * hd
+            is_shared = (l == 3)
+            is_k_eq_v = (l == 2)
+            add_1d(p + "attn_norm.weight", n_embd)
+            add_2d(p + "attn_q.weight", GGML_Q8_0, q_dim, n_embd)
+            add_1d(p + "attn_q_norm.weight", hd)
+            if not is_shared:
+                add_2d(p + "attn_k.weight", GGML_Q8_0, kv_dim, n_embd)
+                add_1d(p + "attn_k_norm.weight", hd)
+                if not is_k_eq_v:
+                    add_2d(p + "attn_v.weight", GGML_Q8_0, kv_dim, n_embd)
+            add_2d(p + "attn_output.weight", GGML_Q8_0, n_embd, q_dim)
+            add_1d(p + "post_attention_norm.weight", n_embd)
+            add_1d(p + "ffn_norm.weight", n_embd)
+            add_2d(p + "ffn_gate.weight", GGML_Q8_0, n_ff, n_embd)
+            add_2d(p + "ffn_up.weight", GGML_Q8_0, n_ff, n_embd)
+            add_2d(p + "ffn_down.weight", GGML_Q8_0, n_embd, n_ff)
+            add_1d(p + "post_ffw_norm.weight", n_embd)
+            # Per-layer PLE tensors
+            add_2d(p + "inp_gate.weight", GGML_Q8_0, ple_dim, n_embd)
+            add_2d(p + "proj.weight", GGML_Q8_0, n_embd, ple_dim)
+            add_1d(p + "post_norm.weight", n_embd)
+            # Per-layer output scale
+            add_1d(p + "layer_output_scale.weight", 1, scale=0.1, bias=0.85)
+        add_1d("output_norm.weight", n_embd)
+        add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
+
+    else:
+        raise ValueError(f"Unknown synthetic model: {name}")
+
+    return cfg, kv, tensors, weights
+
+
+def read_dumped_logits(path: str) -> List[np.ndarray]:
+    with open(path, "rb") as f:
+        data = f.read()
+    magic, vocab, n_steps = struct.unpack_from("<III", data, 0)
+    if magic != DUMP_MAGIC:
+        raise RuntimeError(f"Bad dump-logits magic: 0x{magic:08x}")
+    arr = np.frombuffer(data, dtype=np.float32, offset=12).reshape(n_steps, vocab)
+    return [arr[i].copy() for i in range(n_steps)]
+
+
+def compare_logits(ref: np.ndarray, gpu: np.ndarray) -> Tuple[float, float, bool]:
+    ref_f = ref.astype(np.float64)
+    gpu_f = gpu.astype(np.float64)
+    if not (np.all(np.isfinite(ref_f)) and np.all(np.isfinite(gpu_f))):
+        return -1.0, float("inf"), False
+    denom = float(np.linalg.norm(ref_f) * np.linalg.norm(gpu_f))
+    cos = float(np.dot(ref_f, gpu_f) / denom) if denom > 0.0 else 0.0
+    max_abs = float(np.max(np.abs(ref_f - gpu_f)))
+    top1_ok = (int(np.argmax(ref_f)) == int(np.argmax(gpu_f)))
+    return cos, max_abs, top1_ok
+
+
+ALL_MODELS = [
+    ("synth_q40_iq4nl_q3k", 110),
+    ("synth_mistral3_yarn", 112),
+    ("synth_granite", 158),
+    ("synth_phi3_longrope", 108),
+    ("synth_olmo2", 106),
+    ("synth_gemma4_ple", 109),
+]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Strata HRX-Loom v0.3.0 Synthetic GGUF GPU Verifier")
+    ap.add_argument("--exe", default="", help="Path to strata_hrx_mtp.exe (omit with --self-test)")
+    ap.add_argument("--device", default="", help="Optional --device URI passed to strata_hrx_mtp.exe")
+    ap.add_argument("--self-test", action="store_true", help="Offline self-test (generate GGUFs + FP32 ref only)")
+    ap.add_argument("--cos-thresh", type=float, default=0.995, help="Minimum cosine similarity to PASS")
+    ap.add_argument("--wmma-modes", default="on,off", help="Comma-separated --prefill-wmma modes to test (default: on,off)")
+    ap.add_argument("--prefill-chunk", type=int, default=64, help="Prefill chunk size (>=16 for WMMA, default: 64)")
+    ap.add_argument("--keep-dir", default="", help="Optional directory to keep generated GGUFs")
+    args = ap.parse_args()
+
+    if not args.self_test and not args.exe:
+        ap.error("Specify --exe <path/to/strata_hrx_mtp.exe> or --self-test")
+
+    prompt_ids = [1, 5, 17, 42]
+    prompt_str = ",".join(str(x) for x in prompt_ids)
+    wmma_modes = [m.strip() for m in args.wmma_modes.split(",") if m.strip()]
+
+    work_dir = args.keep_dir if args.keep_dir else tempfile.mkdtemp(prefix="strata_synth_p2d_")
+    os.makedirs(work_dir, exist_ok=True)
+    all_ok = True
+    rows = []
+
+    for mname, seed in ALL_MODELS:
+        cfg, kv, tensors, weights = build_synth_model(mname, seed)
+        gguf_path = os.path.join(work_dir, f"{mname}.gguf")
+        write_gguf(gguf_path, kv, tensors)
+        fsize_kb = os.path.getsize(gguf_path) / 1024.0
+        ref_steps, ref_ids = run_fp32_reference(cfg, weights, prompt_ids, n_decode_steps=1)
+        assert all(np.all(np.isfinite(s)) for s in ref_steps), f"Non-finite ref logits in {mname}"
+
+        if args.self_test:
+            rows.append((mname, f"{fsize_kb:.1f} KB", "self-test", 1.0, 0.0, 1.0, 0.0, True, "PASS"))
+            continue
+
+        for wm in wmma_modes:
+            dump_path = os.path.join(work_dir, f"{mname}_{wm}.logits.bin")
+            if os.path.exists(dump_path):
+                os.remove(dump_path)
+            cmd = [
+                args.exe,
+                "--model", gguf_path,
+                "--prompt-ids", prompt_str,
+                "--max-tokens", "2",
+                "--prefill-chunk", str(args.prefill_chunk),
+                "--prefill-wmma", wm,
+                "--kv-type", "f16",
+                "--temp", "0",
+                "--dump-logits", dump_path,
+            ]
+            if args.device:
+                cmd.extend(["--device", args.device])
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0 or not os.path.exists(dump_path):
+                print(f"[FAIL] {mname} (wmma={wm}) rc={proc.returncode}")
+                print("STDOUT:", proc.stdout[-800:])
+                print("STDERR:", proc.stderr[-800:])
+                rows.append((mname, f"{fsize_kb:.1f} KB", wm, -1.0, float("inf"), -1.0, float("inf"), False, "RUN_FAIL"))
+                all_ok = False
+                continue
+
+            gpu_steps = read_dumped_logits(dump_path)
+            if len(gpu_steps) < 2:
+                rows.append((mname, f"{fsize_kb:.1f} KB", wm, -1.0, float("inf"), -1.0, float("inf"), False, f"STEPS={len(gpu_steps)}"))
+                all_ok = False
+                continue
+
+            cos0, err0, top0 = compare_logits(ref_steps[0], gpu_steps[0])
+            cos1, err1, top1 = compare_logits(ref_steps[1], gpu_steps[1])
+            passed = (cos0 >= args.cos_thresh and cos1 >= args.cos_thresh and top0 and top1)
+            if not passed:
+                all_ok = False
+            rows.append((mname, f"{fsize_kb:.1f} KB", wm, cos0, err0, cos1, err1, top0 and top1, "PASS" if passed else "FAIL"))
+
+    print("\n| Model | Size | WMMA | PF Cos | PF MaxErr | Dec Cos | Dec MaxErr | Top1 | Status |")
+    print("| :--- | ---: | :--- | ---: | ---: | ---: | ---: | :--- | :--- |")
+    for r in rows:
+        print(f"| {r[0]} | {r[1]} | {r[2]} | {r[3]:.6f} | {r[4]:.4e} | {r[5]:.6f} | {r[6]:.4e} | {'OK' if r[7] else 'MISMATCH'} | **{r[8]}** |")
+
+    if not args.keep_dir:
+        import shutil
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

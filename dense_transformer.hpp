@@ -569,6 +569,7 @@ inline int resolve_prefill_chunk(hrx_hal_runtime_t* rt, int requested, int defau
   if (requested == 1) return 1; // Explicit T=1 sequential fallback for A/B parity
   int c = (requested > 0) ? requested : default_chunk;
   if (c < 1) c = 1;
+  if (c > 1 && c < 16) c = 16; // WMMA 16x16 & DP4A batch prefill minimum
   if (c > 2048) c = 2048;
   if (is_offloaded && requested <= 0 && c > 64) c = 64;
   if (rt) {
@@ -4185,7 +4186,9 @@ struct DenseTransformerEngine {
 
   bool is_wmma_pf_layer(uint32_t l) const {
     if (!use_pf_wmma) return false;
-    if ((cfg.n_embd % 64) != 0 || (cfg.layer_q_dim((int)l) % 64) != 0 || (cfg.n_ff % 64) != 0) return false;
+    if (cfg.n_embd < 256 || (cfg.n_embd % 64) != 0 ||
+        cfg.layer_q_dim((int)l) < 256 || (cfg.layer_q_dim((int)l) % 64) != 0 ||
+        cfg.n_ff < 256 || (cfg.n_ff % 64) != 0) return false;
     std::string pfx = "blk." + std::to_string(l) + ".";
     auto itk = tmeta.find(pfx + "attn_k.weight");
     auto itv = tmeta.find(pfx + "attn_v.weight");
