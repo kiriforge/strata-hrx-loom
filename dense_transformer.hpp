@@ -1881,7 +1881,7 @@ struct DenseTransformerEngine {
     b_params_softcap_final = upload_new_vram(psf, sizeof(psf));
     float pls[4] = {cfg.logit_scale, cfg.final_softcap, 0.0f, 0.0f};
     b_params_logit_scale_softcap = upload_new_vram(pls, sizeof(pls));
-    float prs[4] = {cfg.residual_scale, 0.0f, 0.0f, 0.0f};
+    float prs[4] = {cfg.residual_scale, cfg.rms_eps, 0.0f, 0.0f};
     b_params_res_scale = upload_new_vram(prs, sizeof(prs));
 
     // Load always-resident small weights (output_norm, per-layer norms, KV caches, LM head)
@@ -2868,6 +2868,44 @@ struct DenseTransformerEngine {
            (!has_attn_gate || is_quant_type(tmeta.at(npfx + "attn_gate.weight").type));
   }
 
+  bool can_fuse_res_prenorm_decode_attn(uint32_t l) const {
+    if (layers[l].post_attn_norm || !layers[l].ffn_norm || (cfg.n_embd % 32) != 0) return false;
+    std::string pfx = "blk." + std::to_string(l) + ".";
+    return is_quant_type(tmeta.at(pfx + "ffn_gate.weight").type) &&
+           is_quant_type(tmeta.at(pfx + "ffn_up.weight").type);
+  }
+
+  bool can_fuse_res_prenorm_decode_ffn(uint32_t l) const {
+    if (l + 1 >= cfg.n_layer || layers[l].post_ffn_norm || !layers[l + 1].attn_norm || (cfg.n_embd % 32) != 0) return false;
+    if (layers[l].layer_output_scale != nullptr || layers[l].ple_inp_gate != nullptr) return false;
+    std::string npfx = "blk." + std::to_string(l + 1) + ".";
+    auto itk = tmeta.find(npfx + "attn_k.weight");
+    auto itv = tmeta.find(npfx + "attn_v.weight");
+    return is_quant_type(tmeta.at(npfx + "attn_q.weight").type) &&
+           (itk == tmeta.end() || is_quant_type(itk->second.type)) &&
+           (itv == tmeta.end() || is_quant_type(itv->second.type)) &&
+           (!has_attn_gate || is_quant_type(tmeta.at(npfx + "attn_gate.weight").type));
+  }
+
+  bool can_fuse_post_q8_decode_attn(uint32_t l) const {
+    if (!layers[l].post_attn_norm || layers[l].ffn_norm || (cfg.n_embd % 32) != 0) return false;
+    std::string pfx = "blk." + std::to_string(l) + ".";
+    return is_quant_type(tmeta.at(pfx + "ffn_gate.weight").type) &&
+           is_quant_type(tmeta.at(pfx + "ffn_up.weight").type);
+  }
+
+  bool can_fuse_post_q8_decode_ffn_next(uint32_t l) const {
+    if (l + 1 >= cfg.n_layer || !layers[l].post_ffn_norm || layers[l + 1].attn_norm || (cfg.n_embd % 32) != 0) return false;
+    if (layers[l].layer_output_scale != nullptr || layers[l].ple_inp_gate != nullptr) return false;
+    std::string npfx = "blk." + std::to_string(l + 1) + ".";
+    auto itk = tmeta.find(npfx + "attn_k.weight");
+    auto itv = tmeta.find(npfx + "attn_v.weight");
+    return is_quant_type(tmeta.at(npfx + "attn_q.weight").type) &&
+           (itk == tmeta.end() || is_quant_type(itk->second.type)) &&
+           (itv == tmeta.end() || is_quant_type(itv->second.type)) &&
+           (!has_attn_gate || is_quant_type(tmeta.at(npfx + "attn_gate.weight").type));
+  }
+
   void emit_layer(std::vector<DispatchItem>& list, uint32_t l,
                   hrx_hal_buffer_t* wq, hrx_hal_buffer_t* wk, hrx_hal_buffer_t* wv,
                   hrx_hal_buffer_t* wo, hrx_hal_buffer_t* wg, hrx_hal_buffer_t* wu,
@@ -2897,7 +2935,10 @@ struct DenseTransformerEngine {
     }
     auto* k_res_rn = get_kernel("dense_transformer_ops.loom", dc, "dt_residual_rmsnorm_add_f32");
     auto* k_act_q8 = get_kernel("dense_transformer_ops.loom", dc, cfg.is_geglu() ? "dt_geglu_q8_1" : "dt_swiglu_q8_1");
-    bool prev_fused_prenorm = (l > 0 && can_fuse_post_pre_decode_ffn(l - 1));
+    bool prev_fused_prenorm = (l > 0 && (can_fuse_post_pre_decode_ffn(l - 1) ||
+                                         can_fuse_res_prenorm_decode_ffn(l - 1) ||
+                                         can_fuse_post_q8_decode_ffn_next(l - 1)));
+    std::string pe_embd_cfg = "config.def @pe.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @pe.wg = 256 : index\n";
 
     // 0. Gemma 4 PLE input preparation at layer 0 (before layer 0 modifies b_x)
     if (l == 0 && has_ple) {
@@ -3006,6 +3047,12 @@ struct DenseTransformerEngine {
     if (can_fuse_post_pre_decode_attn(l)) {
       push(list, get_kernel("dense_transformer_ops.loom", dc, "dt_fused_postnorm_res_prenorm_q8_1"),
            {b_x, b_proj_out, lw.post_attn_norm, lw.ffn_norm, b_q8_embd, b_params_post_pre_norm});
+    } else if (can_fuse_res_prenorm_decode_attn(l)) {
+      push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_res_scaled_prenorm_q8_1"),
+           {b_x, b_proj_out, lw.ffn_norm, b_q8_embd, b_params_res_scale});
+    } else if (can_fuse_post_q8_decode_attn(l)) {
+      push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
+           {b_x, b_proj_out, lw.post_attn_norm, b_q8_embd, b_params_post_norm});
     } else {
       if (lw.post_attn_norm) {
         push(list, k_res_rn, {b_x, b_proj_out, lw.post_attn_norm, b_params_post_norm});
@@ -3049,10 +3096,14 @@ struct DenseTransformerEngine {
         } else if (!rp_g && tgd.type == 22) {
           if (!b_iq2s_grid) b_iq2s_grid = upload_new_vram(kIq2sGridU32, sizeof(kIq2sGridU32));
           grid = b_iq2s_grid;
+        } else if (!rp_g && tgd.type == 20) {
+          grid = b_iq4xs_pair;
         }
         const char* gu_mod = (rp_g && (tgd.type == repack::kIq2sTypeId || tgd.type == repack::kIq3xxsTypeId))
                                  ? "repack_vperm_gfx12.loom"
-                                 : "dense_ffn_fused.loom";
+                                 : ((!rp_g && (tgd.type == 2 || tgd.type == 20 || tgd.type == 11))
+                                        ? "dense_perf_ext.loom"
+                                        : "dense_ffn_fused.loom");
         auto* k_gu = get_kernel(gu_mod, gc.str(), gu_sym);
         hrx_hal_buffer_t* gu_out = gu_q8_sym ? b_q8_ff : b_ff_gate;
         if (grid) push(list, k_gu, {wg, wu, grid, b_q8_embd, gu_out});
@@ -3069,10 +3120,28 @@ struct DenseTransformerEngine {
       }
     }
     emit_gemv_q8(list, tmeta.at(pfx + "ffn_down.weight"), wd, b_q8_ff, b_proj_out, b_ff_gate, (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0));
-    // 9. Residual (+ optional fused Post-FFN RMSNorm + next layer Pre-Attn RMSNorm + Q8_1)
+    // 9. Residual (+ optional fused Post-FFN RMSNorm / Scaled Residual + next Pre-Attn RMSNorm / Q8_1 / Layer Scale)
+    bool has_layer_ple = (has_ple && lw.ple_inp_gate && lw.ple_proj);
+    bool fused_ple_in_q8 = false;
+    bool fused_layer_scale = false;
     if (can_fuse_post_pre_decode_ffn(l)) {
       push(list, get_kernel("dense_transformer_ops.loom", dc, "dt_fused_postnorm_res_prenorm_q8_1"),
            {b_x, b_proj_out, lw.post_ffn_norm, layers[l + 1].attn_norm, b_q8_embd, b_params_post_pre_norm});
+    } else if (can_fuse_res_prenorm_decode_ffn(l)) {
+      push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_res_scaled_prenorm_q8_1"),
+           {b_x, b_proj_out, layers[l + 1].attn_norm, b_q8_embd, b_params_res_scale});
+    } else if (can_fuse_post_q8_decode_ffn_next(l)) {
+      push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
+           {b_x, b_proj_out, lw.post_ffn_norm, b_q8_embd, b_params_post_norm});
+    } else if (has_layer_ple && lw.post_ffn_norm && (cfg.n_embd % 32) == 0 &&
+               is_quant_type(tmeta.at(pfx + "inp_gate.weight").type)) {
+      push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
+           {b_x, b_proj_out, lw.post_ffn_norm, b_q8_embd, b_params_post_norm});
+      fused_ple_in_q8 = true;
+    } else if (!has_layer_ple && lw.post_ffn_norm && lw.layer_output_scale) {
+      push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_res_rn_scale_f32"),
+           {b_x, b_proj_out, lw.post_ffn_norm, lw.layer_output_scale, b_params_post_norm});
+      fused_layer_scale = true;
     } else if (lw.post_ffn_norm) {
       push(list, k_res_rn, {b_x, b_proj_out, lw.post_ffn_norm, b_params_post_norm});
     } else if (k_res_add_scaled) {
@@ -3080,26 +3149,41 @@ struct DenseTransformerEngine {
     } else {
       push(list, k_res_add, {b_x, b_proj_out});
     }
-    if (has_ple && lw.ple_inp_gate && lw.ple_proj) {
-      auto* k_q_embd = get_kernel("dense_gemvs.loom", "config.def @dg.cols = " + std::to_string(cfg.n_embd) + " : index\n", "quantize_f32_to_q8_1");
-      push(list, k_q_embd, {b_x, b_q8_embd});
+    if (has_layer_ple) {
+      if (!fused_ple_in_q8) {
+        auto* k_q_embd = get_kernel("dense_gemvs.loom", "config.def @dg.cols = " + std::to_string(cfg.n_embd) + " : index\n", "quantize_f32_to_q8_1");
+        push(list, k_q_embd, {b_x, b_q8_embd});
+      }
       emit_gemv_q8(list, tmeta.at(pfx + "inp_gate.weight"), lw.ple_inp_gate, b_q8_embd, b_ple_gate, b_x, false);
-      std::ostringstream pc_ple;
-      pc_ple << "config.def @ple.n_layer = " << cfg.n_layer << " : index\n"
-             << "config.def @ple.dim = " << cfg.ple_dim << " : index\n"
-             << "config.def @ple.wg = 256 : index\n";
-      push(list, get_kernel("gemma4_ple.loom", pc_ple.str(), "dt_ple_gate_act_f32"),
-           {b_ple_gate, b_ple_in, layer_ple_idx[l]});
-      auto* k_q_ple = get_kernel("dense_gemvs.loom", "config.def @dg.cols = " + std::to_string(cfg.ple_dim) + " : index\n", "quantize_f32_to_q8_1");
-      push(list, k_q_ple, {b_ple_gate, b_ple_q8});
+      if ((cfg.ple_dim % 32) == 0 && is_quant_type(tmeta.at(pfx + "proj.weight").type)) {
+        std::ostringstream pe_ple;
+        pe_ple << "config.def @pe.n_layer = " << cfg.n_layer << " : index\n"
+               << "config.def @pe.dim = " << cfg.ple_dim << " : index\n"
+               << "config.def @pe.wg = 256 : index\n";
+        push(list, get_kernel("dense_perf_ext.loom", pe_ple.str(), "dt_ple_gate_act_q8_1"),
+             {b_ple_gate, b_ple_in, layer_ple_idx[l], b_ple_q8});
+      } else {
+        std::ostringstream pc_ple;
+        pc_ple << "config.def @ple.n_layer = " << cfg.n_layer << " : index\n"
+               << "config.def @ple.dim = " << cfg.ple_dim << " : index\n"
+               << "config.def @ple.wg = 256 : index\n";
+        push(list, get_kernel("gemma4_ple.loom", pc_ple.str(), "dt_ple_gate_act_f32"),
+             {b_ple_gate, b_ple_in, layer_ple_idx[l]});
+        auto* k_q_ple = get_kernel("dense_gemvs.loom", "config.def @dg.cols = " + std::to_string(cfg.ple_dim) + " : index\n", "quantize_f32_to_q8_1");
+        push(list, k_q_ple, {b_ple_gate, b_ple_q8});
+      }
       emit_gemv_q8(list, tmeta.at(pfx + "proj.weight"), lw.ple_proj, b_ple_q8, b_proj_out, b_ple_gate, false);
-      if (lw.ple_post_norm) {
+      if (lw.ple_post_norm && lw.layer_output_scale) {
+        push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_res_rn_scale_f32"),
+             {b_x, b_proj_out, lw.ple_post_norm, lw.layer_output_scale, b_params_post_norm});
+        fused_layer_scale = true;
+      } else if (lw.ple_post_norm) {
         push(list, k_res_rn, {b_x, b_proj_out, lw.ple_post_norm, b_params_post_norm});
       } else {
         push(list, k_res_add, {b_x, b_proj_out});
       }
     }
-    if (lw.layer_output_scale) {
+    if (lw.layer_output_scale && !fused_layer_scale) {
       std::string sc = "config.def @ae.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @ae.wg = 256 : index\n";
       push(list, get_kernel("dense_arch_ext.loom", sc, "dt_scale_inplace_f32"), {b_x, lw.layer_output_scale});
     }
@@ -3156,6 +3240,9 @@ struct DenseTransformerEngine {
       if (sym == "quantize_f32_to_q8_1") return {it.bufs[1]};
       if (sym == "dt_residual_add_f32" || sym == "dt_residual_scaled_add_f32" || sym == "dt_residual_rmsnorm_add_f32") return {it.bufs[0]};
       if (sym == "dt_fused_postnorm_res_prenorm_q8_1") return {it.bufs[0], it.bufs[4]};
+      if (sym == "dt_res_rn_scale_f32") return {it.bufs[0]};
+      if (sym == "dt_res_scaled_prenorm_q8_1" || sym == "dt_postnorm_res_q8_1") return {it.bufs[0], it.bufs[3]};
+      if (sym == "dt_ple_gate_act_q8_1") return {it.bufs[3]};
       if (sym == "dt_geglu_q8_1" || sym == "dt_swiglu_q8_1") return {it.bufs[0], it.bufs[2]};
       if (sym == "dt_softcap_f32" || sym == "dt_logit_scale_softcap") return {it.bufs[0]};
       if (sym == "dt_argmax_stage1_f32") return {it.bufs[1], it.bufs[2]};
@@ -3984,7 +4071,10 @@ struct DenseTransformerEngine {
       if (tg == 18) return "gemv_gu_act_rp_iq3xxs_q8_1";
       return nullptr;
     }
+    if (tg == 2) return "gemv_gu_act_q4_0_q8_1";
+    if (tg == 11) return "gemv_gu_act_q3_k_q8_1";
     if (tg == 12) return "gemv_gu_act_q4_k_q8_1";
+    if (tg == 20) return "gemv_gu_act_iq4_nl_q8_1";
     if (tg == 21) return "gemv_gu_act_iq3_s_q8_1";
     if (tg == 18) return "gemv_gu_act_iq3_xxs_q8_1";
     if (tg == 22) return "gemv_gu_act_iq2_s_q8_1";

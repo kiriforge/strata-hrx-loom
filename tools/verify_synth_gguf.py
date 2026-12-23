@@ -579,22 +579,25 @@ def build_synth_model(name: str, seed: int) -> Tuple[dict, List[Tuple[str, int, 
         return arr
 
     if name == "synth_q40_iq4nl_q3k":
-        arch, n_layer = "llama", 2
+        # 3 layers so each fused Gate+Up+Act+Q8_1 kernel (Q4_0 / IQ4_NL / Q3_K) is exercised live
+        arch, n_layer = "llama", 3
         kv = _base_kv(arch, n_layer, n_embd, n_ff, n_head, n_head_kv, head_dim, vocab, rms_eps)
         cfg = dict(arch=arch, n_layer=n_layer, n_embd=n_embd, n_ff=n_ff, n_head=n_head,
                    n_head_kv=n_head_kv, head_dim=head_dim, rms_eps=rms_eps, rope_freq_base=10000.0)
         add_2d("token_embd.weight", GGML_Q4_0, vocab, n_embd, scale=0.2)
+        ffn_qtypes = [GGML_Q4_0, GGML_IQ4_NL, GGML_Q3_K]
         for l in range(n_layer):
             p = f"blk.{l}."
+            fqt = ffn_qtypes[l]
             add_1d(p + "attn_norm.weight", n_embd)
             add_2d(p + "attn_q.weight", GGML_Q4_0, n_head * head_dim, n_embd)
             add_2d(p + "attn_k.weight", GGML_IQ4_NL, n_head_kv * head_dim, n_embd)
             add_2d(p + "attn_v.weight", GGML_Q3_K, n_head_kv * head_dim, n_embd)
             add_2d(p + "attn_output.weight", GGML_Q4_0, n_embd, n_head * head_dim)
             add_1d(p + "ffn_norm.weight", n_embd)
-            add_2d(p + "ffn_gate.weight", GGML_IQ4_NL, n_ff, n_embd)
-            add_2d(p + "ffn_up.weight", GGML_Q3_K, n_ff, n_embd)
-            add_2d(p + "ffn_down.weight", GGML_Q4_0, n_embd, n_ff)
+            add_2d(p + "ffn_gate.weight", fqt, n_ff, n_embd)
+            add_2d(p + "ffn_up.weight", fqt, n_ff, n_embd)
+            add_2d(p + "ffn_down.weight", fqt, n_embd, n_ff)
         add_1d("output_norm.weight", n_embd)
         add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
 
@@ -792,7 +795,7 @@ def compare_logits(ref: np.ndarray, gpu: np.ndarray) -> Tuple[float, float, bool
 
 
 ALL_MODELS = [
-    ("synth_q40_iq4nl_q3k", 110),
+    ("synth_q40_iq4nl_q3k", 175),
     ("synth_mistral3_yarn", 112),
     ("synth_granite", 158),
     ("synth_phi3_longrope", 108),
