@@ -1014,8 +1014,34 @@ def _swiglu_f32(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
     return (silu * up).astype(np.float32)
 
 
+def _apply_rope_2d_f32(x: np.ndarray, grid: int, n_head: int, hd: int, cls_skip: int = 1, theta: float = 10000.0) -> np.ndarray:
+    n_tok = x.shape[0]
+    half_hd = hd // 2
+    qtr_hd = half_hd // 2
+    cos_t = np.ones((n_tok, half_hd), dtype=np.float32)
+    sin_t = np.zeros((n_tok, half_hd), dtype=np.float32)
+    inv_freq = np.array([1.0 / (theta ** ((2.0 * k) / float(half_hd))) for k in range(qtr_hd)], dtype=np.float64)
+    for t in range(cls_skip, n_tok):
+        p = t - cls_skip
+        py, px = p // grid, p % grid
+        ay = py * inv_freq
+        ax = px * inv_freq
+        cos_t[t, :qtr_hd] = np.cos(ay).astype(np.float32)
+        sin_t[t, :qtr_hd] = np.sin(ay).astype(np.float32)
+        cos_t[t, qtr_hd:2 * qtr_hd] = np.cos(ax).astype(np.float32)
+        sin_t[t, qtr_hd:2 * qtr_hd] = np.sin(ax).astype(np.float32)
+    xh = x.reshape(n_tok, n_head, hd)
+    x0 = xh[:, :, :half_hd]
+    x1 = xh[:, :, half_hd:]
+    c = cos_t[:, None, :]
+    s = sin_t[:, None, :]
+    y0 = x0 * c - x1 * s
+    y1 = x0 * s + x1 * c
+    return np.concatenate([y0, y1], axis=-1).reshape(n_tok, n_head * hd).astype(np.float32)
+
+
 def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, use_gelu: bool = True,
-                           use_rmsnorm: bool = False, use_swiglu: bool = False):
+                           use_rmsnorm: bool = False, use_swiglu: bool = False, use_2d_rope: bool = False):
     rng = np.random.default_rng(seed)
     img_sz = 32
     ps = 8 if spatial_merge == 2 else 16
@@ -1047,6 +1073,8 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
         ("clip.projector_type", GGUF_TYPE_STRING, "mlp"),
         ("clip.use_gelu", GGUF_TYPE_BOOL, use_gelu),
         ("clip.vision.use_rmsnorm", GGUF_TYPE_BOOL, use_rmsnorm),
+        ("clip.vision.use_2d_rope", GGUF_TYPE_BOOL, use_2d_rope),
+        ("clip.vision.rope_theta", GGUF_TYPE_FLOAT32, 10000.0),
         ("clip.vision.spatial_merge_size", GGUF_TYPE_UINT32, spatial_merge),
         ("clip.vision.image_size", GGUF_TYPE_UINT32, img_sz),
         ("clip.vision.patch_size", GGUF_TYPE_UINT32, ps),
@@ -1088,7 +1116,8 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
     weights["v.patch_embd.weight"] = deq_p
     add_f32("v.patch_embd.bias", (d_vis,), scale=0.02)
     add_f32("v.class_embd", (d_vis,), scale=0.05)
-    add_f32("v.position_embd.weight", (n_tok, d_vis), scale=0.04)
+    if not use_2d_rope:
+        add_f32("v.position_embd.weight", (n_tok, d_vis), scale=0.04)
 
     # Layer 0 uses F16/F32, Layer 1 uses Q8_0 so all 3 GEMM kernels are verified on GPU
     for l in range(n_layer):
@@ -1136,7 +1165,8 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
 
     pe = patches @ weights["v.patch_embd.weight"].T + weights["v.patch_embd.bias"]
     x = np.vstack([weights["v.class_embd"][None, :], pe]).astype(np.float32)
-    x = x + weights["v.position_embd.weight"]
+    if not use_2d_rope:
+        x = x + weights["v.position_embd.weight"]
 
     scale_att = np.float32(1.0 / math.sqrt(float(hd)))
     for l in range(n_layer):
@@ -1146,6 +1176,9 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
         q = xn @ weights[p + "attn_q.weight"].T + weights[p + "attn_q.bias"]
         k = xn @ weights[p + "attn_k.weight"].T + weights[p + "attn_k.bias"]
         v = xn @ weights[p + "attn_v.weight"].T + weights[p + "attn_v.bias"]
+        if use_2d_rope:
+            q = _apply_rope_2d_f32(q, grid, n_head, hd, cls_skip=1, theta=10000.0)
+            k = _apply_rope_2d_f32(k, grid, n_head, hd, cls_skip=1, theta=10000.0)
         qh = q.reshape(n_tok, n_head, hd).transpose(1, 0, 2)
         kh = k.reshape(n_tok, n_head, hd).transpose(1, 0, 2)
         vh = v.reshape(n_tok, n_head, hd).transpose(1, 0, 2)
@@ -1198,6 +1231,7 @@ ALL_MODELS = [
     ("synth_vlm_mmproj", 163),
     ("synth_vlm_merge2x2_qgelu", 197),
     ("synth_vlm_qwen25vl_swiglu", 208),
+    ("synth_vlm_qwen25vl_rope2d", 225),
 ]
 
 
@@ -1228,18 +1262,20 @@ def main() -> int:
         mmproj_path = ""
         image_path = ""
         ref_vis_emb = None
-        if mname in ("synth_vlm_mmproj", "synth_vlm_merge2x2_qgelu", "synth_vlm_qwen25vl_swiglu"):
+        if mname in ("synth_vlm_mmproj", "synth_vlm_merge2x2_qgelu", "synth_vlm_qwen25vl_swiglu", "synth_vlm_qwen25vl_rope2d"):
             cfg, kv, tensors, weights = build_synth_model("synth_q40_iq4nl_q3k", seed)
             gguf_path = os.path.join(work_dir, f"{mname}_llm.gguf")
             write_gguf(gguf_path, kv, tensors)
-            is_merge = mname in ("synth_vlm_merge2x2_qgelu", "synth_vlm_qwen25vl_swiglu")
-            is_q25 = (mname == "synth_vlm_qwen25vl_swiglu")
+            is_merge = mname in ("synth_vlm_merge2x2_qgelu", "synth_vlm_qwen25vl_swiglu", "synth_vlm_qwen25vl_rope2d")
+            is_q25 = mname in ("synth_vlm_qwen25vl_swiglu", "synth_vlm_qwen25vl_rope2d")
+            is_rope2d = (mname == "synth_vlm_qwen25vl_rope2d")
             v_kv, v_tensors, ppm_bytes, ref_vis_emb = build_synth_vlm_mmproj(
                 cfg["n_embd"], seed + 1000,
                 spatial_merge=(2 if is_merge else 1),
                 use_gelu=(not is_merge),
                 use_rmsnorm=is_q25,
-                use_swiglu=is_q25)
+                use_swiglu=is_q25,
+                use_2d_rope=is_rope2d)
             mmproj_path = os.path.join(work_dir, f"{mname}_mmproj.gguf")
             image_path = os.path.join(work_dir, f"{mname}_img.ppm")
             write_gguf(mmproj_path, v_kv, v_tensors)

@@ -1761,6 +1761,66 @@ static void test_vision_rmsnorm_and_swiglu() {
   std::printf("[PASS] test_vision_rmsnorm_and_swiglu\n");
 }
 
+static void test_vision_2d_rope_and_base64_image() {
+  strata::vision::VisionConfig vc;
+  vc.image_size = 32;
+  vc.patch_size = 8;
+  vc.n_embd = 64;
+  vc.n_head = 4;
+  vc.head_dim = 16;
+  vc.has_class_embd = true;
+  vc.use_2d_rope = true;
+  vc.rope_theta = 10000.0f;
+
+  std::vector<float> rcos, rsin;
+  strata::vision::build_rope_2d_tables(vc, rcos, rsin);
+  assert(rcos.size() == static_cast<size_t>(vc.num_tokens()) * 8u);
+  // Token 0 (CLS) and Token 1 (py=0, px=0) must be identity (cos=1, sin=0)
+  for (size_t k = 0; k < 8; ++k) {
+    assert(std::fabs(rcos[k] - 1.0f) < 1e-6f && std::fabs(rsin[k]) < 1e-6f);
+    assert(std::fabs(rcos[8 + k] - 1.0f) < 1e-6f && std::fabs(rsin[8 + k]) < 1e-6f);
+  }
+  // Token 1 + 1*4 + 2 = 7 has py=1, px=2 -> row angle k=0 is 1.0, col angle k=0 (slot 4) is 2.0
+  assert(std::fabs(rcos[7 * 8 + 0] - std::cos(1.0f)) < 1e-5f);
+  assert(std::fabs(rsin[7 * 8 + 0] - std::sin(1.0f)) < 1e-5f);
+  assert(std::fabs(rcos[7 * 8 + 4] - std::cos(2.0f)) < 1e-5f);
+  assert(std::fabs(rsin[7 * 8 + 4] - std::sin(2.0f)) < 1e-5f);
+
+  // Verify apply_rope_2d_ref preserves L2 norm per head
+  std::vector<float> x(static_cast<size_t>(vc.num_tokens()) * vc.n_embd, 0.0f);
+  for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.25f;
+  double norm_before = 0.0;
+  for (float v : x) norm_before += static_cast<double>(v) * v;
+  strata::vision::apply_rope_2d_ref(x.data(), rcos.data(), rsin.data(), vc.num_tokens(), vc.n_head, vc.head_dim);
+  double norm_after = 0.0;
+  for (float v : x) norm_after += static_cast<double>(v) * v;
+  assert(std::fabs(norm_before - norm_after) < 1e-3);
+
+  // Verify base64 data URI loader with a 2x2 P6 PPM ("P6\n2 2\n255\n" + 12 bytes = 23 bytes)
+  // Base64 of "P6\n2 2\n255\n" + RGB(255,0,0, 0,255,0, 0,0,255, 128,128,128):
+  const std::string raw_ppm = std::string("P6\n2 2\n255\n") +
+      std::string({char(255), char(0), char(0), char(0), char(255), char(0),
+                   char(0), char(0), char(255), char(128), char(128), char(128)});
+  static const char b64t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string b64;
+  for (size_t i = 0; i < raw_ppm.size(); i += 3) {
+    uint32_t v = (static_cast<uint8_t>(raw_ppm[i]) << 16) |
+                 ((i + 1 < raw_ppm.size() ? static_cast<uint8_t>(raw_ppm[i + 1]) : 0u) << 8) |
+                 (i + 2 < raw_ppm.size() ? static_cast<uint8_t>(raw_ppm[i + 2]) : 0u);
+    b64.push_back(b64t[(v >> 18) & 63]);
+    b64.push_back(b64t[(v >> 12) & 63]);
+    b64.push_back(i + 1 < raw_ppm.size() ? b64t[(v >> 6) & 63] : '=');
+    b64.push_back(i + 2 < raw_ppm.size() ? b64t[v & 63] : '=');
+  }
+  strata::vision::ImageRGB img;
+  std::string err;
+  assert(strata::vision::load_image_file("data:image/x-portable-pixmap;base64," + b64, img, err));
+  assert(img.width == 2 && img.height == 2 && img.rgb.size() == 12);
+  assert(img.rgb[0] == 255 && img.rgb[4] == 255 && img.rgb[8] == 255 && img.rgb[9] == 128);
+
+  std::printf("[PASS] test_vision_2d_rope_and_base64_image\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1787,6 +1847,7 @@ int main() {
   test_vision_mmproj_config_and_patchify();
   test_vision_quick_gelu_and_spatial_merge();
   test_vision_rmsnorm_and_swiglu();
+  test_vision_2d_rope_and_base64_image();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

@@ -68,6 +68,8 @@ struct VisionConfig {
   bool use_gelu = true;           // true = tanh-GELU, false = QuickGELU (OpenAI CLIP)
   bool use_rmsnorm = false;       // true = RMSNorm (Qwen2.5-VL / Qwen3-VL ViT), false = LayerNorm
   bool use_swiglu = false;        // true = SwiGLU FFN (ffn_gate + ffn_up -> swiglu -> ffn_down)
+  bool use_2d_rope = false;       // true = 2D Vision RoPE on Q/K (Qwen2.5-VL / Qwen3-VL / Pixtral)
+  float rope_theta = 10000.0f;
   uint32_t spatial_merge_size = 1; // 2 = 2x2 pixel-shuffle merge (Qwen2.5-VL / Gemma 3/4 / SigLIP-2)
 
   uint32_t grid_size() const {
@@ -322,7 +324,67 @@ inline bool parse_bmp_bytes(const uint8_t* data, size_t len, ImageRGB& out, std:
   return true;
 }
 
+inline bool decode_base64(const std::string& b64, std::vector<uint8_t>& out) {
+  out.clear();
+  out.reserve((b64.size() * 3u) / 4u);
+  int val = 0;
+  int valb = -8;
+  for (unsigned char c : b64) {
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+    if (c == '=') break;
+    int d = -1;
+    if (c >= 'A' && c <= 'Z') d = c - 'A';
+    else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+    else if (c >= '0' && c <= '9') d = c - '0' + 52;
+    else if (c == '+') d = 62;
+    else if (c == '/') d = 63;
+    else return false;
+    val = (val << 6) + d;
+    valb += 6;
+    if (valb >= 0) {
+      out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+      valb -= 8;
+    }
+  }
+  return !out.empty();
+}
+
+inline bool load_image_from_memory(const uint8_t* data, size_t len, ImageRGB& out, std::string& err) {
+  if (len >= 2 && data[0] == 'P' && data[1] == '6') {
+    return parse_ppm_p6_bytes(data, len, out, err);
+  }
+  if (len >= 2 && data[0] == 'B' && data[1] == 'M') {
+    return parse_bmp_bytes(data, len, out, err);
+  }
+  // Fallback: raw square RGB (.rgb)
+  if (len > 0 && len % 3 == 0) {
+    size_t npix = len / 3;
+    uint32_t side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(npix))));
+    if (static_cast<size_t>(side) * static_cast<size_t>(side) == npix && side > 0) {
+      out.width = side;
+      out.height = side;
+      out.rgb.assign(data, data + len);
+      return true;
+    }
+  }
+  err = "Unsupported image format (use PPM P6, uncompressed 24/32-bit BMP, or square raw .rgb)";
+  return false;
+}
+
 inline bool load_image_file(const std::string& path, ImageRGB& out, std::string& err) {
+  if (path.rfind("data:", 0) == 0) {
+    size_t pos = path.find(";base64,");
+    if (pos == std::string::npos) {
+      err = "Unsupported data URI (expected ;base64,)";
+      return false;
+    }
+    std::vector<uint8_t> decoded;
+    if (!decode_base64(path.substr(pos + 8), decoded)) {
+      err = "Failed to decode base64 image data URI";
+      return false;
+    }
+    return load_image_from_memory(decoded.data(), decoded.size(), out, err);
+  }
   FILE* fp = std::fopen(path.c_str(), "rb");
   if (!fp) {
     err = "Failed to open image file: " + path;
@@ -343,26 +405,7 @@ inline bool load_image_file(const std::string& path, ImageRGB& out, std::string&
     return false;
   }
   std::fclose(fp);
-
-  if (buf.size() >= 2 && buf[0] == 'P' && buf[1] == '6') {
-    return parse_ppm_p6_bytes(buf.data(), buf.size(), out, err);
-  }
-  if (buf.size() >= 2 && buf[0] == 'B' && buf[1] == 'M') {
-    return parse_bmp_bytes(buf.data(), buf.size(), out, err);
-  }
-  // Fallback: raw square RGB (.rgb)
-  if (buf.size() % 3 == 0) {
-    size_t npix = buf.size() / 3;
-    uint32_t side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(npix))));
-    if (static_cast<size_t>(side) * static_cast<size_t>(side) == npix && side > 0) {
-      out.width = side;
-      out.height = side;
-      out.rgb = std::move(buf);
-      return true;
-    }
-  }
-  err = "Unsupported image format (use PPM P6, uncompressed 24/32-bit BMP, or square raw .rgb)";
-  return false;
+  return load_image_from_memory(buf.data(), buf.size(), out, err);
 }
 
 inline ImageRGB resize_bilinear_rgb(const ImageRGB& src, uint32_t dst_w, uint32_t dst_h) {
@@ -500,6 +543,59 @@ inline float swiglu_ref(float gate, float up) {
   return silu * up;
 }
 
+inline void build_rope_2d_tables(const VisionConfig& cfg,
+                                 std::vector<float>& cos_tbl,
+                                 std::vector<float>& sin_tbl) {
+  const uint32_t n_tok = cfg.num_tokens();
+  const uint32_t half_hd = cfg.head_dim / 2u;
+  const uint32_t qtr_hd = half_hd / 2u;
+  const uint32_t grid = cfg.grid_size();
+  const uint32_t cls_skip = cfg.has_class_embd ? 1u : 0u;
+  cos_tbl.assign(static_cast<size_t>(n_tok) * half_hd, 1.0f);
+  sin_tbl.assign(static_cast<size_t>(n_tok) * half_hd, 0.0f);
+  if (qtr_hd == 0 || grid == 0) return;
+
+  std::vector<double> inv_freq(qtr_hd);
+  for (uint32_t k = 0; k < qtr_hd; ++k) {
+    inv_freq[k] = 1.0 / std::pow(static_cast<double>(cfg.rope_theta),
+                                 static_cast<double>(2u * k) / static_cast<double>(half_hd));
+  }
+  for (uint32_t t = cls_skip; t < n_tok; ++t) {
+    const uint32_t p = t - cls_skip;
+    const uint32_t py = p / grid;
+    const uint32_t px = p % grid;
+    float* c_row = cos_tbl.data() + static_cast<size_t>(t) * half_hd;
+    float* s_row = sin_tbl.data() + static_cast<size_t>(t) * half_hd;
+    for (uint32_t k = 0; k < qtr_hd; ++k) {
+      const double ay = static_cast<double>(py) * inv_freq[k];
+      const double ax = static_cast<double>(px) * inv_freq[k];
+      c_row[k] = static_cast<float>(std::cos(ay));
+      s_row[k] = static_cast<float>(std::sin(ay));
+      c_row[qtr_hd + k] = static_cast<float>(std::cos(ax));
+      s_row[qtr_hd + k] = static_cast<float>(std::sin(ax));
+    }
+  }
+}
+
+inline void apply_rope_2d_ref(float* x, const float* cos_tbl, const float* sin_tbl,
+                              uint32_t n_tok, uint32_t n_head, uint32_t head_dim) {
+  const uint32_t half_hd = head_dim / 2u;
+  const uint32_t dim = n_head * head_dim;
+  for (uint32_t t = 0; t < n_tok; ++t) {
+    const float* c_row = cos_tbl + static_cast<size_t>(t) * half_hd;
+    const float* s_row = sin_tbl + static_cast<size_t>(t) * half_hd;
+    for (uint32_t h = 0; h < n_head; ++h) {
+      float* hx = x + static_cast<size_t>(t) * dim + static_cast<size_t>(h) * head_dim;
+      for (uint32_t k = 0; k < half_hd; ++k) {
+        float x0 = hx[k];
+        float x1 = hx[k + half_hd];
+        hx[k]           = x0 * c_row[k] - x1 * s_row[k];
+        hx[k + half_hd] = x0 * s_row[k] + x1 * c_row[k];
+      }
+    }
+  }
+}
+
 // ============================================================================
 // AMD Streaming GPU Vision Engine (Zero Permanent VRAM Steal)
 // ============================================================================
@@ -564,6 +660,12 @@ struct VisionMmprojEngine {
         uint8_t bv = 0;
         if (!read_pod(fp, bv)) { std::fclose(fp); return false; }
         cfg.use_rmsnorm = (bv != 0);
+      } else if (k == "clip.vision.use_2d_rope" && vt == 7) {
+        uint8_t bv = 0;
+        if (!read_pod(fp, bv)) { std::fclose(fp); return false; }
+        cfg.use_2d_rope = (bv != 0);
+      } else if (k == "clip.vision.rope_theta" || k == "clip.vision.rope.freq_base") {
+        if (!read_gguf_f32_any(fp, vt, cfg.rope_theta)) { std::fclose(fp); return false; }
       } else if (k == "clip.vision.spatial_merge_size") {
         if (!read_gguf_u32_any(fp, vt, cfg.spatial_merge_size)) { std::fclose(fp); return false; }
       } else if (k == "clip.vision.image_mean") {
@@ -606,6 +708,11 @@ struct VisionMmprojEngine {
       cfg.use_rmsnorm = true;
     }
     cfg.use_swiglu = (tmeta.find("v.blk.0.ffn_gate.weight") != tmeta.end());
+    if (!cfg.use_2d_rope &&
+        tmeta.find("v.position_embd.weight") == tmeta.end() &&
+        (cfg.use_rmsnorm || cfg.use_swiglu)) {
+      cfg.use_2d_rope = true;
+    }
     if (cfg.n_head > 0 && cfg.n_embd > 0) cfg.head_dim = cfg.n_embd / cfg.n_head;
     if (cfg.spatial_merge_size <= 1 && cfg.n_embd > 0) {
       auto it0 = tmeta.find("mm.0.weight");
@@ -1017,6 +1124,20 @@ struct VisionMmprojEngine {
     const char* ffn_act_sym = cfg.use_swiglu ? "vis_swiglu_f32"
                                              : (cfg.use_gelu ? "vis_gelu_tanh_f32" : "vis_quick_gelu_f32");
     hrx_hal_kernel_t* k_ffn_act = get_k(make_cfg(n_tok, d_ff, d_ff, d_vis), ffn_act_sym);
+    hrx_hal_kernel_t* k_rope_2d = nullptr;
+    hrx_hal_buffer_t* b_rope_cos = nullptr;
+    hrx_hal_buffer_t* b_rope_sin = nullptr;
+    if (cfg.use_2d_rope && cfg.head_dim >= 4) {
+      std::vector<float> rcos, rsin;
+      build_rope_2d_tables(cfg, rcos, rsin);
+      b_rope_cos = upload_raw(rcos.data(), rcos.size() * sizeof(float));
+      b_rope_sin = upload_raw(rsin.data(), rsin.size() * sizeof(float));
+      k_rope_2d = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_rope_2d_f32");
+      if (!b_rope_cos || !b_rope_sin || !k_rope_2d) {
+        std::fclose(fp);
+        return false;
+      }
+    }
 
     // Step B: Stream ViT blocks layer-by-layer (1 batched cmdbuf submit per layer;
     // all layer weights freed immediately after that layer executes -> 0 B permanent VRAM).
@@ -1063,7 +1184,11 @@ struct VisionMmprojEngine {
         ok = false;
       }
 
-      // Bidirectional MHA + Output proj + residual
+      // Optional 2D Vision RoPE on Q and K + Bidirectional MHA + Output proj + residual
+      if (ok && k_rope_2d && b_rope_cos && b_rope_sin) {
+        lb.add(k_rope_2d, {b_q, b_rope_cos, b_rope_sin});
+        lb.add(k_rope_2d, {b_k, b_rope_cos, b_rope_sin});
+      }
       if (ok) {
         lb.add(k_mha, {b_q, b_k, b_v, b_att, b_scale});
         ok = enqueue_linear(lb, p + "attn_out.weight", p + "attn_out.bias", b_att, b_tmp, n_tok, d_vis, d_vis);
@@ -1106,6 +1231,8 @@ struct VisionMmprojEngine {
     gpu.free_now(b_att);
     gpu.free_now(b_ff);
     gpu.free_now(b_ff_gate);
+    gpu.free_now(b_rope_cos);
+    gpu.free_now(b_rope_sin);
 
     // Step C: Post-LN + Multimodal Projector -> [n_tok, proj_dim]
     if (cfg.has_post_ln) {

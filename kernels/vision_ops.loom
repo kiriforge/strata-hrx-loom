@@ -1096,3 +1096,86 @@ kernel.def @vis_swiglu_f32() {
   }
   kernel.return
 }
+// ===========================================================================
+// 13. Vision 2D RoPE In-Place (NeoX half-split):
+//     x: [n_tok, n_head * head_dim] f32
+//     cos_buf, sin_buf: [n_tok, head_dim / 2] f32 (precomputed 2D row/col freqs)
+//     For each token t, head h, pair k in [0, head_dim/2):
+//       x0 = x[t, h*hd + k], x1 = x[t, h*hd + k + hd/2]
+//       out0 = x0 * cos[t, k] - x1 * sin[t, k]
+//       out1 = x0 * sin[t, k] + x1 * cos[t, k]
+// ===========================================================================
+kernel.def @vis_rope_2d_f32() {
+  %n_tok = config.get @vis.n_tok : index
+  %n_head = config.get @vis.n_head : index
+  %head_dim = config.get @vis.head_dim : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c127 = index.constant 127 : index
+  %wg = index.constant 128 : index
+  %half_hd = index.div %head_dim, %c2 : index
+  %tot_pairs = index.mul %n_head, %half_hd : index
+  %gxp = index.add %tot_pairs, %c127 : index
+  %gx = index.div %gxp, %wg : index
+  kernel.launch.config workgroups(%gx, %n_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+} launch(%x_buf: buffer, %cos_buf: buffer, %sin_buf: buffer) {
+  %n_head = config.get @vis.n_head : index
+  %head_dim = config.get @vis.head_dim : index
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %wg = index.constant 128 : index
+  %b4 = index.constant 4 : offset
+  %x_na, %cos_na, %sin_na = buffer.assume.noalias %x_buf, %cos_buf, %sin_buf : buffer, buffer, buffer
+  %half_hd = index.div %head_dim, %c2 : index
+  %tot_pairs = index.mul %n_head, %half_hd : index
+  %dim = index.mul %n_head, %head_dim : index
+  %bx = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %bbase = index.mul %bx, %wg : index
+  %pid = index.add %bbase, %tid : index
+  %inb = index.cmp ult, %pid, %tot_pairs : index
+  scf.if %inb {
+    // h = pid / half_hd, k = pid - h * half_hd (no runtime index.rem!)
+    %h = index.div %pid, %half_hd : index
+    %h_hhd = index.mul %h, %half_hd : index
+    %h_i32 = index.cast %h_hhd : index to i32
+    %p_i32 = index.cast %pid : index to i32
+    %k_i32 = scalar.subi %p_i32, %h_i32 : i32
+    %k = index.cast %k_i32 : i32 to index
+
+    // Load cos[t, k] and sin[t, k]
+    %t_hhd = index.mul %t, %half_hd : index
+    %cs_idx = index.add %t_hhd, %k : index
+    %cs_off = index.scale %cs_idx, %b4 : index, offset -> offset
+    %cv = buffer.view %cos_na[%cs_off] : buffer -> view<1xf32>
+    %sv = buffer.view %sin_na[%cs_off] : buffer -> view<1xf32>
+    %cval = view.load %cv[%c0] : view<1xf32> -> f32
+    %sval = view.load %sv[%c0] : view<1xf32> -> f32
+
+    // Load x[t, h*head_dim + k] and x[t, h*head_dim + k + half_hd]
+    %t_dim = index.mul %t, %dim : index
+    %h_hd = index.mul %h, %head_dim : index
+    %base0 = index.add %t_dim, %h_hd : index
+    %idx0 = index.add %base0, %k : index
+    %idx1 = index.add %idx0, %half_hd : index
+    %off0 = index.scale %idx0, %b4 : index, offset -> offset
+    %off1 = index.scale %idx1, %b4 : index, offset -> offset
+    %v0 = buffer.view %x_na[%off0] : buffer -> view<1xf32>
+    %v1 = buffer.view %x_na[%off1] : buffer -> view<1xf32>
+    %x0 = view.load %v0[%c0] : view<1xf32> -> f32
+    %x1 = view.load %v1[%c0] : view<1xf32> -> f32
+
+    %x0c = scalar.mulf %x0, %cval : f32
+    %x1s = scalar.mulf %x1, %sval : f32
+    %y0 = scalar.subf %x0c, %x1s : f32
+
+    %x0s = scalar.mulf %x0, %sval : f32
+    %x1c = scalar.mulf %x1, %cval : f32
+    %y1 = scalar.addf %x0s, %x1c : f32
+
+    view.store %y0, %v0[%c0] : f32, view<1xf32>
+    view.store %y1, %v1[%c0] : f32, view<1xf32>
+  }
+  kernel.return
+}
