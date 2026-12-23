@@ -4354,12 +4354,18 @@ static uint64_t resolve_vram_budget_bytes(hrx_hal_runtime_t* rt, int budget_mb, 
   uint64_t tot = 0, avail = 0;
   char err[256] = {};
   if (hrx_hal_query_vram_info(rt, &tot, &avail, err, sizeof(err)) == 0 && avail > 0) {
-    constexpr uint64_t kMargin = 1536ULL * 1024ULL * 1024ULL;
+    // Round 10c: tighten default margin on >=12 GiB GPUs (768 MiB vs 1536 MiB) to reduce GTT offload.
+    uint64_t margin_mb = (avail >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 768ULL : 1024ULL;
+    if (const char* em = std::getenv("STRATA_HRX_VRAM_MARGIN_MB")) {
+      int v = std::atoi(em);
+      if (v >= 256 && v <= 8192) margin_mb = (uint64_t)v;
+    }
+    const uint64_t kMargin = margin_mb * 1024ULL * 1024ULL;
     uint64_t b = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
     if (log_fp) {
-      std::fprintf(log_fp, "[VRAM] HAL observed total=%.3f GiB, avail=%.3f GiB -> auto budget=%.3f GiB\n",
+      std::fprintf(log_fp, "[VRAM] HAL observed total=%.3f GiB, avail=%.3f GiB (margin=%llu MiB) -> auto budget=%.3f GiB\n",
                    tot / (1024.0 * 1024.0 * 1024.0), avail / (1024.0 * 1024.0 * 1024.0),
-                   b / (1024.0 * 1024.0 * 1024.0));
+                   (unsigned long long)margin_mb, b / (1024.0 * 1024.0 * 1024.0));
     }
     return b;
   }
@@ -4480,17 +4486,21 @@ static int run_dense_transformer(GgufFile& model,
     dmeta[kv.first] = {kv.second.name, kv.second.dims, kv.second.type, kv.second.offset, kv.second.nbytes};
   }
   uint64_t budget_bytes = resolve_vram_budget_bytes(rt, vram_budget_mb, log_fp);
-  // Reserve headroom for DFlash-2 drafter (~1.54 GiB weights + scratch) when auto-sizing target VRAM
+  // Reserve exact headroom for DFlash-2 drafter (weights + KV + 96 MiB scratch) when auto-sizing target VRAM
   const bool want_dflash = !dflash_path.empty();
   if (want_dflash && vram_budget_mb == 0) {
-    constexpr uint64_t kDFlashReserveBytes = 1850ULL * 1024ULL * 1024ULL;
+    strata::dt::KvType est_kvt = strata::dt::KV_F32;
+    if (!kv_type_str.empty()) strata::dt::parse_kv_type(kv_type_str, est_kvt);
+    uint64_t df_reserve = strata::dflash::estimate_dflash_vram_bytes(dflash_path, est_kvt, dflash_block, (uint64_t)dc.max_seq);
+    const bool is_dynamic = (df_reserve > 0ULL);
+    if (!is_dynamic) df_reserve = 1850ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kMinTargetBudget = 1024ULL * 1024ULL * 1024ULL;
-    uint64_t adj = (budget_bytes > kDFlashReserveBytes + kMinTargetBudget)
-                       ? (budget_bytes - kDFlashReserveBytes)
+    uint64_t adj = (budget_bytes > df_reserve + kMinTargetBudget)
+                       ? (budget_bytes - df_reserve)
                        : budget_bytes;
     if (log_fp) {
-      std::fprintf(log_fp, "[DFLASH2] reserving %.2f GiB VRAM for drafter (target budget %.3f -> %.3f GiB)\n",
-                   kDFlashReserveBytes / (1024.0 * 1024.0 * 1024.0),
+      std::fprintf(log_fp, "[DFLASH2] reserving %.2f GiB VRAM for drafter (%s, target budget %.3f -> %.3f GiB)\n",
+                   df_reserve / (1024.0 * 1024.0 * 1024.0), is_dynamic ? "dynamic" : "fallback",
                    budget_bytes / (1024.0 * 1024.0 * 1024.0),
                    adj / (1024.0 * 1024.0 * 1024.0));
     }

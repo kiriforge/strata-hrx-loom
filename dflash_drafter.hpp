@@ -424,6 +424,27 @@ struct DFlashGguf {
   }
 };
 
+// Estimate GPU VRAM required by a DFlash-2 drafter GGUF (weights excluding CPU-resident selector tables + KV + scratch).
+// Returns 0 if the GGUF header cannot be read (caller should fall back to conservative static reserve).
+inline uint64_t estimate_dflash_vram_bytes(const std::string& gguf_path,
+                                           dt::KvType kv_type,
+                                           int block_override,
+                                           uint64_t max_seq,
+                                           uint64_t scratch_pad_bytes = 96ULL * 1024ULL * 1024ULL) {
+  DFlashGguf g;
+  std::string err_s;
+  if (!g.open(gguf_path, err_s)) return 0ULL;
+  if (block_override > 0) g.cfg.block_size = (uint32_t)block_override;
+  uint64_t gpu_bytes = 0ULL;
+  for (const auto& kv : g.tensors) {
+    if (kv.first == "selector_predecessor.weight" || kv.first == "selector_successor.weight") continue;
+    gpu_bytes += kv.second.nbytes;
+  }
+  int kv_cap = dt::compute_kv_cap((int)max_seq, g.cfg.swa_window, (int)std::max<uint32_t>(g.cfg.block_size * 4u, 256u));
+  uint64_t kv_bytes = (uint64_t)g.cfg.n_layer * 2ULL * (uint64_t)kv_cap * (uint64_t)dt::kv_row_bytes(kv_type, g.cfg.kv_dim);
+  return gpu_bytes + kv_bytes + scratch_pad_bytes;
+}
+
 struct DFlashDrafter {
   hrx_hal_runtime_t* rt = nullptr;
   std::string kernel_dir;

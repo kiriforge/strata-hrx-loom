@@ -2869,10 +2869,11 @@ struct DenseTransformerEngine {
   // Verify (M=16) fused gate+up+act -> s.ff_f16. Returns false when not applicable (caller falls back).
   bool emit_vf_gu_fused(std::vector<DispatchItem>& list, const PfScratch& s,
                         const DenseTensorDesc& tg, const DenseTensorDesc& tu,
-                        hrx_hal_buffer_t* wg, hrx_hal_buffer_t* wu, bool rp_g, bool rp_u) {
-    if (!s.allow_gu_fused || hrx_hal_runtime_is_gfx12(rt) == 0) return false;
+                        hrx_hal_buffer_t* wg, hrx_hal_buffer_t* wu, bool rp_g, bool rp_u,
+                        bool layer_allow = true) {
+    if (!s.allow_gu_fused || !layer_allow || hrx_hal_runtime_is_gfx12(rt) == 0) return false;
     const char* sym = select_vf_gu_sym(tg.type, tu.type, rp_g, rp_u, tg.dims[0], tu.dims[0], tg.dims[1], tu.dims[1],
-                                       s.max_m, use_vf_gu_fused());
+                                       s.max_m, true);
     if (!sym) return false;
     uint64_t cols = tg.dims[0];
     uint64_t rows = tg.dims[1];
@@ -3208,6 +3209,13 @@ struct DenseTransformerEngine {
   }
   bool use_vf_gu_fused() const {
     return resolve_vf_gu_fused(n_layers_gtt > 0 || n_layers_staging > 0, vf_gu_fused_env());
+  }
+  // Per-layer auto policy: fuse gate+up+act on all full-VRAM layers even when other layers are GTT-offloaded.
+  bool use_vf_gu_fused_for_layer(uint32_t l) const {
+    int env = vf_gu_fused_env();
+    if (env == 0) return false;
+    if (env == 1) return true;
+    return (l < layers.size() && layers[l].loc == LOC_VRAM);
   }
 
   static bool is_wmma_16x64_opt_type(uint32_t type) {
@@ -3711,7 +3719,7 @@ struct DenseTransformerEngine {
       }
       bool rp_g16 = (wg == lw.wg) && ((lw.rp_mask & (1u << 5)) != 0);
       bool rp_u16 = (wu == lw.wu) && ((lw.rp_mask & (1u << 6)) != 0);
-      if (!emit_vf_gu_fused(list, s, tg, tu, wg, wu, rp_g16, rp_u16)) {
+      if (!emit_vf_gu_fused(list, s, tg, tu, wg, wu, rp_g16, rp_u16, use_vf_gu_fused_for_layer(l))) {
         if (fp8_ok(tg, rp_g16) || fp8_ok(tu, rp_u16)) {
           emit_wf_f16_to_f8(list, cfg.n_embd, s.max_m, s.x_f16, s.x_f8, s.x_scale, s.x_sum32, s.meta);
         }
@@ -4047,10 +4055,14 @@ struct DenseTransformerEngine {
       vf_fa_part_o = alloc_vram((size_t)vf_fa_kv_split * (size_t)M * (size_t)cfg.n_head * (size_t)cfg.head_dim * 4ULL, false);
       vf_fa_part_ml = alloc_vram((size_t)vf_fa_kv_split * (size_t)M * (size_t)cfg.n_head * 2ULL * 4ULL, false);
     }
-    bool vf_gu = (!vf_use_dp4a && M == 16 && use_vf_gu_fused() && hrx_hal_runtime_is_gfx12(rt) != 0);
+    int vf_gu_layers = 0;
+    if (!vf_use_dp4a && M == 16 && hrx_hal_runtime_is_gfx12(rt) != 0) {
+      for (uint32_t l = 0; l < cfg.n_layer; ++l) if (use_vf_gu_fused_for_layer(l)) vf_gu_layers++;
+    }
+    bool vf_gu = (vf_gu_layers > 0);
     if (log_fp) {
-      std::fprintf(log_fp, "[DT-VF] opt: fa_kv_split=%d gu_fused=%d wmma_16x64=%d w1=%d\n",
-                   vf_fa_kv_split, vf_gu ? 1 : 0, use_wmma_16x64() ? 1 : 0, vf_w1 ? 1 : 0);
+      std::fprintf(log_fp, "[DT-VF] opt: fa_kv_split=%d gu_fused=%d(%d/%u) wmma_16x64=%d w1=%d\n",
+                   vf_fa_kv_split, vf_gu ? 1 : 0, vf_gu_layers, cfg.n_layer, use_wmma_16x64() ? 1 : 0, vf_w1 ? 1 : 0);
     }
     std::function<hrx_hal_buffer_t*(int, uint64_t)> get_vf_w1_meta = [&](int sk, uint64_t rows) -> hrx_hal_buffer_t* {
       uint64_t key = ((uint64_t)(uint32_t)sk << 32) | (rows & 0xFFFFFFFFULL);
