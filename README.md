@@ -2,13 +2,16 @@
 
 **English** | [日本語 (README.ja.md)](README.ja.md)
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v0.2.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://img.shields.io/badge/CI-offline%20%2B%20hygiene-informational.svg)](.github/workflows/ci.yml)
 
 A standalone, high-performance **direct-GGUF inference engine for AMD GPUs** built on [ROCm/hrx-system](THIRD_PARTY_NOTICES.md) (HRX-Loom).
 It executes **Qwen4-35B-A3B** (MoE + PLE + MTP), **Meta Muse Glimmer 1.5 30B** (`muse-glimmer`), and **generic Dense Transformers** (`gemma3`, `gemma2`, `gemma`, `llama`, `qwen2`, `qwen3`, `mistral`) **directly from GGUF without conversion**.
 
+- **DFlash-2 `M=16` Dynamic Tree Speculative Decoding** (`kernels/dflash_tree_gfx12.loom`, default ON): breaks **100.71 tok/s** on Muse Glimmer 1.5 30B (`MG1 + DF 16K 256 EN`, **1.40×** vs `Strata v0.2.38`) and **55.90 tok/s** on `MG2 UD-Q4_K_XL` (**8.75×** vs upstream `6.39 tok/s`) with zero extra GPU drafter compute
+- **Dynamic DFlash VRAM Budget & Per-Layer `gu_fused`**: `margin=768 MiB` default fits `MG2 Plain 16K` **52/52 layers in VRAM** (`36.55 tok/s`, **2.09×** vs upstream)
+- **Persistent KV Prefix Cache with LCP Partial Restore** (`--prefix-slots N`, `--prefix-cache-dir`): RAM & `.hrxkv` disk snapshot Longest Common Prefix reuse (**1.79×** faster TTFT)
 - **RDNA4 (`gfx1201`) Wave32 WMMA prefill + FlashAttention-2 + 16-WG GPU MoE grouping**
 - **Reusable `SpeculativeGate` + `blk.40` MTP `T=4` zero-snapshot verification + zero-VRAM `SuffixDrafter`**
 - **Automatic VRAM overflow offloading** (VRAM → GTT host-shared memory → reusable DMA staging) & **single-file embedded PLE detection**
@@ -20,6 +23,21 @@ It executes **Qwen4-35B-A3B** (MoE + PLE + MTP), **Meta Muse Glimmer 1.5 30B** (
 ## Verified Benchmark Highlights (AMD Radeon RX 9070 XT, 16 GB VRAM)
 
 All numbers below were measured on Windows with AMD Radeon RX 9070 XT (`gfx1201`, 64 CU, 16 GB VRAM) against same-GPU reference engines.
+
+### 0. `v0.2.0` Muse Glimmer 1.5 30B vs Upstream `Strata v0.2.38` (`--kv-type q8_0 --temp 0`)
+
+| Benchmark | Mode | **Strata HRX-Loom `v0.2.0`** | Upstream `Strata v0.2.38` | vs Upstream |
+| :--- | :--- | ---: | ---: | :--- |
+| `MG1 4K 128 EN` | Plain | **`40.93 tok/s`** | `40.58 tok/s` | **1.01×** |
+| `MG1 4K 128 JA` | Plain | `40.48 tok/s` | **`41.10 tok/s`** | 0.98× |
+| `MG2 UD-Q4_K_XL 16K` | Plain (52/52 VRAM) | **`36.55 tok/s`** | `17.52 tok/s` | **2.09×** |
+| `MG1 16K 128 EN` | + DFlash-2 `M=16` Tree | **`88.46 tok/s`** | `69.64 tok/s` | **1.27×** |
+| `MG1 16K 256 EN` | + DFlash-2 `M=16` Tree | **`100.71 tok/s`** | `72.00 tok/s` | **1.40×** |
+| `MG1 16K 128 JA` | + DFlash-2 `M=16` Tree | **`72.44 tok/s`** | `65.73 tok/s` | **1.10×** |
+| `MG2 UD-Q4_K_XL 16K 128 EN` | + DFlash-2 `M=16` Tree | **`55.90 tok/s`** | `6.39 tok/s` | **8.75×** |
+| `MG2 UD-Q4_K_XL 16K 128 JA` | + DFlash-2 `M=16` Tree | **`49.63 tok/s`** | — | — |
+| `MG1 Prefill 512` | WMMA FP16 | **`1,336 tok/s`** | `673 tok/s` | **1.98×** |
+| `MG1 Prefill 2048` | WMMA FP16 | **`1,283 tok/s`** | `987 tok/s` | **1.30×** |
 
 ### 1. Batched Prefill (RDNA4 Wave32 WMMA + FlashAttention-2, 2w+5r warm median)
 
@@ -170,7 +188,7 @@ $env:STRATA_HRX_BARRIER_SCOPE = "1"
 | `--json-out <file.json>` | — | Output metrics, `generated_ids`, and `oracle_top5` |
 | `--version` / `--help` | — | Print version (`0.1.0`) or help |
 
-Additional tuning/debug env vars: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1`, `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`.
+Additional tuning/debug env vars: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1`, `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`, `STRATA_HRX_DF_TREE=1|0` (default `1`), `STRATA_HRX_DF_TREE_TEMP` (default `1.0`), `STRATA_HRX_DF_TREE_MAX_BRANCH` (default `4`), `STRATA_HRX_DF_FUSE_INJ_DRAFT=1|0` (default `1`), `STRATA_HRX_EMBED_CACHE=1|0` (default `1`), `STRATA_HRX_VRAM_MARGIN_MB` (default `768` on `>=12 GiB`), `STRATA_HRX_PF_WMMA_FP8=0|1` (experimental opt-in, default `0`).
 
 ---
 
@@ -228,7 +246,7 @@ python verify_gate.py --manifest models.json --max-seq 4096 --mtp 3 --draft-voca
 ## Known Limitations
 - **Non-linear RoPE scaling**: `rope.scaling.type == "llama3"` (e.g., Llama 3.1/3.2) is not yet implemented and is safely skipped with a warning (Gemma 3 `linear` scaling is fully supported).
 - **Qwen4 automatic `T=1` fallbacks**: Models where `blk.40.nextn.eh_proj.weight` is not `Q4_K` (e.g., `UD-IQ4_XS` with `Q5_K`) or `blk.0..39.hc_*_down_inject.weight` is not `Q8_0` (e.g., `Uncensored-ja-IQ3_XXS`) automatically fall back to `T=1` decode for safety.
-- **Prefix Cache branching**: Sequential multi-turn chat hits automatically via the history LRU; arbitrary mid-conversation branch rewind (LCP) is a future enhancement.
+- **Prefix Cache branching**: Persistent multi-slot LRU (`--prefix-slots N`, `--prefix-cache-dir`) supports Longest Common Prefix (LCP) partial restore across RAM and `.hrxkv` disk snapshots on Dense models without SWA ring wrap-around.
 - **Platform verification**: CMake supports Linux and Windows, while full GPU benchmarks were executed on Windows + RX 9070 XT (`gfx1201`).
 - **Sampling path**: `temperature > 0` runs host nucleus sampling on the `T=1` path (`temperature <= 0` uses fast GPU argmax / MTP=3).
 
