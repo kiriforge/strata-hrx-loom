@@ -998,12 +998,24 @@ def _layer_norm_f32(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float) -> 
     return ((x - mean) / np.sqrt(var + np.float32(eps))) * w + b
 
 
+def _rms_norm_f32(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
+    ms = np.mean(x * x, axis=-1, keepdims=True)
+    return (x / np.sqrt(ms + np.float32(eps))) * w
+
+
 def _quick_gelu(x: np.ndarray) -> np.ndarray:
     u = np.clip(np.float32(1.702) * x, np.float32(-20.0), np.float32(20.0))
     return (x / (np.float32(1.0) + np.exp(-u))).astype(np.float32)
 
 
-def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, use_gelu: bool = True):
+def _swiglu_f32(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
+    u = np.clip(gate, np.float32(-20.0), np.float32(20.0))
+    silu = gate / (np.float32(1.0) + np.exp(-u))
+    return (silu * up).astype(np.float32)
+
+
+def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, use_gelu: bool = True,
+                           use_rmsnorm: bool = False, use_swiglu: bool = False):
     rng = np.random.default_rng(seed)
     img_sz = 32
     ps = 8 if spatial_merge == 2 else 16
@@ -1034,6 +1046,7 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
         ("clip.has_vision_encoder", GGUF_TYPE_BOOL, True),
         ("clip.projector_type", GGUF_TYPE_STRING, "mlp"),
         ("clip.use_gelu", GGUF_TYPE_BOOL, use_gelu),
+        ("clip.vision.use_rmsnorm", GGUF_TYPE_BOOL, use_rmsnorm),
         ("clip.vision.spatial_merge_size", GGUF_TYPE_UINT32, spatial_merge),
         ("clip.vision.image_size", GGUF_TYPE_UINT32, img_sz),
         ("clip.vision.patch_size", GGUF_TYPE_UINT32, ps),
@@ -1081,21 +1094,27 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
     for l in range(n_layer):
         p = f"v.blk.{l}."
         add_f32(p + "ln1.weight", (d_vis,), scale=0.05, bias=1.0)
-        add_f32(p + "ln1.bias", (d_vis,), scale=0.02)
+        if not use_rmsnorm:
+            add_f32(p + "ln1.bias", (d_vis,), scale=0.02)
         qt_attn = GGML_F16 if l == 0 else GGML_Q8_0
         qt_ffn  = GGML_F32 if l == 0 else GGML_Q8_0
         for sfx in ("attn_q", "attn_k", "attn_v", "attn_out"):
             add_mat(p + sfx + ".weight", qt_attn, d_vis, d_vis, scale=0.06)
             add_f32(p + sfx + ".bias", (d_vis,), scale=0.02)
         add_f32(p + "ln2.weight", (d_vis,), scale=0.05, bias=1.0)
-        add_f32(p + "ln2.bias", (d_vis,), scale=0.02)
+        if not use_rmsnorm:
+            add_f32(p + "ln2.bias", (d_vis,), scale=0.02)
+        if use_swiglu:
+            add_mat(p + "ffn_gate.weight", qt_ffn, d_ff, d_vis, scale=0.06)
+            add_f32(p + "ffn_gate.bias", (d_ff,), scale=0.02)
         add_mat(p + "ffn_up.weight", qt_ffn, d_ff, d_vis, scale=0.06)
         add_f32(p + "ffn_up.bias", (d_ff,), scale=0.02)
         add_mat(p + "ffn_down.weight", qt_ffn, d_vis, d_ff, scale=0.06)
         add_f32(p + "ffn_down.bias", (d_vis,), scale=0.02)
 
     add_f32("v.post_ln.weight", (d_vis,), scale=0.05, bias=1.0)
-    add_f32("v.post_ln.bias", (d_vis,), scale=0.02)
+    if not use_rmsnorm:
+        add_f32("v.post_ln.bias", (d_vis,), scale=0.02)
 
     # 2-layer MLP projector (mm.0 F16 + GELU + mm.2 F32 -> llm_n_embd)
     proj_in_dim = (4 * d_vis) if spatial_merge == 2 else d_vis
@@ -1122,7 +1141,8 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
     scale_att = np.float32(1.0 / math.sqrt(float(hd)))
     for l in range(n_layer):
         p = f"v.blk.{l}."
-        xn = _layer_norm_f32(x, weights[p + "ln1.weight"], weights[p + "ln1.bias"], eps)
+        xn = (_rms_norm_f32(x, weights[p + "ln1.weight"], eps) if use_rmsnorm
+              else _layer_norm_f32(x, weights[p + "ln1.weight"], weights[p + "ln1.bias"], eps))
         q = xn @ weights[p + "attn_q.weight"].T + weights[p + "attn_q.bias"]
         k = xn @ weights[p + "attn_k.weight"].T + weights[p + "attn_k.bias"]
         v = xn @ weights[p + "attn_v.weight"].T + weights[p + "attn_v.bias"]
@@ -1136,12 +1156,18 @@ def build_synth_vlm_mmproj(llm_n_embd: int, seed: int, spatial_merge: int = 1, u
         att = np.matmul(probs, vh).transpose(1, 0, 2).reshape(n_tok, d_vis)
         x = x + (att @ weights[p + "attn_out.weight"].T + weights[p + "attn_out.bias"])
 
-        xn2 = _layer_norm_f32(x, weights[p + "ln2.weight"], weights[p + "ln2.bias"], eps)
-        ff_pre = xn2 @ weights[p + "ffn_up.weight"].T + weights[p + "ffn_up.bias"]
-        ff = gelu_tanh(ff_pre) if use_gelu else _quick_gelu(ff_pre)
+        xn2 = (_rms_norm_f32(x, weights[p + "ln2.weight"], eps) if use_rmsnorm
+               else _layer_norm_f32(x, weights[p + "ln2.weight"], weights[p + "ln2.bias"], eps))
+        ff_up = xn2 @ weights[p + "ffn_up.weight"].T + weights[p + "ffn_up.bias"]
+        if use_swiglu:
+            ff_gate = xn2 @ weights[p + "ffn_gate.weight"].T + weights[p + "ffn_gate.bias"]
+            ff = _swiglu_f32(ff_gate, ff_up)
+        else:
+            ff = gelu_tanh(ff_up) if use_gelu else _quick_gelu(ff_up)
         x = x + (ff @ weights[p + "ffn_down.weight"].T + weights[p + "ffn_down.bias"])
 
-    x = _layer_norm_f32(x, weights["v.post_ln.weight"], weights["v.post_ln.bias"], eps)
+    x = (_rms_norm_f32(x, weights["v.post_ln.weight"], eps) if use_rmsnorm
+         else _layer_norm_f32(x, weights["v.post_ln.weight"], weights["v.post_ln.bias"], eps))
     if spatial_merge == 2:
         og = grid // 2
         patches_only = x[1:].reshape(grid, grid, d_vis)
@@ -1171,6 +1197,7 @@ ALL_MODELS = [
     ("synth_gpt_oss", 149),
     ("synth_vlm_mmproj", 163),
     ("synth_vlm_merge2x2_qgelu", 197),
+    ("synth_vlm_qwen25vl_swiglu", 208),
 ]
 
 
@@ -1201,13 +1228,18 @@ def main() -> int:
         mmproj_path = ""
         image_path = ""
         ref_vis_emb = None
-        if mname in ("synth_vlm_mmproj", "synth_vlm_merge2x2_qgelu"):
+        if mname in ("synth_vlm_mmproj", "synth_vlm_merge2x2_qgelu", "synth_vlm_qwen25vl_swiglu"):
             cfg, kv, tensors, weights = build_synth_model("synth_q40_iq4nl_q3k", seed)
             gguf_path = os.path.join(work_dir, f"{mname}_llm.gguf")
             write_gguf(gguf_path, kv, tensors)
-            is_merge = (mname == "synth_vlm_merge2x2_qgelu")
+            is_merge = mname in ("synth_vlm_merge2x2_qgelu", "synth_vlm_qwen25vl_swiglu")
+            is_q25 = (mname == "synth_vlm_qwen25vl_swiglu")
             v_kv, v_tensors, ppm_bytes, ref_vis_emb = build_synth_vlm_mmproj(
-                cfg["n_embd"], seed + 1000, spatial_merge=(2 if is_merge else 1), use_gelu=(not is_merge))
+                cfg["n_embd"], seed + 1000,
+                spatial_merge=(2 if is_merge else 1),
+                use_gelu=(not is_merge),
+                use_rmsnorm=is_q25,
+                use_swiglu=is_q25)
             mmproj_path = os.path.join(work_dir, f"{mname}_mmproj.gguf")
             image_path = os.path.join(work_dir, f"{mname}_img.ppm")
             write_gguf(mmproj_path, v_kv, v_tensors)

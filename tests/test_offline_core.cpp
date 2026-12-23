@@ -1728,6 +1728,39 @@ static void test_vision_quick_gelu_and_spatial_merge() {
   std::printf("[PASS] test_vision_quick_gelu_and_spatial_merge\n");
 }
 
+static void test_vision_rmsnorm_and_swiglu() {
+  strata::vision::VisionConfig vc;
+  vc.image_size = 32;
+  vc.patch_size = 8;
+  vc.n_embd = 64;
+  vc.n_ff = 128;
+  vc.use_rmsnorm = true;
+  vc.use_swiglu = true;
+  vc.spatial_merge_size = 2;
+  assert(vc.use_rmsnorm && vc.use_swiglu);
+  assert(vc.merged_tokens() == 4 && vc.proj_in_dim() == 256);
+
+  // RMSNorm check: x = [3, 4], rms = sqrt((9+16)/2) = sqrt(12.5)
+  float x[2] = {3.0f, 4.0f};
+  float w[2] = {2.0f, 0.5f};
+  float y[2] = {};
+  strata::vision::rmsnorm_ref(x, w, y, 2, 1e-6f);
+  double inv = 1.0 / std::sqrt(12.5 + 1e-6);
+  assert(std::fabs(y[0] - static_cast<float>(3.0 * inv * 2.0)) < 1e-5f);
+  assert(std::fabs(y[1] - static_cast<float>(4.0 * inv * 0.5)) < 1e-5f);
+
+  // SwiGLU check: gate=0 -> 0, gate=2, up=3 -> (2/(1+exp(-2))) * 3
+  assert(std::fabs(strata::vision::swiglu_ref(0.0f, 5.0f)) < 1e-6f);
+  float s2 = strata::vision::swiglu_ref(2.0f, 3.0f);
+  float exp_s2 = (2.0f / (1.0f + std::exp(-2.0f))) * 3.0f;
+  assert(std::fabs(s2 - exp_s2) < 1e-5f);
+  float sn = strata::vision::swiglu_ref(-1.5f, 2.0f);
+  float exp_sn = (-1.5f / (1.0f + std::exp(1.5f))) * 2.0f;
+  assert(std::fabs(sn - exp_sn) < 1e-5f);
+
+  std::printf("[PASS] test_vision_rmsnorm_and_swiglu\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -1753,6 +1786,7 @@ int main() {
   test_gpt_oss_config_router_and_swiglu_oai();
   test_vision_mmproj_config_and_patchify();
   test_vision_quick_gelu_and_spatial_merge();
+  test_vision_rmsnorm_and_swiglu();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

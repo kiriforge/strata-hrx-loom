@@ -66,6 +66,8 @@ struct VisionConfig {
   bool has_pre_ln = false;
   bool has_post_ln = false;
   bool use_gelu = true;           // true = tanh-GELU, false = QuickGELU (OpenAI CLIP)
+  bool use_rmsnorm = false;       // true = RMSNorm (Qwen2.5-VL / Qwen3-VL ViT), false = LayerNorm
+  bool use_swiglu = false;        // true = SwiGLU FFN (ffn_gate + ffn_up -> swiglu -> ffn_down)
   uint32_t spatial_merge_size = 1; // 2 = 2x2 pixel-shuffle merge (Qwen2.5-VL / Gemma 3/4 / SigLIP-2)
 
   uint32_t grid_size() const {
@@ -479,6 +481,25 @@ inline void layernorm_ref(const float* x, const float* w, const float* b, float*
   }
 }
 
+inline void rmsnorm_ref(const float* x, const float* w, float* out, uint32_t dim, float eps) {
+  double ssq = 0.0;
+  for (uint32_t i = 0; i < dim; ++i) {
+    double v = static_cast<double>(x[i]);
+    ssq += v * v;
+  }
+  double inv = 1.0 / std::sqrt(ssq / static_cast<double>(dim) + static_cast<double>(eps));
+  for (uint32_t i = 0; i < dim; ++i) {
+    double y = static_cast<double>(x[i]) * inv * (w ? static_cast<double>(w[i]) : 1.0);
+    out[i] = static_cast<float>(y);
+  }
+}
+
+inline float swiglu_ref(float gate, float up) {
+  float u = std::clamp(gate, -20.0f, 20.0f);
+  float silu = gate / (1.0f + std::exp(-u));
+  return silu * up;
+}
+
 // ============================================================================
 // AMD Streaming GPU Vision Engine (Zero Permanent VRAM Steal)
 // ============================================================================
@@ -539,6 +560,10 @@ struct VisionMmprojEngine {
         uint8_t bv = 1;
         if (!read_pod(fp, bv)) { std::fclose(fp); return false; }
         cfg.use_gelu = (bv != 0);
+      } else if (k == "clip.vision.use_rmsnorm" && vt == 7) {
+        uint8_t bv = 0;
+        if (!read_pod(fp, bv)) { std::fclose(fp); return false; }
+        cfg.use_rmsnorm = (bv != 0);
       } else if (k == "clip.vision.spatial_merge_size") {
         if (!read_gguf_u32_any(fp, vt, cfg.spatial_merge_size)) { std::fclose(fp); return false; }
       } else if (k == "clip.vision.image_mean") {
@@ -575,6 +600,12 @@ struct VisionMmprojEngine {
     cfg.has_class_embd = (tmeta.find("v.class_embd") != tmeta.end());
     cfg.has_pre_ln = (tmeta.find("v.pre_ln.weight") != tmeta.end());
     cfg.has_post_ln = (tmeta.find("v.post_ln.weight") != tmeta.end());
+    if (!cfg.use_rmsnorm &&
+        tmeta.find("v.blk.0.ln1.weight") != tmeta.end() &&
+        tmeta.find("v.blk.0.ln1.bias") == tmeta.end()) {
+      cfg.use_rmsnorm = true;
+    }
+    cfg.use_swiglu = (tmeta.find("v.blk.0.ffn_gate.weight") != tmeta.end());
     if (cfg.n_head > 0 && cfg.n_embd > 0) cfg.head_dim = cfg.n_embd / cfg.n_head;
     if (cfg.spatial_merge_size <= 1 && cfg.n_embd > 0) {
       auto it0 = tmeta.find("mm.0.weight");
@@ -724,26 +755,67 @@ struct VisionMmprojEngine {
     };
 
     double total_gpu_us = 0.0;
-    auto run_k = [&](hrx_hal_kernel_t* k, std::initializer_list<hrx_hal_buffer_t*> bs) -> bool {
-      if (!k) return false;
-      std::vector<hrx_hal_buffer_t*> bv(bs);
-      hrx_hal_dispatch_desc_t desc = {k, bv.data(), bv.size(), 0, 0, 0, 1};
+    uint32_t total_submits = 0;
+
+    // Batched per-layer command buffer recorder (1 GPU submit per ViT block, 0 B permanent VRAM)
+    struct LayerBatch {
+      std::vector<hrx_hal_kernel_t*> ks;
+      std::vector<std::vector<hrx_hal_buffer_t*>> args;
+      std::vector<hrx_hal_buffer_t*> ephemeral;
+      void add(hrx_hal_kernel_t* k, std::initializer_list<hrx_hal_buffer_t*> bs) {
+        ks.push_back(k);
+        args.emplace_back(bs);
+      }
+      void track(hrx_hal_buffer_t* b) {
+        if (b) ephemeral.push_back(b);
+      }
+      void clear_ephemeral(ScopedGpu& g) {
+        for (auto* b : ephemeral) g.free_now(b);
+        ephemeral.clear();
+      }
+    };
+
+    auto flush_batch = [&](LayerBatch& lb) -> bool {
+      if (lb.ks.empty()) {
+        lb.clear_ephemeral(gpu);
+        return true;
+      }
+      std::vector<hrx_hal_dispatch_desc_t> descs;
+      descs.reserve(lb.ks.size());
+      for (size_t i = 0; i < lb.ks.size(); ++i) {
+        if (!lb.ks[i]) {
+          lb.clear_ephemeral(gpu);
+          return false;
+        }
+        descs.push_back({lb.ks[i], lb.args[i].data(), lb.args[i].size(), 0, 0, 0, 1});
+      }
       hrx_hal_cmdbuf_t* cb = nullptr;
       double rec_ms = 0.0;
       char err[512] = {};
-      if (hrx_hal_cmdbuf_create(rt, &desc, 1, 1, &cb, &rec_ms, err, sizeof(err)) != 0) {
-        std::fprintf(stderr, "FATAL [VISION] cmdbuf_create: %s\n", err);
+      if (hrx_hal_cmdbuf_create(rt, descs.data(), descs.size(), 1, &cb, &rec_ms, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [VISION] cmdbuf_create(%zu): %s\n", descs.size(), err);
+        lb.clear_ephemeral(gpu);
         return false;
       }
       double gu = 0.0;
       int rc = hrx_hal_cmdbuf_execute(rt, cb, &gu, err, sizeof(err));
       hrx_hal_cmdbuf_destroy(cb);
+      lb.clear_ephemeral(gpu);
+      lb.ks.clear();
+      lb.args.clear();
       if (rc != 0) {
         std::fprintf(stderr, "FATAL [VISION] cmdbuf_execute: %s\n", err);
         return false;
       }
       total_gpu_us += gu;
+      ++total_submits;
       return true;
+    };
+
+    auto run_k = [&](hrx_hal_kernel_t* k, std::initializer_list<hrx_hal_buffer_t*> bs) -> bool {
+      LayerBatch lb;
+      lb.add(k, bs);
+      return flush_batch(lb);
     };
 
     auto upload_raw = [&](const void* data, size_t bytes) -> hrx_hal_buffer_t* {
@@ -764,9 +836,9 @@ struct VisionMmprojEngine {
       return nullptr;
     };
 
-    auto run_linear = [&](const std::string& w_name, const std::string& b_name,
-                          hrx_hal_buffer_t* b_in, hrx_hal_buffer_t* b_out,
-                          uint32_t n_tok, uint32_t rows, uint32_t cols) -> bool {
+    auto enqueue_linear = [&](LayerBatch& lb, const std::string& w_name, const std::string& b_name,
+                              hrx_hal_buffer_t* b_in, hrx_hal_buffer_t* b_out,
+                              uint32_t n_tok, uint32_t rows, uint32_t cols) -> bool {
       std::vector<uint8_t> raw;
       uint32_t wtype = 0;
       if (!read_tensor_raw(fp, w_name, raw, wtype)) {
@@ -780,42 +852,73 @@ struct VisionMmprojEngine {
       }
       hrx_hal_buffer_t* bw = upload_raw(raw.data(), raw.size());
       if (!bw) return false;
+      lb.track(bw);
       hrx_hal_kernel_t* kg = get_k(make_cfg(n_tok, rows, rows, cols), sym);
-      bool ok = run_k(kg, {bw, b_in, b_out});
-      gpu.free_now(bw);
-      if (!ok) return false;
+      if (!kg) return false;
+      lb.add(kg, {bw, b_in, b_out});
 
       if (!b_name.empty() && tmeta.find(b_name) != tmeta.end()) {
         std::vector<float> bf32;
         if (!read_tensor_f32(fp, b_name, bf32)) return false;
         hrx_hal_buffer_t* bb = upload_raw(bf32.data(), bf32.size() * sizeof(float));
         if (!bb) return false;
+        lb.track(bb);
         hrx_hal_kernel_t* kb = get_k(make_cfg(n_tok, rows, rows, cols), "vis_add_bias_f32");
-        ok = run_k(kb, {b_out, bb});
-        gpu.free_now(bb);
-        if (!ok) return false;
+        if (!kb) return false;
+        lb.add(kb, {b_out, bb});
       }
+      return true;
+    };
+
+    auto run_linear = [&](const std::string& w_name, const std::string& b_name,
+                          hrx_hal_buffer_t* b_in, hrx_hal_buffer_t* b_out,
+                          uint32_t n_tok, uint32_t rows, uint32_t cols) -> bool {
+      LayerBatch lb;
+      if (!enqueue_linear(lb, w_name, b_name, b_in, b_out, n_tok, rows, cols)) {
+        lb.clear_ephemeral(gpu);
+        return false;
+      }
+      return flush_batch(lb);
+    };
+
+    auto enqueue_norm = [&](LayerBatch& lb, const std::string& w_name, const std::string& b_name,
+                            hrx_hal_buffer_t* b_in, hrx_hal_buffer_t* b_out,
+                            hrx_hal_buffer_t* b_eps, uint32_t n_tok, uint32_t dim) -> bool {
+      std::vector<float> wf;
+      if (!read_tensor_f32(fp, w_name, wf)) {
+        wf.assign(dim, 1.0f);
+      }
+      hrx_hal_buffer_t* bw = upload_raw(wf.data(), wf.size() * sizeof(float));
+      if (!bw) return false;
+      lb.track(bw);
+      if (cfg.use_rmsnorm) {
+        hrx_hal_kernel_t* krms = get_k(make_cfg(n_tok, dim, dim, dim), "vis_rmsnorm_f32");
+        if (!krms) return false;
+        lb.add(krms, {b_in, bw, b_out, b_eps});
+        return true;
+      }
+      std::vector<float> bf;
+      if (!read_tensor_f32(fp, b_name, bf)) {
+        bf.assign(dim, 0.0f);
+      }
+      hrx_hal_buffer_t* bb = upload_raw(bf.data(), bf.size() * sizeof(float));
+      if (!bb) return false;
+      lb.track(bb);
+      hrx_hal_kernel_t* kln = get_k(make_cfg(n_tok, dim, dim, dim), "vis_layernorm_f32");
+      if (!kln) return false;
+      lb.add(kln, {b_in, bw, bb, b_out, b_eps});
       return true;
     };
 
     auto run_ln = [&](const std::string& w_name, const std::string& b_name,
                       hrx_hal_buffer_t* b_in, hrx_hal_buffer_t* b_out,
                       hrx_hal_buffer_t* b_eps, uint32_t n_tok, uint32_t dim) -> bool {
-      std::vector<float> wf, bf;
-      if (!read_tensor_f32(fp, w_name, wf)) {
-        wf.assign(dim, 1.0f);
+      LayerBatch lb;
+      if (!enqueue_norm(lb, w_name, b_name, b_in, b_out, b_eps, n_tok, dim)) {
+        lb.clear_ephemeral(gpu);
+        return false;
       }
-      if (!read_tensor_f32(fp, b_name, bf)) {
-        bf.assign(dim, 0.0f);
-      }
-      hrx_hal_buffer_t* bw = upload_raw(wf.data(), wf.size() * sizeof(float));
-      hrx_hal_buffer_t* bb = upload_raw(bf.data(), bf.size() * sizeof(float));
-      if (!bw || !bb) return false;
-      hrx_hal_kernel_t* kln = get_k(make_cfg(n_tok, dim, dim, dim), "vis_layernorm_f32");
-      bool ok = run_k(kln, {b_in, bw, bb, b_out, b_eps});
-      gpu.free_now(bw);
-      gpu.free_now(bb);
-      return ok;
+      return flush_batch(lb);
     };
 
     const uint32_t n_patches = cfg.num_patches();
@@ -892,7 +995,10 @@ struct VisionMmprojEngine {
     hrx_hal_buffer_t* b_v   = gpu.alloc(rt, static_cast<size_t>(n_tok) * d_vis * sizeof(float));
     hrx_hal_buffer_t* b_att = gpu.alloc(rt, static_cast<size_t>(n_tok) * d_vis * sizeof(float));
     hrx_hal_buffer_t* b_ff  = gpu.alloc(rt, static_cast<size_t>(n_tok) * d_ff * sizeof(float));
-    if (!b_tmp || !b_q || !b_k || !b_v || !b_att || !b_ff) {
+    hrx_hal_buffer_t* b_ff_gate = cfg.use_swiglu
+        ? gpu.alloc(rt, static_cast<size_t>(n_tok) * d_ff * sizeof(float))
+        : nullptr;
+    if (!b_tmp || !b_q || !b_k || !b_v || !b_att || !b_ff || (cfg.use_swiglu && !b_ff_gate)) {
       std::fclose(fp);
       return false;
     }
@@ -908,80 +1014,89 @@ struct VisionMmprojEngine {
 
     hrx_hal_kernel_t* k_add_res = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_add_tensor_f32");
     hrx_hal_kernel_t* k_mha     = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_mha_bidir_f32");
-    const char* ffn_act_sym = cfg.use_gelu ? "vis_gelu_tanh_f32" : "vis_quick_gelu_f32";
-    hrx_hal_kernel_t* k_gelu_ff = get_k(make_cfg(n_tok, d_ff, d_ff, d_vis), ffn_act_sym);
+    const char* ffn_act_sym = cfg.use_swiglu ? "vis_swiglu_f32"
+                                             : (cfg.use_gelu ? "vis_gelu_tanh_f32" : "vis_quick_gelu_f32");
+    hrx_hal_kernel_t* k_ffn_act = get_k(make_cfg(n_tok, d_ff, d_ff, d_vis), ffn_act_sym);
 
-    // Step B: Stream ViT blocks layer-by-layer (each weight uploaded, used, and freed immediately)
+    // Step B: Stream ViT blocks layer-by-layer (1 batched cmdbuf submit per layer;
+    // all layer weights freed immediately after that layer executes -> 0 B permanent VRAM).
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
       std::string p = "v.blk." + std::to_string(l) + ".";
-      // LN1
-      if (!run_ln(p + "ln1.weight", p + "ln1.bias", b_x, b_tmp, b_eps, n_tok, d_vis)) {
-        std::fclose(fp);
-        return false;
-      }
+      LayerBatch lb;
+      bool ok = true;
+      // Norm 1 (LayerNorm or RMSNorm)
+      ok = enqueue_norm(lb, p + "ln1.weight", p + "ln1.bias", b_x, b_tmp, b_eps, n_tok, d_vis);
       // Q, K, V
-      if (tmeta.find(p + "attn_q.weight") != tmeta.end()) {
-        if (!run_linear(p + "attn_q.weight", p + "attn_q.bias", b_tmp, b_q, n_tok, d_vis, d_vis) ||
-            !run_linear(p + "attn_k.weight", p + "attn_k.bias", b_tmp, b_k, n_tok, d_vis, d_vis) ||
-            !run_linear(p + "attn_v.weight", p + "attn_v.bias", b_tmp, b_v, n_tok, d_vis, d_vis)) {
-          std::fclose(fp);
-          return false;
-        }
-      } else if (tmeta.find(p + "attn_qkv.weight") != tmeta.end()) {
-        // Fused QKV [3*d_vis, d_vis]: split rows into 3 chunks
+      if (ok && tmeta.find(p + "attn_q.weight") != tmeta.end()) {
+        ok = enqueue_linear(lb, p + "attn_q.weight", p + "attn_q.bias", b_tmp, b_q, n_tok, d_vis, d_vis) &&
+             enqueue_linear(lb, p + "attn_k.weight", p + "attn_k.bias", b_tmp, b_k, n_tok, d_vis, d_vis) &&
+             enqueue_linear(lb, p + "attn_v.weight", p + "attn_v.bias", b_tmp, b_v, n_tok, d_vis, d_vis);
+      } else if (ok && tmeta.find(p + "attn_qkv.weight") != tmeta.end()) {
         std::vector<uint8_t> raw;
         uint32_t wtype = 0;
-        if (!read_tensor_raw(fp, p + "attn_qkv.weight", raw, wtype)) { std::fclose(fp); return false; }
-        const char* sym = gemm_sym_for_type(wtype);
-        if (!sym || raw.size() % 3 != 0) { std::fclose(fp); return false; }
-        size_t chunk_b = raw.size() / 3;
-        std::vector<float> bqkv;
-        bool has_b = read_tensor_f32(fp, p + "attn_qkv.bias", bqkv) && bqkv.size() >= 3u * d_vis;
-        hrx_hal_buffer_t* outs[3] = {b_q, b_k, b_v};
-        hrx_hal_kernel_t* kg = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), sym);
-        hrx_hal_kernel_t* kb = has_b ? get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_add_bias_f32") : nullptr;
-        for (int qkv_i = 0; qkv_i < 3; ++qkv_i) {
-          hrx_hal_buffer_t* bw = upload_raw(raw.data() + static_cast<size_t>(qkv_i) * chunk_b, chunk_b);
-          bool ok = bw && run_k(kg, {bw, b_tmp, outs[qkv_i]});
-          gpu.free_now(bw);
-          if (!ok) { std::fclose(fp); return false; }
-          if (has_b) {
-            hrx_hal_buffer_t* bb = upload_raw(bqkv.data() + static_cast<size_t>(qkv_i) * d_vis, d_vis * sizeof(float));
-            ok = bb && run_k(kb, {outs[qkv_i], bb});
-            gpu.free_now(bb);
-            if (!ok) { std::fclose(fp); return false; }
+        ok = read_tensor_raw(fp, p + "attn_qkv.weight", raw, wtype);
+        const char* sym = ok ? gemm_sym_for_type(wtype) : nullptr;
+        if (!ok || !sym || raw.size() % 3 != 0) {
+          ok = false;
+        } else {
+          size_t chunk_b = raw.size() / 3;
+          std::vector<float> bqkv;
+          bool has_b = read_tensor_f32(fp, p + "attn_qkv.bias", bqkv) && bqkv.size() >= 3u * d_vis;
+          hrx_hal_buffer_t* outs[3] = {b_q, b_k, b_v};
+          hrx_hal_kernel_t* kg = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), sym);
+          hrx_hal_kernel_t* kb = has_b ? get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_add_bias_f32") : nullptr;
+          for (int qkv_i = 0; qkv_i < 3 && ok; ++qkv_i) {
+            hrx_hal_buffer_t* bw = upload_raw(raw.data() + static_cast<size_t>(qkv_i) * chunk_b, chunk_b);
+            if (!bw || !kg) { ok = false; break; }
+            lb.track(bw);
+            lb.add(kg, {bw, b_tmp, outs[qkv_i]});
+            if (has_b) {
+              hrx_hal_buffer_t* bb = upload_raw(bqkv.data() + static_cast<size_t>(qkv_i) * d_vis, d_vis * sizeof(float));
+              if (!bb || !kb) { ok = false; break; }
+              lb.track(bb);
+              lb.add(kb, {outs[qkv_i], bb});
+            }
           }
         }
-      } else {
+      } else if (ok) {
         std::fprintf(stderr, "FATAL [VISION] missing attn_q or attn_qkv for layer %u\n", l);
-        std::fclose(fp);
-        return false;
+        ok = false;
       }
 
-      // Bidirectional MHA
-      if (!run_k(k_mha, {b_q, b_k, b_v, b_att, b_scale})) { std::fclose(fp); return false; }
-      // Output proj + residual
-      if (!run_linear(p + "attn_out.weight", p + "attn_out.bias", b_att, b_tmp, n_tok, d_vis, d_vis)) {
-        std::fclose(fp);
-        return false;
+      // Bidirectional MHA + Output proj + residual
+      if (ok) {
+        lb.add(k_mha, {b_q, b_k, b_v, b_att, b_scale});
+        ok = enqueue_linear(lb, p + "attn_out.weight", p + "attn_out.bias", b_att, b_tmp, n_tok, d_vis, d_vis);
       }
-      if (!run_k(k_add_res, {b_x, b_tmp})) { std::fclose(fp); return false; }
+      if (ok) lb.add(k_add_res, {b_x, b_tmp});
 
-      // LN2 + FFN
-      if (!run_ln(p + "ln2.weight", p + "ln2.bias", b_x, b_tmp, b_eps, n_tok, d_vis)) {
+      // Norm 2 + FFN (SwiGLU or GELU/QuickGELU) + residual
+      if (ok) ok = enqueue_norm(lb, p + "ln2.weight", p + "ln2.bias", b_x, b_tmp, b_eps, n_tok, d_vis);
+      if (ok && cfg.use_swiglu) {
+        ok = enqueue_linear(lb, p + "ffn_gate.weight", p + "ffn_gate.bias", b_tmp, b_ff_gate, n_tok, d_ff, d_vis) &&
+             enqueue_linear(lb, p + "ffn_up.weight", p + "ffn_up.bias", b_tmp, b_ff, n_tok, d_ff, d_vis);
+        if (ok) {
+          lb.add(k_ffn_act, {b_ff_gate, b_ff});
+          ok = enqueue_linear(lb, p + "ffn_down.weight", p + "ffn_down.bias", b_ff_gate, b_tmp, n_tok, d_vis, d_ff);
+        }
+      } else if (ok) {
+        ok = enqueue_linear(lb, p + "ffn_up.weight", p + "ffn_up.bias", b_tmp, b_ff, n_tok, d_ff, d_vis);
+        if (ok) {
+          lb.add(k_ffn_act, {b_ff});
+          ok = enqueue_linear(lb, p + "ffn_down.weight", p + "ffn_down.bias", b_ff, b_tmp, n_tok, d_vis, d_ff);
+        }
+      }
+      if (ok) lb.add(k_add_res, {b_x, b_tmp});
+
+      if (!ok) {
+        lb.clear_ephemeral(gpu);
         std::fclose(fp);
         return false;
       }
-      if (!run_linear(p + "ffn_up.weight", p + "ffn_up.bias", b_tmp, b_ff, n_tok, d_ff, d_vis)) {
+      if (!flush_batch(lb)) {
         std::fclose(fp);
         return false;
       }
-      if (!run_k(k_gelu_ff, {b_ff})) { std::fclose(fp); return false; }
-      if (!run_linear(p + "ffn_down.weight", p + "ffn_down.bias", b_ff, b_tmp, n_tok, d_vis, d_ff)) {
-        std::fclose(fp);
-        return false;
-      }
-      if (!run_k(k_add_res, {b_x, b_tmp})) { std::fclose(fp); return false; }
     }
 
     // Free ViT scratchpads before projector
@@ -990,6 +1105,7 @@ struct VisionMmprojEngine {
     gpu.free_now(b_v);
     gpu.free_now(b_att);
     gpu.free_now(b_ff);
+    gpu.free_now(b_ff_gate);
 
     // Step C: Post-LN + Multimodal Projector -> [n_tok, proj_dim]
     if (cfg.has_post_ln) {
@@ -1073,8 +1189,8 @@ struct VisionMmprojEngine {
 
     if (log_fp) {
       std::fprintf(log_fp,
-                   "[VISION] streaming encode complete: img=%ux%u -> %u tokens x %u dim, layers=%u, gpu=%.2f ms (0 B VRAM retained)\n",
-                   img.width, img.height, out_n_tokens, out_llm_dim, cfg.n_layer, total_gpu_us / 1000.0);
+                   "[VISION] streaming encode complete: img=%ux%u -> %u tokens x %u dim, layers=%u, submits=%u, gpu=%.2f ms (0 B VRAM retained)\n",
+                   img.width, img.height, out_n_tokens, out_llm_dim, cfg.n_layer, total_submits, total_gpu_us / 1000.0);
     }
     return true;  // ~ScopedGpu() frees ALL remaining vision VRAM buffers & kernels here
   }
