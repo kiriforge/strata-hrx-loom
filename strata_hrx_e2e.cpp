@@ -161,6 +161,10 @@ static float bf16_to_f32(uint16_t b) {
 enum GgmlType : uint32_t {
   GGML_F32 = 0,
   GGML_F16 = 1,
+  GGML_Q4_0 = 2,
+  GGML_Q4_1 = 3,
+  GGML_Q5_0 = 6,
+  GGML_Q5_1 = 7,
   GGML_Q8_0 = 8,
   GGML_Q4_K = 12,
   GGML_Q5_K = 13,
@@ -180,7 +184,7 @@ enum GgmlType : uint32_t {
 static size_t ggml_type_block_elems(uint32_t t) {
   switch (t) {
     case GGML_F32: case GGML_F16: case GGML_BF16: return 1;
-    case GGML_Q8_0: case GGML_IQ4_NL: return 32;
+    case GGML_Q4_0: case GGML_Q4_1: case GGML_Q5_0: case GGML_Q5_1: case GGML_Q8_0: case GGML_IQ4_NL: return 32;
     case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
     case GGML_IQ2_XXS: case GGML_IQ2_XS: case GGML_IQ3_XXS:
     case GGML_IQ1_S: case GGML_IQ1_M: case GGML_IQ3_S: case GGML_IQ2_S: case GGML_IQ4_XS: return 256;
@@ -192,6 +196,10 @@ static size_t ggml_type_block_bytes(uint32_t t) {
   switch (t) {
     case GGML_F32: return 4;
     case GGML_F16: case GGML_BF16: return 2;
+    case GGML_Q4_0: return 18;
+    case GGML_Q4_1: return 20;
+    case GGML_Q5_0: return 22;
+    case GGML_Q5_1: return 24;
     case GGML_Q8_0: return 34;
     case GGML_IQ4_NL: return 18;
     case GGML_Q4_K: return 144;

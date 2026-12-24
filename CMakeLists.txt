@@ -46,6 +46,14 @@ foreach(_var HRX_LOOMC_INCLUDE_DIR HRX_IREE_INCLUDE_DIR HRX_LOOMC_DLL HRX_IREE_D
     endif()
 endforeach()
 
+set(STRATA_HRX_HAS_RETAIN_PROFILE_METADATA 0)
+if(EXISTS "${HRX_IREE_INCLUDE_DIR}/iree/hal/command_buffer.h")
+    file(READ "${HRX_IREE_INCLUDE_DIR}/iree/hal/command_buffer.h" _iree_cb_hdr)
+    if(_iree_cb_hdr MATCHES "IREE_HAL_COMMAND_BUFFER_MODE_RETAIN_PROFILE_METADATA")
+        set(STRATA_HRX_HAS_RETAIN_PROFILE_METADATA 1)
+    endif()
+endif()
+
 function(configure_hrx_target target_name)
     target_include_directories(${target_name} PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -57,16 +65,25 @@ function(configure_hrx_target target_name)
         IREE_ALLOCATOR_SYSTEM_CTL=iree_allocator_libc_ctl
         _FILE_OFFSET_BITS=64
         STRATA_HRX_VERSION="${PROJECT_VERSION}"
+        STRATA_HRX_HAS_RETAIN_PROFILE_METADATA=${STRATA_HRX_HAS_RETAIN_PROFILE_METADATA}
     )
     if(MSVC)
         target_compile_options(${target_name} PRIVATE /W3 /O2 /utf-8)
     else()
-        target_compile_options(${target_name} PRIVATE -Wall -Wextra -O2)
+        target_compile_options(${target_name} PRIVATE -Wall -Wextra -O3)
     endif()
     if(WIN32)
         target_link_libraries(${target_name} PRIVATE "${HRX_LOOMC_DLL}" "${HRX_IREE_DLL}" shell32)
     else()
         target_link_libraries(${target_name} PRIVATE "${HRX_LOOMC_DLL}" "${HRX_IREE_DLL}")
+        get_filename_component(_hrx_loomc_dir "${HRX_LOOMC_DLL}" DIRECTORY)
+        get_filename_component(_hrx_iree_dir "${HRX_IREE_DLL}" DIRECTORY)
+        set(_strata_rpaths "$ORIGIN" "${_hrx_loomc_dir}" "${_hrx_iree_dir}")
+        list(REMOVE_DUPLICATES _strata_rpaths)
+        set_target_properties(${target_name} PROPERTIES
+            BUILD_RPATH "${_strata_rpaths}"
+            INSTALL_RPATH "$ORIGIN;${_hrx_loomc_dir};${_hrx_iree_dir}"
+        )
     endif()
 endfunction()
 

@@ -200,10 +200,18 @@ inline uint32_t f32_to_bits(float v) {
   return u;
 }
 
+inline int default_decode_kv_split(uint32_t n_head, int max_seq) {
+  // Scale KV split count with context length so each split's KV sweep stays hot in
+  // 64 MB Infinity Cache (gfx1201) / 32 MB MALL (gfx1151) while saturating CUs.
+  if (max_seq >= 16384) return (n_head >= 64) ? 8 : 16;
+  if (max_seq >= 8192)  return (n_head >= 64) ? 4 : 8;
+  return (n_head >= 64) ? 2 : 4;
+}
+
 inline size_t dt_type_block_elems(uint32_t t) {
   switch (t) {
     case 0: case 1: case 30: return 1;            // F32, F16, BF16
-    case 2: case 8: case 20: return 32;           // Q4_0, Q8_0, IQ4_NL
+    case 2: case 3: case 6: case 7: case 8: case 20: return 32; // Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL
     case 11: case 12: case 13: case 14:           // Q3_K, Q4_K, Q5_K, Q6_K
     case 18: case 21: case 22: case 23: return 256; // IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS
     default: return 0;
@@ -215,6 +223,9 @@ inline size_t dt_type_block_bytes(uint32_t t) {
     case 0: return 4;   // F32
     case 1: case 30: return 2; // F16, BF16
     case 2: return 18;  // Q4_0
+    case 3: return 20;  // Q4_1
+    case 6: return 22;  // Q5_0
+    case 7: return 24;  // Q5_1
     case 8: return 34;  // Q8_0
     case 20: return 18; // IQ4_NL
     case 11: return 110; // Q3_K
@@ -292,6 +303,70 @@ inline bool decode_quant_row_f32(uint32_t type, const uint8_t* src, size_t src_l
         uint8_t q = qs[j];
         out[b * 32 + j]      = d * (float)((int)(q & 0xF) - 8);
         out[b * 32 + j + 16] = d * (float)((int)(q >> 4)  - 8);
+      }
+    }
+    return true;
+  }
+  if (type == 3) { // Q4_1 (20 B / 32: fp16 d, fp16 m, uint8 qs[16])
+    size_t nblk = cols / 32;
+    for (size_t b = 0; b < nblk; ++b) {
+      const uint8_t* blk = src + b * 20;
+      uint16_t dh = 0, mh = 0;
+      std::memcpy(&dh, blk, 2);
+      std::memcpy(&mh, blk + 2, 2);
+      float d = dt_fp16_to_f32(dh);
+      float m = dt_fp16_to_f32(mh);
+      const uint8_t* qs = blk + 4;
+      for (int j = 0; j < 16; ++j) {
+        uint8_t q = qs[j];
+        out[b * 32 + j]      = d * (float)(q & 0xFu) + m;
+        out[b * 32 + j + 16] = d * (float)(q >> 4)   + m;
+      }
+    }
+    return true;
+  }
+  if (type == 6) { // Q5_0 (22 B / 32: fp16 d, uint32 qh, uint8 qs[16])
+    size_t nblk = cols / 32;
+    for (size_t b = 0; b < nblk; ++b) {
+      const uint8_t* blk = src + b * 22;
+      uint16_t dh = 0;
+      uint32_t qh = 0;
+      std::memcpy(&dh, blk, 2);
+      std::memcpy(&qh, blk + 2, 4);
+      float d = dt_fp16_to_f32(dh);
+      const uint8_t* qs = blk + 6;
+      for (int j = 0; j < 16; ++j) {
+        uint8_t q = qs[j];
+        uint32_t xh0 = ((qh >> j) & 1u) << 4;
+        uint32_t xh1 = ((qh >> (j + 16)) & 1u) << 4;
+        int x0 = (int)((q & 0xFu) | xh0) - 16;
+        int x1 = (int)((q >> 4)   | xh1) - 16;
+        out[b * 32 + j]      = d * (float)x0;
+        out[b * 32 + j + 16] = d * (float)x1;
+      }
+    }
+    return true;
+  }
+  if (type == 7) { // Q5_1 (24 B / 32: fp16 d, fp16 m, uint32 qh, uint8 qs[16])
+    size_t nblk = cols / 32;
+    for (size_t b = 0; b < nblk; ++b) {
+      const uint8_t* blk = src + b * 24;
+      uint16_t dh = 0, mh = 0;
+      uint32_t qh = 0;
+      std::memcpy(&dh, blk, 2);
+      std::memcpy(&mh, blk + 2, 2);
+      std::memcpy(&qh, blk + 4, 4);
+      float d = dt_fp16_to_f32(dh);
+      float m = dt_fp16_to_f32(mh);
+      const uint8_t* qs = blk + 8;
+      for (int j = 0; j < 16; ++j) {
+        uint8_t q = qs[j];
+        uint32_t xh0 = ((qh >> j) & 1u) << 4;
+        uint32_t xh1 = ((qh >> (j + 16)) & 1u) << 4;
+        uint32_t x0 = (q & 0xFu) | xh0;
+        uint32_t x1 = (q >> 4)   | xh1;
+        out[b * 32 + j]      = d * (float)x0 + m;
+        out[b * 32 + j + 16] = d * (float)x1 + m;
       }
     }
     return true;
@@ -1795,11 +1870,15 @@ struct DenseTransformerEngine {
     } else if (ti.type == 30) { // BF16
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.cols = " << cols << " : index\n";
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_bf16_vec4"), {wb, x_f32, y});
-    } else if (ti.type == 2) { // Q4_0
+    } else if (ti.type == 2 || ti.type == 3 || ti.type == 6 || ti.type == 7) { // Q4_0, Q4_1, Q5_0, Q5_1
       c << "config.def @qe.rows = " << rows << " : index\n"
         << "config.def @qe.bpr = " << (cols / 32) << " : index\n"
         << "config.def @qe.wg = 256 : index\n";
-      push(list, get_kernel("dense_quant_ext.loom", c.str(), "gemv_q4_0_dp4a"), {wb, x_q8, y});
+      const char* sym = (ti.type == 2) ? "gemv_q4_0_dp4a"
+                      : (ti.type == 3) ? "gemv_q4_1_dp4a"
+                      : (ti.type == 6) ? "gemv_q5_0_dp4a"
+                                       : "gemv_q5_1_dp4a";
+      push(list, get_kernel("dense_quant_ext.loom", c.str(), sym), {wb, x_q8, y});
     } else if (ti.type == 20) { // IQ4_NL
       c << "config.def @qe.rows = " << rows << " : index\n"
         << "config.def @qe.bpr = " << (cols / 32) << " : index\n"
@@ -1981,7 +2060,7 @@ struct DenseTransformerEngine {
     b_arg_idx = alloc_vram(256 * 4, false);
     b_out_id = alloc_vram(4, false);
     b_pos = alloc_vram(4, true);
-    dec_kv_split = (kv_type == KV_F16 || kv_type == KV_Q8_0) ? decode_kv_split_for(cfg.n_head) : 1;
+    dec_kv_split = (kv_type == KV_F16 || kv_type == KV_Q8_0) ? decode_kv_split_for(cfg.n_head, cfg.max_seq) : 1;
     if (dec_kv_split > 1) {
       b_kv_part = alloc_vram((size_t)cfg.n_head * (size_t)dec_kv_split * ((size_t)m_hd + 2ULL) * 4ULL, false);
     }
@@ -4194,13 +4273,17 @@ struct DenseTransformerEngine {
     } else if (ti.type == 30) {
       c << "config.def @pfd.bpr = " << (cols / 32) << " : index\n";
       push(list, get_kernel("prefill_dense_dp4a.loom", c.str(), "pf_gemm_bf16_batch"), {wb, x_f32, y, meta_buf});
-    } else if (ti.type == 2) { // Q4_0
+    } else if (ti.type == 2 || ti.type == 3 || ti.type == 6 || ti.type == 7) { // Q4_0, Q4_1, Q5_0, Q5_1
       std::ostringstream qe;
       qe << "config.def @qe.rows = " << rows << " : index\n"
          << "config.def @qe.bpr = " << (cols / 32) << " : index\n"
          << "config.def @qe.max_m = " << m_cap << " : index\n"
          << "config.def @qe.wg = 256 : index\n";
-      push(list, get_kernel("dense_quant_ext.loom", qe.str(), "pf_gemm_q4_0_dp4a"), {wb, x_q8, y, meta_buf});
+      const char* sym = (ti.type == 2) ? "pf_gemm_q4_0_dp4a"
+                      : (ti.type == 3) ? "pf_gemm_q4_1_dp4a"
+                      : (ti.type == 6) ? "pf_gemm_q5_0_dp4a"
+                                       : "pf_gemm_q5_1_dp4a";
+      push(list, get_kernel("dense_quant_ext.loom", qe.str(), sym), {wb, x_q8, y, meta_buf});
     } else if (ti.type == 20) { // IQ4_NL
       std::ostringstream qe;
       qe << "config.def @qe.rows = " << rows << " : index\n"
@@ -4475,15 +4558,15 @@ struct DenseTransformerEngine {
     }
     return def_v;
   }
-  // STRATA_HRX_DECODE_KV_SPLIT: 0=off / 2 / 4 / 8 (default 4, auto 2 when n_head >= 64). Returns 1 when off.
-  static int decode_kv_split_for(uint32_t n_head) {
-    int def_v = (n_head >= 64) ? 2 : 4;
-    int v = env_choice_int("STRATA_HRX_DECODE_KV_SPLIT", def_v, {0, 1, 2, 4, 8});
+  // STRATA_HRX_DECODE_KV_SPLIT: 0=off / 2 / 4 / 8 / 16 / 32 (auto scales with max_seq for MALL/Infinity Cache).
+  static int decode_kv_split_for(uint32_t n_head, int max_seq) {
+    int def_v = default_decode_kv_split(n_head, max_seq);
+    int v = env_choice_int("STRATA_HRX_DECODE_KV_SPLIT", def_v, {0, 1, 2, 4, 8, 16, 32});
     return (v <= 1) ? 1 : v;
   }
-  // STRATA_HRX_VF_KV_SPLIT: 0=off / 2 / 4 / 8 (default 4). Returns 1 when off.
+  // STRATA_HRX_VF_KV_SPLIT: 0=off / 2 / 4 / 8 / 16 (default 4). Returns 1 when off.
   static int vf_kv_split() {
-    int v = env_choice_int("STRATA_HRX_VF_KV_SPLIT", 4, {0, 1, 2, 4, 8});
+    int v = env_choice_int("STRATA_HRX_VF_KV_SPLIT", 4, {0, 1, 2, 4, 8, 16});
     return (v <= 1) ? 1 : v;
   }
   static bool use_ffn_gu_fused() { return env_flag("STRATA_HRX_FFN_GU_FUSED", true); }

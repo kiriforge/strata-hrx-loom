@@ -44,6 +44,9 @@ GGML_F32 = 0
 GGML_F16 = 1
 GGML_BF16 = 30
 GGML_Q4_0 = 2
+GGML_Q4_1 = 3
+GGML_Q5_0 = 6
+GGML_Q5_1 = 7
 GGML_Q8_0 = 8
 GGML_Q3_K = 11
 GGML_IQ4_NL = 20
@@ -101,6 +104,69 @@ def make_q4_0_tensor(rng: np.random.Generator, rows: int, cols: int, scale: floa
     return GGML_Q4_0, raw, deq
 
 
+def make_q4_1_tensor(rng: np.random.Generator, rows: int, cols: int, scale: float = 0.05) -> Tuple[int, bytes, np.ndarray]:
+    """Generate valid Q4_1 (20 B / 32: fp16 d, fp16 m, uint8 qs[16]) matching dense_transformer.hpp."""
+    assert cols % 32 == 0
+    nblk = cols // 32
+    d_fp16 = (rng.uniform(0.5, 1.0, size=(rows, nblk)) * (scale / 4.0)).astype(np.float16)
+    m_fp16 = (rng.uniform(-1.0, 1.0, size=(rows, nblk)) * (scale * 0.5)).astype(np.float16)
+    lo = rng.integers(0, 16, size=(rows, nblk, 16), dtype=np.uint8)
+    hi = rng.integers(0, 16, size=(rows, nblk, 16), dtype=np.uint8)
+    packed = (lo | (hi << 4)).astype(np.uint8)
+    d_bytes = np.frombuffer(d_fp16.tobytes(), dtype=np.uint8).reshape(rows, nblk, 2)
+    m_bytes = np.frombuffer(m_fp16.tobytes(), dtype=np.uint8).reshape(rows, nblk, 2)
+    raw = np.concatenate([d_bytes, m_bytes, packed], axis=2).tobytes()
+    vals = np.concatenate([lo.astype(np.float32), hi.astype(np.float32)], axis=2)
+    deq = (d_fp16.astype(np.float32)[:, :, None] * vals + m_fp16.astype(np.float32)[:, :, None]).reshape(rows, cols)
+    return GGML_Q4_1, raw, deq
+
+
+def make_q5_0_tensor(rng: np.random.Generator, rows: int, cols: int, scale: float = 0.05) -> Tuple[int, bytes, np.ndarray]:
+    """Generate valid Q5_0 (22 B / 32: fp16 d, uint32 qh, uint8 qs[16]) matching dense_transformer.hpp."""
+    assert cols % 32 == 0
+    nblk = cols // 32
+    d_fp16 = (rng.uniform(0.5, 1.0, size=(rows, nblk)) * (scale / 8.0)).astype(np.float16)
+    qh = rng.integers(0, 1 << 32, size=(rows, nblk), dtype=np.uint32)
+    lo = rng.integers(0, 16, size=(rows, nblk, 16), dtype=np.uint8)
+    hi = rng.integers(0, 16, size=(rows, nblk, 16), dtype=np.uint8)
+    packed = (lo | (hi << 4)).astype(np.uint8)
+    d_bytes = np.frombuffer(d_fp16.tobytes(), dtype=np.uint8).reshape(rows, nblk, 2)
+    qh_bytes = np.frombuffer(qh.tobytes(), dtype=np.uint8).reshape(rows, nblk, 4)
+    raw = np.concatenate([d_bytes, qh_bytes, packed], axis=2).tobytes()
+    shifts = np.arange(16, dtype=np.uint32)
+    xh0 = (((qh[:, :, None] >> shifts) & 1) << 4).astype(np.int32)
+    xh1 = (((qh[:, :, None] >> (shifts + 16)) & 1) << 4).astype(np.int32)
+    x0 = (lo.astype(np.int32) | xh0) - 16
+    x1 = (hi.astype(np.int32) | xh1) - 16
+    vals = np.concatenate([x0, x1], axis=2).astype(np.float32)
+    deq = (d_fp16.astype(np.float32)[:, :, None] * vals).reshape(rows, cols)
+    return GGML_Q5_0, raw, deq
+
+
+def make_q5_1_tensor(rng: np.random.Generator, rows: int, cols: int, scale: float = 0.05) -> Tuple[int, bytes, np.ndarray]:
+    """Generate valid Q5_1 (24 B / 32: fp16 d, fp16 m, uint32 qh, uint8 qs[16]) matching dense_transformer.hpp."""
+    assert cols % 32 == 0
+    nblk = cols // 32
+    d_fp16 = (rng.uniform(0.5, 1.0, size=(rows, nblk)) * (scale / 8.0)).astype(np.float16)
+    m_fp16 = (rng.uniform(-1.0, 1.0, size=(rows, nblk)) * (scale * 0.5)).astype(np.float16)
+    qh = rng.integers(0, 1 << 32, size=(rows, nblk), dtype=np.uint32)
+    lo = rng.integers(0, 16, size=(rows, nblk, 16), dtype=np.uint8)
+    hi = rng.integers(0, 16, size=(rows, nblk, 16), dtype=np.uint8)
+    packed = (lo | (hi << 4)).astype(np.uint8)
+    d_bytes = np.frombuffer(d_fp16.tobytes(), dtype=np.uint8).reshape(rows, nblk, 2)
+    m_bytes = np.frombuffer(m_fp16.tobytes(), dtype=np.uint8).reshape(rows, nblk, 2)
+    qh_bytes = np.frombuffer(qh.tobytes(), dtype=np.uint8).reshape(rows, nblk, 4)
+    raw = np.concatenate([d_bytes, m_bytes, qh_bytes, packed], axis=2).tobytes()
+    shifts = np.arange(16, dtype=np.uint32)
+    xh0 = (((qh[:, :, None] >> shifts) & 1) << 4).astype(np.int32)
+    xh1 = (((qh[:, :, None] >> (shifts + 16)) & 1) << 4).astype(np.int32)
+    x0 = (lo.astype(np.int32) | xh0).astype(np.float32)
+    x1 = (hi.astype(np.int32) | xh1).astype(np.float32)
+    vals = np.concatenate([x0, x1], axis=2)
+    deq = (d_fp16.astype(np.float32)[:, :, None] * vals + m_fp16.astype(np.float32)[:, :, None]).reshape(rows, cols)
+    return GGML_Q5_1, raw, deq
+
+
 def make_iq4_nl_tensor(rng: np.random.Generator, rows: int, cols: int, scale: float = 0.05) -> Tuple[int, bytes, np.ndarray]:
     assert cols % 32 == 0
     nblk = cols // 32
@@ -154,6 +220,12 @@ def make_weight(rng: np.random.Generator, qtype: int, rows: int, cols: int, scal
         return make_q8_0_tensor(rng, rows, cols, scale)
     if qtype == GGML_Q4_0:
         return make_q4_0_tensor(rng, rows, cols, scale)
+    if qtype == GGML_Q4_1:
+        return make_q4_1_tensor(rng, rows, cols, scale)
+    if qtype == GGML_Q5_0:
+        return make_q5_0_tensor(rng, rows, cols, scale)
+    if qtype == GGML_Q5_1:
+        return make_q5_1_tensor(rng, rows, cols, scale)
     if qtype == GGML_IQ4_NL:
         return make_iq4_nl_tensor(rng, rows, cols, scale)
     if qtype == GGML_Q3_K:
@@ -720,6 +792,29 @@ def build_synth_model(name: str, seed: int) -> Tuple[dict, List[Tuple[str, int, 
             add_2d(p + "ffn_down.weight", fqt, n_embd, n_ff)
         add_1d("output_norm.weight", n_embd)
         add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
+
+    elif name == "synth_q41_q50_q51":
+        # 3 layers exercising all 6 new GPU DP4A kernels (Q4_1 / Q5_0 / Q5_1 GEMV + prefill GEMM)
+        arch, n_layer = "llama", 3
+        kv = _base_kv(arch, n_layer, n_embd, n_ff, n_head, n_head_kv, head_dim, vocab, rms_eps)
+        cfg = dict(arch=arch, n_layer=n_layer, n_embd=n_embd, n_ff=n_ff, n_head=n_head,
+                   n_head_kv=n_head_kv, head_dim=head_dim, rms_eps=rms_eps, rope_freq_base=10000.0)
+        add_2d("token_embd.weight", GGML_Q4_1, vocab, n_embd, scale=0.2)
+        ffn_qtypes = [GGML_Q4_1, GGML_Q5_0, GGML_Q5_1]
+        for l in range(n_layer):
+            p = f"blk.{l}."
+            fqt = ffn_qtypes[l]
+            add_1d(p + "attn_norm.weight", n_embd)
+            add_2d(p + "attn_q.weight", GGML_Q4_1, n_head * head_dim, n_embd)
+            add_2d(p + "attn_k.weight", GGML_Q5_0, n_head_kv * head_dim, n_embd)
+            add_2d(p + "attn_v.weight", GGML_Q5_1, n_head_kv * head_dim, n_embd)
+            add_2d(p + "attn_output.weight", GGML_Q4_1, n_embd, n_head * head_dim)
+            add_1d(p + "ffn_norm.weight", n_embd)
+            add_2d(p + "ffn_gate.weight", fqt, n_ff, n_embd)
+            add_2d(p + "ffn_up.weight", fqt, n_ff, n_embd)
+            add_2d(p + "ffn_down.weight", fqt, n_embd, n_ff)
+        add_1d("output_norm.weight", n_embd)
+        add_2d("output.weight", GGML_Q5_1, vocab, n_embd, scale=0.1)
 
     elif name == "synth_mistral3_yarn":
         arch, n_layer = "mistral3", 2
@@ -1481,6 +1576,7 @@ def _ppm_to_jpeg(ppm_bytes: bytes) -> bytes:
 
 ALL_MODELS = [
     ("synth_q40_iq4nl_q3k", 175),
+    ("synth_q41_q50_q51", 181),
     ("synth_mistral3_yarn", 112),
     ("synth_granite", 158),
     ("synth_phi3_longrope", 108),

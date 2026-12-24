@@ -29,6 +29,26 @@ static void write_err(char* err_buf, size_t err_cap, const char* msg) {
   snprintf(err_buf, err_cap, "%s", msg ? msg : "unknown error");
 }
 
+static iree_hal_command_buffer_mode_t hrx_hal_cmdbuf_mode_with_profile(
+    iree_hal_command_buffer_mode_t base_mode) {
+#if defined(STRATA_HRX_HAS_RETAIN_PROFILE_METADATA) && STRATA_HRX_HAS_RETAIN_PROFILE_METADATA
+  const char* hrx_prof = getenv("HRX_PROFILE_MODE");
+  const char* st_prof = getenv("STRATA_HRX_PROFILE");
+  int active = 0;
+  if (hrx_prof && hrx_prof[0] != '\0' && strcmp(hrx_prof, "0") != 0 &&
+      strcmp(hrx_prof, "off") != 0 && strcmp(hrx_prof, "none") != 0) {
+    active = 1;
+  } else if (st_prof && st_prof[0] != '\0' && strcmp(st_prof, "0") != 0) {
+    active = 1;
+  }
+  if (active) {
+    base_mode = (iree_hal_command_buffer_mode_t)(
+        base_mode | IREE_HAL_COMMAND_BUFFER_MODE_RETAIN_PROFILE_METADATA);
+  }
+#endif
+  return base_mode;
+}
+
 static int fail_status(iree_status_t st, const char* stage, char* err_buf,
                        size_t err_cap) {
   char buf[512];
@@ -960,7 +980,7 @@ int hrx_hal_run_command_buffer(hrx_hal_runtime_t* rt,
   iree_hal_semaphore_t* sem = NULL;
   iree_status_t st = iree_hal_command_buffer_create(
       iree_hal_queue_family(rt->dispatch_queue),
-      IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT,
+      hrx_hal_cmdbuf_mode_with_profile(IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT),
       IREE_HAL_COMMAND_CATEGORY_DISPATCH, /*binding_capacity=*/0, &cmd);
   if (!iree_status_is_ok(st)) {
     return fail_status(st, "cmd_create", err_buf, err_cap);
@@ -1148,7 +1168,7 @@ int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
   }
   iree_status_t st = iree_hal_command_buffer_create(
       iree_hal_queue_family(rt->dispatch_queue),
-      (iree_hal_command_buffer_mode_t)0,
+      hrx_hal_cmdbuf_mode_with_profile((iree_hal_command_buffer_mode_t)0),
       IREE_HAL_COMMAND_CATEGORY_DISPATCH, /*binding_capacity=*/0, &c->cmd);
   if (!iree_status_is_ok(st)) {
     free(c);

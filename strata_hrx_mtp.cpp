@@ -39,6 +39,9 @@
 #include <windows.h>
 #include <shellapi.h>
 #else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -270,6 +273,9 @@ enum GgmlType : uint32_t {
   GGML_F32 = 0,
   GGML_F16 = 1,
   GGML_Q4_0 = 2,
+  GGML_Q4_1 = 3,
+  GGML_Q5_0 = 6,
+  GGML_Q5_1 = 7,
   GGML_Q8_0 = 8,
   GGML_Q3_K = 11,
   GGML_Q4_K = 12,
@@ -320,7 +326,7 @@ static const char* ggml_type_name(uint32_t t) {
 static size_t ggml_type_block_elems(uint32_t t) {
   switch (t) {
     case GGML_F32: case GGML_F16: case GGML_BF16: return 1;
-    case GGML_Q4_0: case GGML_Q8_0: case GGML_IQ4_NL: return 32;
+    case GGML_Q4_0: case GGML_Q4_1: case GGML_Q5_0: case GGML_Q5_1: case GGML_Q8_0: case GGML_IQ4_NL: return 32;
     case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
     case GGML_IQ2_XXS: case GGML_IQ2_XS: case GGML_IQ3_XXS:
     case GGML_IQ1_S: case GGML_IQ1_M: case GGML_IQ3_S: case GGML_IQ2_S: case GGML_IQ4_XS: return 256;
@@ -333,6 +339,9 @@ static size_t ggml_type_block_bytes(uint32_t t) {
     case GGML_F32: return 4;
     case GGML_F16: case GGML_BF16: return 2;
     case GGML_Q4_0: return 18;
+    case GGML_Q4_1: return 20;
+    case GGML_Q5_0: return 22;
+    case GGML_Q5_1: return 24;
     case GGML_Q8_0: return 34;
     case GGML_IQ4_NL: return 18;
     case GGML_Q3_K: return 110;
@@ -4019,8 +4028,59 @@ struct Engine {
     if (h_nfile != INVALID_HANDLE_VALUE) { CloseHandle(h_nfile); h_nfile = INVALID_HANDLE_VALUE; }
   }
 #else
-  void init_mmap(const std::string&, const std::string&) {}
-  void close_mmap() {}
+  int fd_mfile = -1, fd_nfile = -1;
+  size_t model_mmap_sz = 0, ngram_mmap_sz = 0;
+  static const uint8_t* posix_mmap_ro(const std::string& path, int& out_fd, size_t& out_sz) {
+    out_fd = -1;
+    out_sz = 0;
+    if (path.empty()) return nullptr;
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return nullptr;
+    struct stat st;
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+      ::close(fd);
+      return nullptr;
+    }
+    size_t sz = (size_t)st.st_size;
+    void* ptr = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (ptr == MAP_FAILED) {
+      ::close(fd);
+      return nullptr;
+    }
+    (void)::madvise(ptr, sz, MADV_RANDOM);
+    out_fd = fd;
+    out_sz = sz;
+    return (const uint8_t*)ptr;
+  }
+  void init_mmap(const std::string& mp, const std::string& np) {
+    // Opt-in via STRATA_HRX_MMAP=1 (default off: 20 GiB ngram mmap can pressure 32 GiB RAM working set)
+    const char* em = std::getenv("STRATA_HRX_MMAP");
+    if (!em || std::string(em) != "1") {
+      std::printf("[IO] direct fread mode (ngram type=%s, id=%u)\n", ggml_type_name(ngram_type), ngram_type);
+      return;
+    }
+    model_mmap = posix_mmap_ro(mp, fd_mfile, model_mmap_sz);
+    ngram_mmap = posix_mmap_ro(np, fd_nfile, ngram_mmap_sz);
+    std::printf("[MMAP] model=%s, ngram=%s (type=%s, id=%u, posix madvise=RANDOM)\n",
+                model_mmap ? "OK" : "FALLBACK", ngram_mmap ? "OK" : "FALLBACK",
+                ggml_type_name(ngram_type), ngram_type);
+  }
+  void close_mmap() {
+    if (model_mmap) {
+      (void)::madvise((void*)model_mmap, model_mmap_sz, MADV_DONTNEED);
+      ::munmap((void*)model_mmap, model_mmap_sz);
+      model_mmap = nullptr;
+      model_mmap_sz = 0;
+    }
+    if (fd_mfile >= 0) { ::close(fd_mfile); fd_mfile = -1; }
+    if (ngram_mmap) {
+      (void)::madvise((void*)ngram_mmap, ngram_mmap_sz, MADV_DONTNEED);
+      ::munmap((void*)ngram_mmap, ngram_mmap_sz);
+      ngram_mmap = nullptr;
+      ngram_mmap_sz = 0;
+    }
+    if (fd_nfile >= 0) { ::close(fd_nfile); fd_nfile = -1; }
+  }
 #endif
 
   int32_t forward_token(GgufFile& model, GgufFile& ngram, uint64_t ngram_data_off,
@@ -4414,22 +4474,102 @@ static std::string detect_amdgpu_device_uri() {
   return {};
 }
 
+static std::string apply_amdgpu_uri_options(const std::string& uri) {
+  if (uri.rfind("amdgpu://", 0) != 0) return uri;
+  if (uri.find("completion_spin_ns=") != std::string::npos) return uri;
+  std::string spin_str;
+  if (const char* es = std::getenv("STRATA_HRX_COMPLETION_SPIN_NS")) {
+    if (es[0] != '\0') {
+      char* endp = nullptr;
+      unsigned long long v = std::strtoull(es, &endp, 10);
+      if (endp && *endp == '\0') {
+        if (v == 0ULL) return uri;
+        spin_str = std::to_string(v);
+      }
+    }
+  } else {
+#ifdef __linux__
+    // Active short spin-wait (0.5 ms) avoids Linux futex/IRQ wakeup jitter on T=1 decode & short prompts
+    // while keeping idle CPU at 0% (and device release on --auto-unload drops usage completely).
+    spin_str = "500000";
+#endif
+  }
+  if (spin_str.empty()) return uri;
+  const char sep = (uri.find('?') == std::string::npos) ? '?' : '&';
+  return uri + sep + "completion_spin_ns=" + spin_str;
+}
+
+#ifdef __linux__
+static bool query_linux_sysfs_vram(uint64_t& out_tot, uint64_t& out_avail) {
+  namespace fs = std::filesystem;
+  out_tot = 0;
+  out_avail = 0;
+  std::error_code ec;
+  fs::path drm_root("/sys/class/drm");
+  if (!fs::is_directory(drm_root, ec)) return false;
+  uint64_t best_tot = 0, best_avail = 0;
+  auto read_u64 = [](const fs::path& p, uint64_t& val) -> bool {
+    std::ifstream ifs(p);
+    if (!ifs.is_open()) return false;
+    ifs >> val;
+    return !ifs.fail();
+  };
+  for (const auto& entry : fs::directory_iterator(drm_root, ec)) {
+    std::string name = entry.path().filename().string();
+    if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) continue;
+    fs::path dev = entry.path() / "device";
+    std::ifstream vfs(dev / "vendor");
+    std::string vendor;
+    if (vfs.is_open()) vfs >> vendor;
+    if (vendor != "0x1002") continue;
+    uint64_t tot = 0, used = 0;
+    if (read_u64(dev / "mem_info_vram_total", tot) && tot > 0 &&
+        read_u64(dev / "mem_info_vram_used", used)) {
+      uint64_t avail = (tot > used) ? (tot - used) : 0;
+      if (tot > best_tot) {
+        best_tot = tot;
+        best_avail = avail;
+      }
+    }
+  }
+  if (best_tot > 0 && best_avail > 0) {
+    out_tot = best_tot;
+    out_avail = best_avail;
+    return true;
+  }
+  return false;
+}
+#endif
+
 static uint64_t resolve_vram_budget_bytes(hrx_hal_runtime_t* rt, int budget_mb, FILE* log_fp) {
   if (budget_mb > 0) return (uint64_t)budget_mb * 1024ULL * 1024ULL;
   uint64_t tot = 0, avail = 0;
   char err[256] = {};
-  if (hrx_hal_query_vram_info(rt, &tot, &avail, err, sizeof(err)) == 0 && avail > 0) {
+  const char* src_tag = "HAL";
+  bool ok = (hrx_hal_query_vram_info(rt, &tot, &avail, err, sizeof(err)) == 0 && avail > 0);
+#ifdef __linux__
+  if (!ok && query_linux_sysfs_vram(tot, avail)) {
+    ok = true;
+    src_tag = "Linux sysfs";
+  }
+#endif
+  if (ok) {
+#ifdef __linux__
+    // Linux KFD has no WDDM display-manager reserve: tighten default margin (384 MiB on >=12 GiB).
+    uint64_t margin_mb = (avail >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 384ULL : 512ULL;
+#else
     // Round 10c: tighten default margin on >=12 GiB GPUs (768 MiB vs 1536 MiB) to reduce GTT offload.
     uint64_t margin_mb = (avail >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 768ULL : 1024ULL;
+#endif
     if (const char* em = std::getenv("STRATA_HRX_VRAM_MARGIN_MB")) {
       int v = std::atoi(em);
-      if (v >= 256 && v <= 8192) margin_mb = (uint64_t)v;
+      if (v >= 128 && v <= 8192) margin_mb = (uint64_t)v;
     }
     const uint64_t kMargin = margin_mb * 1024ULL * 1024ULL;
     uint64_t b = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
     if (log_fp) {
-      std::fprintf(log_fp, "[VRAM] HAL observed total=%.3f GiB, avail=%.3f GiB (margin=%llu MiB) -> auto budget=%.3f GiB\n",
-                   tot / (1024.0 * 1024.0 * 1024.0), avail / (1024.0 * 1024.0 * 1024.0),
+      std::fprintf(log_fp, "[VRAM] %s observed total=%.3f GiB, avail=%.3f GiB (margin=%llu MiB) -> auto budget=%.3f GiB\n",
+                   src_tag, tot / (1024.0 * 1024.0 * 1024.0), avail / (1024.0 * 1024.0 * 1024.0),
                    (unsigned long long)margin_mb, b / (1024.0 * 1024.0 * 1024.0));
     }
     return b;
@@ -5985,7 +6125,7 @@ int main(int argc, char** argv) {
           "  --image-max-pixels <N>  Dynamic aspect-ratio max pixels for 2D-RoPE ViTs (0=fixed image_size)\n"
           "  --dump-vision-embd <f>  Dump encoded FP32 vision embeddings [n_tok, dim] to binary file\n"
           "  --version               Print version and exit\n"
-          "Env toggles: STRATA_HRX_KERNEL_DIR STRATA_HRX_LOOM_BIN_DIR STRATA_HRX_BARRIER_SCOPE=1 STRATA_HRX_BARRIER_MODE=2 STRATA_HRX_MMAP=1 STRATA_HRX_PROFILE=1 STRATA_HRX_PROFILE_T4=1\n");
+          "Env toggles: STRATA_HRX_KERNEL_DIR STRATA_HRX_LOOM_BIN_DIR STRATA_HRX_COMPLETION_SPIN_NS STRATA_HRX_VRAM_MARGIN_MB STRATA_HRX_BARRIER_SCOPE=1 STRATA_HRX_BARRIER_MODE=2 STRATA_HRX_MMAP=1 STRATA_HRX_PROFILE=1 STRATA_HRX_PROFILE_T4=1\n");
       return 0;
     } else if (a == "--version") {
       std::printf("strata_hrx_mtp " STRATA_HRX_VERSION " (HRX-Loom portable dual-target gfx1201/gfx11-generic)\n");
@@ -6098,6 +6238,7 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  device_uri = apply_amdgpu_uri_options(device_uri);
 
   // In --serve-stdio mode, redirect engine startup logs to stderr so stdout stays pure JSON-lines
   FILE* json_fp = stdout;

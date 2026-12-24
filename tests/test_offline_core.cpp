@@ -2143,6 +2143,138 @@ static void test_vision_exif_orientation_and_pct_uri() {
   std::printf("[PASS] test_vision_exif_orientation_and_pct_uri\n");
 }
 
+static void test_long_ctx_kv_split_policy() {
+  // Short context preserves v0.3.0 baseline (4 for <64 heads, 2 for >=64 heads)
+  assert(strata::dt::default_decode_kv_split(32, 4096) == 4);
+  assert(strata::dt::default_decode_kv_split(64, 4096) == 2);
+  // Mid context (8K) doubles split count to keep KV sweeps cache-hot
+  assert(strata::dt::default_decode_kv_split(32, 8192) == 8);
+  assert(strata::dt::default_decode_kv_split(64, 8192) == 4);
+  // Long context (16K/32K+) scales to 16 (8 for >=64 heads) for MALL / Infinity Cache locality
+  assert(strata::dt::default_decode_kv_split(32, 16384) == 16);
+  assert(strata::dt::default_decode_kv_split(32, 32768) == 16);
+  assert(strata::dt::default_decode_kv_split(64, 16384) == 8);
+  std::printf("[PASS] test_long_ctx_kv_split_policy\n");
+}
+
+static void test_quant_ext_q4_1_q5_0_q5_1() {
+  uint64_t rb = 0;
+  // Q4_1 (type 3): 20 bytes / 32 elems, d=0.5 (0x3800), m=-1.0 (0xBC00)
+  assert(strata::dt::dt_row_bytes(3, 32, rb) && rb == 20);
+  uint8_t b_q41[20] = {};
+  uint16_t d_half = 0x3800; // 0.5
+  uint16_t m_half = 0xBC00; // -1.0
+  std::memcpy(b_q41, &d_half, 2);
+  std::memcpy(b_q41 + 2, &m_half, 2);
+  for (int j = 0; j < 16; ++j) b_q41[4 + j] = (uint8_t)((j & 0xF) | (((15 - j) & 0xF) << 4));
+  float out[32] = {};
+  assert(strata::dt::decode_quant_row_f32(3, b_q41, sizeof(b_q41), 32, out));
+  for (int j = 0; j < 16; ++j) {
+    assert(std::fabs(out[j] - (0.5f * (float)j - 1.0f)) < 1e-5f);
+    assert(std::fabs(out[j + 16] - (0.5f * (float)(15 - j) - 1.0f)) < 1e-5f);
+  }
+
+  // Q5_0 (type 6): 22 bytes / 32 elems, d=0.5 (0x3800), qh=0xAAAA5555
+  assert(strata::dt::dt_row_bytes(6, 32, rb) && rb == 22);
+  uint8_t b_q50[22] = {};
+  uint32_t qh = 0xAAAA5555u;
+  std::memcpy(b_q50, &d_half, 2);
+  std::memcpy(b_q50 + 2, &qh, 4);
+  for (int j = 0; j < 16; ++j) b_q50[6 + j] = (uint8_t)((j & 0xF) | (((15 - j) & 0xF) << 4));
+  assert(strata::dt::decode_quant_row_f32(6, b_q50, sizeof(b_q50), 32, out));
+  for (int j = 0; j < 16; ++j) {
+    int x0 = (j | (int)(((qh >> j) & 1u) << 4)) - 16;
+    int x1 = ((15 - j) | (int)(((qh >> (j + 16)) & 1u) << 4)) - 16;
+    assert(std::fabs(out[j] - 0.5f * (float)x0) < 1e-5f);
+    assert(std::fabs(out[j + 16] - 0.5f * (float)x1) < 1e-5f);
+  }
+
+  // Q5_1 (type 7): 24 bytes / 32 elems, d=0.5 (0x3800), m=-1.0 (0xBC00), qh=0xAAAA5555
+  assert(strata::dt::dt_row_bytes(7, 32, rb) && rb == 24);
+  uint8_t b_q51[24] = {};
+  std::memcpy(b_q51, &d_half, 2);
+  std::memcpy(b_q51 + 2, &m_half, 2);
+  std::memcpy(b_q51 + 4, &qh, 4);
+  for (int j = 0; j < 16; ++j) b_q51[8 + j] = (uint8_t)((j & 0xF) | (((15 - j) & 0xF) << 4));
+  assert(strata::dt::decode_quant_row_f32(7, b_q51, sizeof(b_q51), 32, out));
+  for (int j = 0; j < 16; ++j) {
+    uint32_t x0 = (uint32_t)j | (((qh >> j) & 1u) << 4);
+    uint32_t x1 = (uint32_t)(15 - j) | (((qh >> (j + 16)) & 1u) << 4);
+    assert(std::fabs(out[j] - (0.5f * (float)x0 - 1.0f)) < 1e-5f);
+    assert(std::fabs(out[j + 16] - (0.5f * (float)x1 - 1.0f)) < 1e-5f);
+  }
+  std::printf("[PASS] test_quant_ext_q4_1_q5_0_q5_1\n");
+}
+
+static void test_q4_1_q5_0_q5_1_swar_dp4a_equivalence() {
+  // Verify carry-free SWAR high-bit scatter ((nib * 0x02040810) & 0x10101010) for all 16 nibble values
+  for (uint32_t nib = 0; nib < 16; ++nib) {
+    uint32_t swar = (nib * 0x02040810u) & 0x10101010u;
+    uint32_t ref = (((nib >> 0) & 1u) << 4) | (((nib >> 1) & 1u) << 12) |
+                   (((nib >> 2) & 1u) << 20) | (((nib >> 3) & 1u) << 28);
+    assert(swar == ref);
+  }
+  // Verify Q5_0 zero-carry SWAR subtraction ((u5 + 0x70707070) ^ 0x80808080) matches (int8_t)(u5 - 16)
+  for (uint32_t u = 0; u < 32; ++u) {
+    uint32_t u4 = u | (u << 8) | (u << 16) | (u << 24);
+    uint32_t s4 = (u4 + 0x70707070u) ^ 0x80808080u;
+    int8_t b0 = (int8_t)(s4 & 0xFFu);
+    int8_t b3 = (int8_t)((s4 >> 24) & 0xFFu);
+    assert(b0 == (int8_t)((int)u - 16) && b3 == (int8_t)((int)u - 16));
+  }
+  // Verify Q4_1 / Q5_0 / Q5_1 DP4A formula (d * qd * idot + m * qs) matches CPU dequant dot product
+  int8_t q8[32];
+  float qd = 0.0625f; // exact power of 2
+  float qs = 0.0f;
+  for (int i = 0; i < 32; ++i) {
+    q8[i] = (int8_t)((i * 7) % 25 - 12);
+    qs += qd * (float)q8[i];
+  }
+  uint16_t d_half = 0x3800; // 0.5
+  uint16_t m_half = 0xBC00; // -1.0
+  uint32_t qh = 0xCA5396F1u;
+  uint8_t b_q41[20] = {}, b_q50[22] = {}, b_q51[24] = {};
+  std::memcpy(b_q41, &d_half, 2); std::memcpy(b_q41 + 2, &m_half, 2);
+  std::memcpy(b_q50, &d_half, 2); std::memcpy(b_q50 + 2, &qh, 4);
+  std::memcpy(b_q51, &d_half, 2); std::memcpy(b_q51 + 2, &m_half, 2); std::memcpy(b_q51 + 4, &qh, 4);
+  for (int j = 0; j < 16; ++j) {
+    uint8_t byte_v = (uint8_t)(((j * 3 + 1) & 0xF) | (((j * 5 + 2) & 0xF) << 4));
+    b_q41[4 + j] = b_q50[6 + j] = b_q51[8 + j] = byte_v;
+  }
+  auto check_dp4a = [&](uint32_t type, const uint8_t* blk, size_t blen, bool has_m, bool has_qh) {
+    float w_ref[32] = {};
+    assert(strata::dt::decode_quant_row_f32(type, blk, blen, 32, w_ref));
+    float ref_dot = 0.0f;
+    for (int i = 0; i < 32; ++i) ref_dot += w_ref[i] * (qd * (float)q8[i]);
+    const uint8_t* qs_ptr = blk + (has_m ? 4 : 2) + (has_qh ? 4 : 0);
+    int32_t idot = 0;
+    for (int k = 0; k < 4; ++k) {
+      uint32_t raw = 0;
+      std::memcpy(&raw, qs_ptr + k * 4, 4);
+      uint32_t lo_u = raw & 0x0F0F0F0Fu;
+      uint32_t hi_u = (raw >> 4) & 0x0F0F0F0Fu;
+      if (has_qh) {
+        lo_u |= (((qh >> (k * 4)) & 0xFu) * 0x02040810u) & 0x10101010u;
+        hi_u |= (((qh >> (16 + k * 4)) & 0xFu) * 0x02040810u) & 0x10101010u;
+      }
+      uint32_t lo_s = (!has_m && has_qh) ? ((lo_u + 0x70707070u) ^ 0x80808080u) : lo_u;
+      uint32_t hi_s = (!has_m && has_qh) ? ((hi_u + 0x70707070u) ^ 0x80808080u) : hi_u;
+      for (int b = 0; b < 4; ++b) {
+        int8_t wl = (int8_t)((lo_s >> (b * 8)) & 0xFFu);
+        int8_t wh = (int8_t)((hi_s >> (b * 8)) & 0xFFu);
+        idot += (int32_t)wl * (int32_t)q8[k * 4 + b];
+        idot += (int32_t)wh * (int32_t)q8[16 + k * 4 + b];
+      }
+    }
+    float gpu_dot = 0.5f * qd * (float)idot + (has_m ? (-1.0f * qs) : 0.0f);
+    assert(std::fabs(gpu_dot - ref_dot) < 1e-4f);
+  };
+  check_dp4a(3, b_q41, sizeof(b_q41), true, false);
+  check_dp4a(6, b_q50, sizeof(b_q50), false, true);
+  check_dp4a(7, b_q51, sizeof(b_q51), true, true);
+  std::printf("[PASS] test_q4_1_q5_0_q5_1_swar_dp4a_equivalence\n");
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -2179,6 +2311,9 @@ int main() {
   test_vision_mmproj_bf16_q40_q4k_q6k_dequant();
   test_vision_png16_and_file_uri();
   test_vision_exif_orientation_and_pct_uri();
+  test_long_ctx_kv_split_policy();
+  test_quant_ext_q4_1_q5_0_q5_1();
+  test_q4_1_q5_0_q5_1_swar_dp4a_equivalence();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
