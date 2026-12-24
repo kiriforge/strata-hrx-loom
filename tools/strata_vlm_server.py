@@ -29,7 +29,9 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SUPPORTED_CHAT_FORMATS = ("auto", "chatml", "gemma", "mistral", "llama3", "generic")
-MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_REMOTE_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_IMAGES_PER_REQUEST = 8
+MAX_TOTAL_IMAGE_PAYLOAD_BYTES = 14 * 1024 * 1024
 
 
 def detect_chat_format(arch):
@@ -133,8 +135,12 @@ def _normalize_local_image_path(url):
 
 def resolve_image_urls(images, allow_remote_images=False, allow_local_dirs=None):
     """Resolve image URLs safely: allow data: URIs, gate http(s):// on allow_remote_images, gate local paths on allow_local_dirs."""
+    img_list = list(images or [])
+    if len(img_list) > MAX_IMAGES_PER_REQUEST:
+        raise ValueError(f"Too many images in request: {len(img_list)} exceeds limit {MAX_IMAGES_PER_REQUEST}")
     allowed_roots = [os.path.realpath(d) for d in (allow_local_dirs or []) if d]
     resolved = []
+    total_payload_bytes = 0
     for url in images or []:
         if not isinstance(url, str) or not url.strip():
             raise ValueError("Image URL must be a non-empty string")
@@ -161,13 +167,30 @@ def resolve_image_urls(images, allow_remote_images=False, allow_local_dirs=None)
             if not in_allowed:
                 raise ValueError("Local image path is outside allowed --allow-local-dir directories")
             resolved.append(real_p)
+    for item in resolved:
+        if isinstance(item, str) and item.startswith("data:"):
+            total_payload_bytes += len(item)
+            if total_payload_bytes > MAX_TOTAL_IMAGE_PAYLOAD_BYTES:
+                raise ValueError(f"Total image payload exceeds {MAX_TOTAL_IMAGE_PAYLOAD_BYTES} bytes limit")
     return resolved
+
+
+def _sanitize_user_image_markers(text):
+    for tok, repl in (
+        ("<|vision_start|><|image_pad|><|vision_end|>", "[image]"),
+        ("<|image_pad|>", "[image_pad]"),
+        ("<start_of_image>", "[start_of_image]"),
+        ("<image>", "[image]"),
+    ):
+        if tok in text:
+            text = text.replace(tok, repl)
+    return text
 
 
 def _extract_content_and_images(content, image_marker, images_out):
     """Extract text + ordered image URLs/paths from a message's string or content[] array."""
     if isinstance(content, str):
-        return content
+        return _sanitize_user_image_markers(content)
     if isinstance(content, list):
         seg = []
         for part in content:
@@ -175,7 +198,7 @@ def _extract_content_and_images(content, image_marker, images_out):
                 continue
             ptype = part.get("type", "")
             if ptype == "text":
-                seg.append(str(part.get("text", "")))
+                seg.append(_sanitize_user_image_markers(str(part.get("text", ""))))
             elif ptype in ("image_url", "image"):
                 iu = part.get("image_url", "")
                 url = iu.get("url", "") if isinstance(iu, dict) else str(iu or part.get("url", ""))
@@ -608,9 +631,17 @@ def make_handler(backend, api_key="", allow_remote_images=False, allow_local_dir
                         elif etype == "error":
                             err_chunk = {"error": {"message": ev.get("message", "backend error"), "type": "server_error"}}
                             self.wfile.write(("data: " + json.dumps(err_chunk) + "\n\n").encode("utf-8"))
+                            self.wfile.write(b"data: [DONE]\n\n")
                             self.wfile.flush()
                 except Exception as exc:
                     sys.stderr.write(f"[HTTP] stream error: {exc}\n")
+                    try:
+                        err_chunk = {"error": {"message": str(exc), "type": "server_error"}}
+                        self.wfile.write(("data: " + json.dumps(err_chunk) + "\n\n").encode("utf-8"))
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except Exception:
+                        pass
                 return
 
             tokens_text = []
@@ -753,9 +784,17 @@ def make_handler(backend, api_key="", allow_remote_images=False, allow_local_dir
                         elif etype == "error":
                             err_chunk = {"error": {"message": ev.get("message", "backend error"), "type": "server_error"}}
                             self.wfile.write(("data: " + json.dumps(err_chunk) + "\n\n").encode("utf-8"))
+                            self.wfile.write(b"data: [DONE]\n\n")
                             self.wfile.flush()
                 except Exception as exc:
                     sys.stderr.write(f"[HTTP] stream error: {exc}\n")
+                    try:
+                        err_chunk = {"error": {"message": str(exc), "type": "server_error"}}
+                        self.wfile.write(("data: " + json.dumps(err_chunk) + "\n\n").encode("utf-8"))
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except Exception:
+                        pass
                 return
 
             # Non-streaming response

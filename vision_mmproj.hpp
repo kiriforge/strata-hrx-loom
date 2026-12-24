@@ -1436,6 +1436,15 @@ inline void smart_resize_dims(uint32_t src_w, uint32_t src_h, uint32_t factor,
     h = static_cast<uint32_t>(std::floor(static_cast<double>(src_h) / (beta * factor))) * factor;
     if (w < factor) w = factor;
     if (h < factor) h = factor;
+    if (static_cast<uint64_t>(w) * h > max_pixels) {
+      if (w >= h) {
+        uint64_t max_w = (max_pixels / (static_cast<uint64_t>(h) * factor)) * factor;
+        w = static_cast<uint32_t>(std::max<uint64_t>(factor, max_w));
+      } else {
+        uint64_t max_h = (max_pixels / (static_cast<uint64_t>(w) * factor)) * factor;
+        h = static_cast<uint32_t>(std::max<uint64_t>(factor, max_h));
+      }
+    }
   } else if (min_pixels > 0 && area < min_pixels) {
     double beta = std::sqrt(static_cast<double>(min_pixels) / (static_cast<double>(src_w) * src_h));
     w = static_cast<uint32_t>(std::ceil(static_cast<double>(src_w) * beta / factor)) * factor;

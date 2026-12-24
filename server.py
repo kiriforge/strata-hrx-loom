@@ -191,8 +191,12 @@ def _normalize_message_content(content) -> str:
     if isinstance(content, list):
         parts = []
         for x in content:
-            if isinstance(x, dict) and x.get("type") == "text":
-                parts.append(x.get("text", ""))
+            if isinstance(x, dict):
+                xtype = x.get("type")
+                if xtype in ("image_url", "image"):
+                    raise RequestValidationError("Image inputs are not supported by text-only server.py; use tools/strata_vlm_server.py")
+                if xtype == "text":
+                    parts.append(x.get("text", ""))
         return "".join(parts)
     raise RequestValidationError("message.content must be a string, array, or null")
 
@@ -205,7 +209,7 @@ def _estimate_tokens(text: str) -> int:
 
 def _compute_history_key(history_pairs: list[tuple[str, str]]) -> str:
     payload = json.dumps(history_pairs, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hashlib.sha256(payload.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
 class ChatHistoryCache:
@@ -1216,6 +1220,7 @@ class EngineWorker:
         self.read_timeout: float = DEFAULT_ENGINE_READ_TIMEOUT
         self.first_token_timeout: float = max(DEFAULT_ENGINE_FIRST_TOKEN_TIMEOUT, DEFAULT_ENGINE_READ_TIMEOUT)
         self.startup_timeout: float = DEFAULT_ENGINE_STARTUP_TIMEOUT
+        self._closing: bool = False
 
         with self.lock:
             self._spawn_locked()
@@ -1312,6 +1317,8 @@ class EngineWorker:
                 break
 
     def _respawn_locked(self) -> None:
+        if self._closing:
+            raise EngineCrashedError("Engine worker is shutting down")
         self._cleanup_proc_locked()
         print("[SERVER] Engine is not running; loading/respawning...", file=sys.stderr, flush=True)
         self._spawn_locked()
@@ -1515,6 +1522,8 @@ class EngineWorker:
                 self.last_activity = time.monotonic()
 
     def close(self):
+        with self._state_lock:
+            self._closing = True
         with self.lock:
             self._quit_proc_locked()
 
@@ -1552,6 +1561,8 @@ def _convert_anthropic_to_openai(req: dict) -> tuple[list[dict], list[dict] | No
                 if not isinstance(blk, dict):
                     raise RequestValidationError(f"Invalid messages[{idx}].content block: must be object")
                 btype = blk.get("type")
+                if btype in ("image", "image_url"):
+                    raise RequestValidationError("Image inputs are not supported by text-only server.py; use tools/strata_vlm_server.py")
                 if btype == "text":
                     text_parts.append(str(blk.get("text", "")))
                 elif btype == "thinking":
@@ -1818,7 +1829,7 @@ def make_handler(
                 raise RequestValidationError(f"Invalid UTF-8 body: {e}") from e
             try:
                 data = json.loads(body)
-            except json.JSONDecodeError as e:
+            except (json.JSONDecodeError, RecursionError, ValueError) as e:
                 raise RequestValidationError(f"Invalid JSON: {e}") from e
             if not isinstance(data, dict):
                 raise RequestValidationError("JSON body must be an object")

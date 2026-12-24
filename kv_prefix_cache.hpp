@@ -11,6 +11,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace strata::cache {
 
@@ -271,12 +276,25 @@ public:
     fs::create_directories(fs::path(dir), ec);
     if (ec) return false;
 
-    char fname[96];
-    std::snprintf(fname, sizeof(fname), "kv_%016llx_%u.hrxkv",
+    uint64_t env_h = fnv64_bytes(&fp.model_name_hash, sizeof(fp.model_name_hash));
+    env_h = fnv64_bytes(&fp.arch_hash, sizeof(fp.arch_hash), env_h);
+    env_h = fnv64_bytes(&fp.kv_type, sizeof(fp.kv_type), env_h);
+    env_h = fnv64_bytes(&fp.max_seq, sizeof(fp.max_seq), env_h);
+    env_h = fnv64_bytes(&fp.layer_caps_hash, sizeof(fp.layer_caps_hash), env_h);
+    char fname[128];
+    std::snprintf(fname, sizeof(fname), "kv_%08x_%016llx_%u.hrxkv",
+                  (unsigned)(env_h & 0xFFFFFFFFu),
                   (unsigned long long)fp.tokens_hash, fp.valid_tokens);
     fs::path final_path = fs::path(dir) / fname;
+#ifdef _WIN32
+    unsigned long pid_val = (unsigned long)_getpid();
+#else
+    unsigned long pid_val = (unsigned long)getpid();
+#endif
+    char tmp_sfx[48];
+    std::snprintf(tmp_sfx, sizeof(tmp_sfx), ".%lu.tmp", pid_val);
     fs::path tmp_path = final_path;
-    tmp_path += ".tmp";
+    tmp_path += tmp_sfx;
 
     std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return false;
@@ -297,6 +315,34 @@ public:
     if (ec) {
       fs::remove(tmp_path, ec);
       return false;
+    }
+    // Enforce 4 GiB disk cache cap by evicting oldest .hrxkv entries.
+    constexpr uint64_t kMaxDiskCacheBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    {
+      struct DiskEntry { fs::path p; uint64_t sz; fs::file_time_type mt; };
+      std::vector<DiskEntry> entries;
+      uint64_t total_sz = 0;
+      std::error_code it_ec;
+      for (const auto& de : fs::directory_iterator(fs::path(dir), it_ec)) {
+        if (it_ec) break;
+        if (!de.is_regular_file(it_ec) || de.path().extension() != ".hrxkv") continue;
+        uint64_t sz = de.file_size(it_ec);
+        if (it_ec) continue;
+        auto mt = de.last_write_time(it_ec);
+        if (it_ec) continue;
+        total_sz += sz;
+        entries.push_back({de.path(), sz, mt});
+      }
+      if (total_sz > kMaxDiskCacheBytes && entries.size() > 1) {
+        std::sort(entries.begin(), entries.end(),
+                  [](const DiskEntry& a, const DiskEntry& b) { return a.mt < b.mt; });
+        for (const auto& e : entries) {
+          if (total_sz <= kMaxDiskCacheBytes) break;
+          if (e.p == final_path) continue;
+          std::error_code rm_ec;
+          if (fs::remove(e.p, rm_ec) && !rm_ec && total_sz >= e.sz) total_sz -= e.sz;
+        }
+      }
     }
     if (out_path) *out_path = final_path.string();
     return true;

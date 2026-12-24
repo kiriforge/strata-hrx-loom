@@ -1172,12 +1172,19 @@ static std::string json_escape(const std::string& s) {
     else {
       // Validate UTF-8 multibyte sequence; replace truncated/invalid bytes safely for strict JSON consumers.
       size_t len = 0;
-      if ((c & 0xE0) == 0xC0) len = 2;
-      else if ((c & 0xF0) == 0xE0) len = 3;
-      else if ((c & 0xF8) == 0xF0) len = 4;
+      if (c >= 0xC2 && c <= 0xDF) len = 2;
+      else if (c >= 0xE0 && c <= 0xEF) len = 3;
+      else if (c >= 0xF0 && c <= 0xF4) len = 4;
       bool valid = (len > 0 && i + len <= n);
       for (size_t k = 1; valid && k < len; ++k) {
         if (((unsigned char)s[i + k] & 0xC0) != 0x80) valid = false;
+      }
+      if (valid && len == 3) {
+        unsigned char c1 = (unsigned char)s[i + 1];
+        if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0)) valid = false;
+      } else if (valid && len == 4) {
+        unsigned char c1 = (unsigned char)s[i + 1];
+        if ((c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 > 0x8F)) valid = false;
       }
       if (valid) { o.append(s, i, len); i += len; }
       else { o += "\xEF\xBF\xBD"; i++; }
@@ -4991,7 +4998,14 @@ static int run_dense_transformer(GgufFile& model,
         std::error_code fsec;
         uint64_t msz = std::filesystem::file_size(std::filesystem::path(model_path), fsec);
         env_fp.model_size_bytes = fsec ? 0ULL : msz;
-        env_fp.model_name_hash = strata::cache::fnv64_str(std::filesystem::path(model_path).filename().string());
+        uint64_t name_h = strata::cache::fnv64_str(std::filesystem::path(model_path).filename().string());
+        std::error_code mtec;
+        auto mtime = std::filesystem::last_write_time(std::filesystem::path(model_path), mtec);
+        if (!mtec) {
+          auto mt_ticks = static_cast<uint64_t>(mtime.time_since_epoch().count());
+          name_h = strata::cache::fnv64_bytes(&mt_ticks, sizeof(mt_ticks), name_h);
+        }
+        env_fp.model_name_hash = name_h;
         env_fp.arch_hash = strata::cache::fnv64_str(dc.arch);
         env_fp.n_layer = dc.n_layer;
         env_fp.n_kv = dc.n_head_kv;
