@@ -5029,6 +5029,7 @@ static int run_dense_transformer(GgufFile& model,
       }
       bool too_long = false;
       while (read_line(line, too_long)) {
+        try {
         if (too_long) {
           std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"request line exceeds 16 MiB\"}\n");
           std::fflush(json_fp);
@@ -5444,6 +5445,10 @@ static int run_dense_transformer(GgufFile& model,
                      serve_pf_tokens, emitted, prefix_cached, prefix_slot, prefix_disk_hit, req_images.size(), done_vis_toks, done_vis_hits, done_vis_ms, ttft_ms, decode_ms, tps, acc_rate, df_rounds, df_suffix_hits,
                      hit_stop ? "stop" : "length", stop_reason);
         std::fflush(json_fp);
+        } catch (const std::exception& ex) {
+          std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"internal error: %s\"}\n", json_escape(ex.what()).c_str());
+          std::fflush(json_fp);
+        }
       }
     } else {
       std::vector<int32_t> pids = (!prompt_text.empty() && !has_prompt_ids)
@@ -6715,6 +6720,7 @@ int main(int argc, char** argv) {
 
     bool line_too_long = false;
     while (read_bounded_line(line, line_too_long)) {
+      try {
       if (line_too_long) {
         std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"request line exceeds 16 MiB\"}\n");
         std::fflush(json_fp);
@@ -6955,6 +6961,10 @@ int main(int argc, char** argv) {
                    pids.size(), emitted, prefix_cached, ttft_ms, decode_ms, tps, accept_rate,
                    hit_stop ? "stop" : "length", stop_reason);
       std::fflush(json_fp);
+      } catch (const std::exception& ex) {
+        std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"internal error: %s\"}\n", json_escape(ex.what()).c_str());
+        std::fflush(json_fp);
+      }
     }
     if (serve_stdio && json_fp && json_fp != stdout) {
       std::fclose(json_fp);

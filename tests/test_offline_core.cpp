@@ -2369,6 +2369,27 @@ int main() {
     assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_F32, 80));
     std::printf("[PASS] test_kv_type_head_dim_alignment\n");
   }
+  {
+    strata::vision::ImageRGB img;
+    std::string err;
+    // PPM 64-bit overflow PoC (w*h*3 wraps mod 2^64 to 3134)
+    std::string ppm_hdr = "P6 3002532750 2047909283 255\n";
+    std::vector<uint8_t> ppm_buf(ppm_hdr.begin(), ppm_hdr.end());
+    ppm_buf.resize(ppm_buf.size() + 4096, 0);
+    assert(!strata::vision::load_image_from_memory(ppm_buf.data(), ppm_buf.size(), img, err));
+    // BMP INT32_MIN height
+    std::vector<uint8_t> bmp_buf(64, 0);
+    bmp_buf[0] = 'B'; bmp_buf[1] = 'M'; bmp_buf[10] = 54; bmp_buf[18] = 4;
+    bmp_buf[25] = 0x80; /* INT32_MIN */ bmp_buf[28] = 24;
+    assert(!strata::vision::parse_bmp_bytes(bmp_buf.data(), bmp_buf.size(), img, err));
+    // JPEG 65535x65535 SOF0 bomb
+    const uint8_t jpg_bomb[] = {0xFF,0xD8, 0xFF,0xC0, 0x00,0x11, 0x08, 0xFF,0xFF, 0xFF,0xFF, 0x03,
+                                1,0x11,0, 2,0x11,0, 3,0x11,0, 0xFF,0xD9};
+    assert(!strata::vision::parse_jpeg_bytes(jpg_bomb, sizeof(jpg_bomb), img, err));
+    // UNC path rejection
+    assert(!strata::vision::load_image_file("\\\\evil-host\\share\\a.png", img, err));
+    std::printf("[PASS] test_vision_image_decoder_security_limits\n");
+  }
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

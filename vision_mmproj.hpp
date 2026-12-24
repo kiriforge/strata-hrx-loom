@@ -420,15 +420,22 @@ inline bool parse_ppm_p6_bytes(const uint8_t* data, size_t len, ImageRGB& out, s
   }
   // Skip single whitespace character after maxval
   ++pos;
-  uint32_t w = static_cast<uint32_t>(std::strtoul(sw.c_str(), nullptr, 10));
-  uint32_t h = static_cast<uint32_t>(std::strtoul(sh.c_str(), nullptr, 10));
-  uint32_t mv = static_cast<uint32_t>(std::strtoul(smax.c_str(), nullptr, 10));
-  if (w == 0 || h == 0 || mv == 0 || mv > 255) {
-    err = "Unsupported PPM dimensions or maxval";
+  constexpr uint64_t kMaxImgDim = 16384ULL;
+  constexpr uint64_t kMaxImgPixels = 64ULL * 1024ULL * 1024ULL;
+  char* ew = nullptr; char* eh = nullptr; char* em = nullptr;
+  unsigned long long wu = std::strtoull(sw.c_str(), &ew, 10);
+  unsigned long long hu = std::strtoull(sh.c_str(), &eh, 10);
+  unsigned long long mvu = std::strtoull(smax.c_str(), &em, 10);
+  if ((ew && *ew != '\0') || (eh && *eh != '\0') || (em && *em != '\0') ||
+      wu == 0 || hu == 0 || wu > kMaxImgDim || hu > kMaxImgDim ||
+      wu > (kMaxImgPixels / hu) || mvu == 0 || mvu > 255ULL) {
+    err = "Unsupported or oversized PPM dimensions/maxval";
     return false;
   }
-  size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
-  if (pos + need > len) {
+  uint32_t w = static_cast<uint32_t>(wu);
+  uint32_t h = static_cast<uint32_t>(hu);
+  size_t need = static_cast<size_t>(wu * hu * 3ULL);
+  if (need > len || pos > len - need) {
     err = "Truncated PPM pixel payload";
     return false;
   }
@@ -457,16 +464,23 @@ inline bool parse_bmp_bytes(const uint8_t* data, size_t len, ImageRGB& out, std:
   int32_t h_signed = static_cast<int32_t>(rd_u32(22));
   uint16_t bpp = rd_u16(28);
   uint32_t comp = rd_u32(30);
-  if (w <= 0 || h_signed == 0 || (bpp != 24 && bpp != 32) || (comp != 0 && comp != 3)) {
+  if (w <= 0 || h_signed == 0 || h_signed == INT32_MIN || (bpp != 24 && bpp != 32) || (comp != 0 && comp != 3)) {
     err = "Unsupported BMP format (only uncompressed 24/32-bit supported)";
     return false;
   }
   bool top_down = (h_signed < 0);
   uint32_t h = static_cast<uint32_t>(top_down ? -h_signed : h_signed);
   uint32_t uw = static_cast<uint32_t>(w);
+  constexpr uint64_t kMaxBmpDim = 16384ULL;
+  constexpr uint64_t kMaxBmpPixels = 64ULL * 1024ULL * 1024ULL;
+  if (uw > kMaxBmpDim || h > kMaxBmpDim || static_cast<uint64_t>(uw) > (kMaxBmpPixels / static_cast<uint64_t>(h))) {
+    err = "BMP image dimensions exceed safe limits (max 16384x16384, 64 MP)";
+    return false;
+  }
   size_t bpp_bytes = bpp / 8u;
   size_t row_stride = ((static_cast<size_t>(uw) * bpp_bytes) + 3u) & ~static_cast<size_t>(3u);
-  if (static_cast<size_t>(pix_off) + row_stride * static_cast<size_t>(h) > len) {
+  size_t payload_bytes = row_stride * static_cast<size_t>(h);
+  if (payload_bytes > len || static_cast<size_t>(pix_off) > len - payload_bytes) {
     err = "Truncated BMP pixel payload";
     return false;
   }
@@ -802,10 +816,12 @@ inline bool parse_png_bytes(const uint8_t* data, size_t len, ImageRGB& out, std:
     }
     pos += 12u + static_cast<size_t>(clen);
   }
+  constexpr uint64_t kMaxPngPixels = 64ULL * 1024ULL * 1024ULL;
   if (!got_ihdr || w == 0 || h == 0 || w > 16384 || h > 16384 ||
+      static_cast<uint64_t>(w) > (kMaxPngPixels / static_cast<uint64_t>(h)) ||
       (bit_depth != 8 && bit_depth != 16) || comp != 0 || flt != 0 || interlace != 0 ||
       (bit_depth == 16 && color_type == 3)) {
-    err = "Unsupported PNG header (only non-interlaced 8/16-bit PNG supported)";
+    err = "Unsupported or oversized PNG header (max 16384x16384, 64 MP, non-interlaced 8/16-bit)";
     return false;
   }
   const uint32_t cs = (bit_depth == 16) ? 2u : 1u;
@@ -1231,8 +1247,12 @@ inline bool parse_jpeg_bytes(const uint8_t* data, size_t len, ImageRGB& out, std
       height = (static_cast<uint32_t>(mdata[1]) << 8) | mdata[2];
       width = (static_cast<uint32_t>(mdata[3]) << 8) | mdata[4];
       ncomp = mdata[5];
-      if (prec != 8 || width == 0 || height == 0 || (ncomp != 1 && ncomp != 3)) {
-        err = "Unsupported JPEG precision/components (only 8-bit Grayscale or YCbCr supported)";
+      constexpr uint64_t kMaxJpegDim = 16384ULL;
+      constexpr uint64_t kMaxJpegPixels = 64ULL * 1024ULL * 1024ULL;
+      if (prec != 8 || width == 0 || height == 0 || (ncomp != 1 && ncomp != 3) ||
+          width > kMaxJpegDim || height > kMaxJpegDim ||
+          static_cast<uint64_t>(width) > (kMaxJpegPixels / static_cast<uint64_t>(height))) {
+        err = "Unsupported or oversized JPEG (max 16384x16384, 64 MP, 8-bit Grayscale/YCbCr)";
         return false;
       }
       if (dlen < static_cast<size_t>(6 + ncomp * 3)) { err = "Truncated JPEG SOF components"; return false; }
@@ -1507,6 +1527,11 @@ inline bool load_image_file(const std::string& path, ImageRGB& out, std::string&
     return load_image_from_memory(decoded.data(), decoded.size(), out, err);
   }
   const std::string norm_path = normalize_image_file_uri(path);
+  if (norm_path.size() >= 2 && ((norm_path[0] == '\\' && norm_path[1] == '\\') ||
+                                (norm_path[0] == '/' && norm_path[1] == '/'))) {
+    err = "UNC/network image paths are not allowed: " + path;
+    return false;
+  }
   FILE* fp = std::fopen(norm_path.c_str(), "rb");
   if (!fp) {
     err = "Failed to open image file: " + path;

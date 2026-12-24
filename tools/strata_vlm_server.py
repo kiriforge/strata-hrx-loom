@@ -12,9 +12,13 @@ Zero-VRAM-Steal AMD streaming ViT + host-RAM VisionEmbedCache) and exposes:
 
 import argparse
 import base64
+from collections import deque
 import hmac
+import ipaddress
 import json
 import os
+import queue
+import socket
 import subprocess
 import sys
 import threading
@@ -56,13 +60,44 @@ def default_stop_sequences(chat_format):
     return []
 
 
-def fetch_remote_image_as_data_uri(url, timeout=15, max_bytes=MAX_REMOTE_IMAGE_BYTES):
-    """Fetch an http(s):// image URL using stdlib urllib and return a base64 data URI."""
+MAX_BODY_BYTES = 16 * 1024 * 1024
+DEFAULT_READ_TIMEOUT = 120.0
+DEFAULT_STARTUP_TIMEOUT = 300.0
+
+
+def _validate_public_http_url(url):
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"Unsupported remote image scheme: {parsed.scheme}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("Remote image URL missing hostname")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Failed to resolve remote image host: {exc}") from exc
+    if not infos:
+        raise ValueError("Remote image host resolved to no addresses")
+    for _, _, _, _, sockaddr in infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or
+                ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+            raise ValueError(f"Blocked non-public remote image IP: {ip}")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_public_http_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_remote_image_as_data_uri(url, timeout=15, max_bytes=MAX_REMOTE_IMAGE_BYTES):
+    """Fetch an http(s):// image URL using stdlib urllib with SSRF IP validation and return a base64 data URI."""
+    _validate_public_http_url(url)
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
     req = urllib.request.Request(url, headers={"User-Agent": "Strata-HRX-Loom/0.3"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with opener.open(req, timeout=timeout) as resp:
         data = resp.read(max_bytes + 1)
         if len(data) > max_bytes:
             raise ValueError(f"Remote image exceeds {max_bytes} bytes limit")
@@ -80,17 +115,51 @@ def fetch_remote_image_as_data_uri(url, timeout=15, max_bytes=MAX_REMOTE_IMAGE_B
     return f"data:{ctype};base64,{b64}"
 
 
-def resolve_image_urls(images, allow_remote_images=False):
-    """Resolve remote http(s):// image URLs to data URIs if enabled; leave local paths/file:///data: untouched."""
+def _normalize_local_image_path(url):
+    s = url.strip()
+    if s.lower().startswith("file://"):
+        parsed = urllib.parse.urlsplit(s)
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            raise ValueError("UNC/remote file:// image paths are not allowed")
+        p = urllib.parse.unquote(parsed.path)
+        if len(p) >= 3 and p[0] == "/" and p[2] == ":":
+            p = p[1:]
+        s = p
+    if s.startswith("\\\\") or s.startswith("//"):
+        raise ValueError("UNC/network image paths are not allowed")
+    return os.path.realpath(s)
+
+
+def resolve_image_urls(images, allow_remote_images=False, allow_local_dirs=None):
+    """Resolve image URLs safely: allow data: URIs, gate http(s):// on allow_remote_images, gate local paths on allow_local_dirs."""
+    allowed_roots = [os.path.realpath(d) for d in (allow_local_dirs or []) if d]
     resolved = []
     for url in images or []:
-        low = url.strip().lower()
-        if low.startswith("http://") or low.startswith("https://"):
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("Image URL must be a non-empty string")
+        s = url.strip()
+        low = s.lower()
+        if low.startswith("data:"):
+            resolved.append(s)
+        elif low.startswith("http://") or low.startswith("https://"):
             if not allow_remote_images:
                 raise ValueError("Remote http(s) image_url disabled (start server with --allow-remote-images)")
-            resolved.append(fetch_remote_image_as_data_uri(url))
+            resolved.append(fetch_remote_image_as_data_uri(s))
         else:
-            resolved.append(url)
+            real_p = _normalize_local_image_path(s)
+            if not allowed_roots:
+                raise ValueError("Local image file paths are disabled over HTTP (use data: URI or --allow-local-dir)")
+            in_allowed = False
+            for root in allowed_roots:
+                try:
+                    if os.path.commonpath([root, real_p]) == root:
+                        in_allowed = True
+                        break
+                except ValueError:
+                    continue
+            if not in_allowed:
+                raise ValueError("Local image path is outside allowed --allow-local-dir directories")
+            resolved.append(real_p)
     return resolved
 
 
@@ -206,11 +275,36 @@ def flatten_openai_messages(messages, chat_format="generic"):
 class StrataStdioBackend:
     """Thread-safe controller for a resident `strata_hrx_mtp --serve-stdio` subprocess."""
 
-    def __init__(self, cmd, model_id="strata-hrx-loom", chat_format="auto"):
+    def __init__(self, cmd, model_id="strata-hrx-loom", chat_format="auto", read_timeout=DEFAULT_READ_TIMEOUT):
         self.cmd = list(cmd)
         self.model_id = model_id
+        self._chat_format_arg = chat_format
+        self.read_timeout = float(read_timeout)
         self.lock = threading.Lock()
-        self.proc = subprocess.Popen(
+        self.proc = None
+        self._stdout_q = queue.Queue()
+        self._stderr_tail = deque(maxlen=64)
+        self.ready_info = {}
+        self.chat_format = "generic"
+        with self.lock:
+            self._spawn_locked()
+
+    def _cleanup_proc_locked(self):
+        proc = self.proc
+        self.proc = None
+        self._stdout_q = queue.Queue()
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            except Exception:
+                pass
+
+    def _spawn_locked(self):
+        self._cleanup_proc_locked()
+        self._stderr_tail.clear()
+        proc = subprocess.Popen(
             self.cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -220,20 +314,54 @@ class StrataStdioBackend:
             errors="replace",
             bufsize=1,
         )
-        self.ready_info = self._wait_ready()
-        arch = self.ready_info.get("arch", "")
-        self.chat_format = detect_chat_format(arch) if chat_format == "auto" else chat_format
+        self.proc = proc
+        q = queue.Queue()
+        self._stdout_q = q
+        tail = self._stderr_tail
 
-    def _read_event(self):
+        def _drain_stderr():
+            try:
+                for ln in proc.stderr:
+                    tail.append(ln)
+            except Exception:
+                pass
+
+        def _read_stdout():
+            try:
+                while True:
+                    ln = proc.stdout.readline()
+                    q.put(ln)
+                    if not ln:
+                        break
+            except Exception as exc:
+                q.put(exc)
+
+        threading.Thread(target=_drain_stderr, daemon=True).start()
+        threading.Thread(target=_read_stdout, daemon=True).start()
+        self.ready_info = self._wait_ready_locked()
+        arch = self.ready_info.get("arch", "")
+        self.chat_format = detect_chat_format(arch) if self._chat_format_arg == "auto" else self._chat_format_arg
+
+    def _ensure_alive_locked(self):
+        if self.proc is None or self.proc.poll() is not None:
+            self._spawn_locked()
+
+    def _read_event_locked(self, timeout=None):
+        t = self.read_timeout if timeout is None else float(timeout)
         while True:
-            line = self.proc.stdout.readline()
+            try:
+                item = self._stdout_q.get(timeout=t)
+            except queue.Empty as exc:
+                self._cleanup_proc_locked()
+                raise RuntimeError(f"strata_hrx_mtp timed out after {t:.1f}s") from exc
+            if isinstance(item, Exception):
+                self._cleanup_proc_locked()
+                raise RuntimeError(f"strata_hrx_mtp stdout error: {item}") from item
+            line = item
             if not line:
-                rc = self.proc.poll()
-                err_tail = ""
-                try:
-                    err_tail = self.proc.stderr.read()[-800:] if self.proc.stderr else ""
-                except Exception:
-                    pass
+                rc = self.proc.poll() if self.proc else None
+                err_tail = "".join(self._stderr_tail)[-800:]
+                self._cleanup_proc_locked()
                 raise RuntimeError(f"strata_hrx_mtp exited unexpectedly (rc={rc}): {err_tail}")
             line = line.strip()
             if not line.startswith("{"):
@@ -243,40 +371,62 @@ class StrataStdioBackend:
             except Exception:
                 continue
 
-    def _wait_ready(self):
+    def _wait_ready_locked(self):
         while True:
-            ev = self._read_event()
+            ev = self._read_event_locked(timeout=DEFAULT_STARTUP_TIMEOUT)
             if ev.get("event") == "ready":
                 return ev
             if ev.get("event") == "error":
+                self._cleanup_proc_locked()
                 raise RuntimeError(f"Backend startup error: {ev.get('message')}")
 
     def health(self):
         with self.lock:
+            self._ensure_alive_locked()
             self.proc.stdin.write(json.dumps({"cmd": "health"}) + "\n")
             self.proc.stdin.flush()
-            return self._read_event()
+            return self._read_event_locked(timeout=15.0)
 
     def generate_stream(self, req_payload):
-        """Yields (event_dict) from backend until 'done' or 'error'."""
+        """Yields (event_dict) from backend until 'done' or 'error', draining on early close."""
         with self.lock:
-            self.proc.stdin.write(json.dumps(req_payload) + "\n")
-            self.proc.stdin.flush()
-            while True:
-                ev = self._read_event()
-                yield ev
-                if ev.get("event") in ("done", "error"):
-                    break
+            self._ensure_alive_locked()
+            try:
+                self.proc.stdin.write(json.dumps(req_payload, ensure_ascii=False) + "\n")
+                self.proc.stdin.flush()
+            except Exception as exc:
+                self._cleanup_proc_locked()
+                raise RuntimeError(f"strata_hrx_mtp stdin write failed: {exc}") from exc
+            finished = False
+            try:
+                while True:
+                    ev = self._read_event_locked()
+                    if ev.get("event") in ("done", "error"):
+                        finished = True
+                    yield ev
+                    if finished:
+                        break
+            finally:
+                # Keep stdio framing synchronized if consumer disconnected mid-stream.
+                while not finished and self.proc is not None and self.proc.poll() is None:
+                    try:
+                        ev = self._read_event_locked(timeout=15.0)
+                        if ev.get("event") in ("done", "error"):
+                            finished = True
+                    except Exception:
+                        self._cleanup_proc_locked()
+                        break
 
     def close(self):
         with self.lock:
-            if self.proc.poll() is None:
+            if self.proc is not None and self.proc.poll() is None:
                 try:
                     self.proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
                     self.proc.stdin.flush()
                     self.proc.wait(timeout=5)
                 except Exception:
-                    self.proc.terminate()
+                    pass
+            self._cleanup_proc_locked()
 
 
 def _model_descriptor(backend):
@@ -290,17 +440,19 @@ def _model_descriptor(backend):
     }
 
 
-def make_handler(backend, api_key="", allow_remote_images=False):
+def make_handler(backend, api_key="", allow_remote_images=False, allow_local_dirs=None, cors_origin=""):
     class OpenAIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 60.0
 
         def log_message(self, fmt, *args):
             sys.stderr.write("[HTTP] " + (fmt % args) + "\n")
 
         def _send_cors(self):
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            if cors_origin:
+                self.send_header("Access-Control-Allow-Origin", cors_origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
         def _send_json(self, code, obj):
             body = json.dumps(obj).encode("utf-8")
@@ -489,10 +641,19 @@ def make_handler(backend, api_key="", allow_remote_images=False):
             if path not in ("/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions"):
                 self._send_error_json(404, f"Unknown path: {self.path}")
                 return
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype and ctype != "application/json":
+                self._send_error_json(415, f"Unsupported Content-Type: {ctype} (expected application/json)")
+                return
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
+                if clen < 0 or clen > MAX_BODY_BYTES:
+                    self._send_error_json(413, f"Request body exceeds {MAX_BODY_BYTES} bytes limit")
+                    return
                 raw = self.rfile.read(clen) if clen > 0 else b"{}"
                 body = json.loads(raw.decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("JSON body must be an object")
             except Exception as exc:
                 self._send_error_json(400, f"Invalid JSON: {exc}")
                 return
@@ -508,12 +669,16 @@ def make_handler(backend, api_key="", allow_remote_images=False):
                 prompt = str(body["prompt"])
                 raw_images = list(body.get("images", []))
             try:
-                images = resolve_image_urls(raw_images, allow_remote_images=allow_remote_images)
+                images = resolve_image_urls(raw_images, allow_remote_images=allow_remote_images, allow_local_dirs=allow_local_dirs)
             except Exception as exc:
                 self._send_error_json(400, f"Image fetch error: {exc}")
                 return
 
-            req = self._build_gen_req(body, prompt, images, default_stops=default_stop_sequences(req_chat_fmt))
+            try:
+                req = self._build_gen_req(body, prompt, images, default_stops=default_stop_sequences(req_chat_fmt))
+            except (TypeError, ValueError) as exc:
+                self._send_error_json(400, f"Invalid generation parameters: {exc}")
+                return
             req_id = "chatcmpl-" + uuid.uuid4().hex[:12]
             created = int(time.time())
             model_name = str(body.get("model", backend.model_id))
@@ -624,8 +789,8 @@ def make_handler(backend, api_key="", allow_remote_images=False):
     return OpenAIHandler
 
 
-def build_server(backend, host="127.0.0.1", port=8080, api_key="", allow_remote_images=False):
-    return ThreadingHTTPServer((host, port), make_handler(backend, api_key=api_key, allow_remote_images=allow_remote_images))
+def build_server(backend, host="127.0.0.1", port=8080, api_key="", allow_remote_images=False, allow_local_dirs=None, cors_origin=""):
+    return ThreadingHTTPServer((host, port), make_handler(backend, api_key=api_key, allow_remote_images=allow_remote_images, allow_local_dirs=allow_local_dirs, cors_origin=cors_origin))
 
 
 def main():
@@ -634,7 +799,7 @@ def main():
     ap.add_argument("--model", required=True, help="Path to LLM GGUF model")
     ap.add_argument("--mmproj", default="", help="Optional multimodal mmproj GGUF path")
     ap.add_argument("--image-max-pixels", type=int, default=0, help="Dynamic aspect-ratio max pixels (0=fixed)")
-    ap.add_argument("--kv-type", default="f16", help="KV cache type (f16 or fp8)")
+    ap.add_argument("--kv-type", default="f16", help="KV cache type (f32|f16|q8_0|q4_0)")
     ap.add_argument("--prefill-chunk", type=int, default=256, help="Prefill chunk size")
     ap.add_argument("--device", default="", help="Optional HAL device URI")
     ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
@@ -644,7 +809,11 @@ def main():
                     help="Chat template format (auto detects from GGUF arch)")
     ap.add_argument("--api-key", default="", help="Optional Bearer API key required for /v1/* endpoints")
     ap.add_argument("--allow-remote-images", action="store_true",
-                    help="Allow fetching http(s):// image_url entries into data URIs")
+                    help="Allow fetching http(s):// image_url entries into data URIs (public IPs only)")
+    ap.add_argument("--allow-local-dir", action="append", default=[],
+                    help="Explicitly allow reading local image paths under this directory (repeatable)")
+    ap.add_argument("--cors-origin", default="",
+                    help="Optional Access-Control-Allow-Origin header value (disabled by default)")
     args = ap.parse_args()
 
     cmd = [
@@ -664,7 +833,8 @@ def main():
     model_id = args.model_id or os.path.splitext(os.path.basename(args.model))[0]
     backend = StrataStdioBackend(cmd, model_id=model_id, chat_format=args.chat_format)
     srv = build_server(backend, host=args.host, port=args.port,
-                       api_key=args.api_key, allow_remote_images=args.allow_remote_images)
+                       api_key=args.api_key, allow_remote_images=args.allow_remote_images,
+                       allow_local_dirs=args.allow_local_dir, cors_origin=args.cors_origin)
     actual_port = srv.server_address[1]
     print(f"[STRATA-HTTP] Ready on http://{args.host}:{actual_port}/v1 (model={model_id}, chat_format={backend.chat_format}, auth={'on' if args.api_key else 'off'}, remote_img={'on' if args.allow_remote_images else 'off'})", flush=True)
     try:
