@@ -175,7 +175,7 @@ class SpeculativeGate {
     res.commit_ms = (c_gpu_ms > 0.0) ? c_gpu_ms : tc_wall;
 
     // 5. Optional exact drafter KV sync on full acceptance
-    if (cfg_.exact_kv_sync && res.n_acc == T && hooks_.on_full_accept) {
+    if (K > 0 && cfg_.exact_kv_sync && res.n_acc == T && hooks_.on_full_accept) {
       hooks_.on_full_accept(res.drafts[K - 1], cur_pos + K);
     }
 

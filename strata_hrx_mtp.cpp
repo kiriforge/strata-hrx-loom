@@ -9,6 +9,7 @@
 #include "vision_mmproj.hpp"
 #include "dflash_drafter.hpp"
 #include "suffix_drafter.hpp"
+#include "stream_text_filter.hpp"
 #include "repack_r4.hpp"
 #include "ggml_quant_tables_all.h"
 
@@ -4784,13 +4785,16 @@ static int run_dense_transformer(GgufFile& model,
                model.tok_pre.empty() ? "default" : model.tok_pre.c_str());
 
   int rc = 0;
+  struct HalRuntimeGuard {
+    hrx_hal_runtime_t* rt = nullptr;
+    ~HalRuntimeGuard() { if (rt) hrx_hal_runtime_destroy(rt); }
+  } rt_guard{rt};
   {
     strata::dt::DenseTransformerEngine eng;
     if (!kv_type_str.empty()) {
       strata::dt::KvType kvt = strata::dt::KV_F32;
       if (!strata::dt::parse_kv_type(kv_type_str, kvt)) {
         std::fprintf(stderr, "FATAL [DT] invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0)\n", kv_type_str.c_str());
-        hrx_hal_runtime_destroy(rt);
         return 1;
       }
       eng.kv_type = kvt;
@@ -4799,7 +4803,6 @@ static int run_dense_transformer(GgufFile& model,
       strata::dt::KvOffloadMode kvm = strata::dt::KV_OFFLOAD_AUTO;
       if (!strata::dt::parse_kv_offload_mode(kv_offload_str, kvm)) {
         std::fprintf(stderr, "FATAL [DT] invalid --kv-offload '%s' (expected auto|vram|gtt)\n", kv_offload_str.c_str());
-        hrx_hal_runtime_destroy(rt);
         return 1;
       }
       eng.kv_offload_mode = kvm;
@@ -4814,7 +4817,6 @@ static int run_dense_transformer(GgufFile& model,
     } catch (const std::exception& ex) {
       std::fprintf(stderr, "FATAL [DT] exception during eng.init (arch=%s, budget=%.3f GiB): %s\n",
                    dc.arch.c_str(), budget_bytes / (1024.0 * 1024.0 * 1024.0), ex.what());
-      hrx_hal_runtime_destroy(rt);
       return 1;
     }
     int dt_offloaded = (int)(eng.n_layers_gtt + eng.n_layers_staging);
@@ -4840,7 +4842,6 @@ static int run_dense_transformer(GgufFile& model,
       std::fprintf(stderr,
                    "FATAL [DT] --kv-type f32 with DP4A (non-WMMA) prefill does not support SWA ring buffer. "
                    "Use --kv-type f16 (default) or --kv-type q8_0 or --prefill-wmma on.\n");
-      hrx_hal_runtime_destroy(rt);
       return 1;
     }
     eng.profile_pf = profile_pf;
@@ -4870,7 +4871,6 @@ static int run_dense_transformer(GgufFile& model,
                        cap_buf);
         }
         if (!drafter->load(rt, kernel_dir, dflash_path, dc, eng.kv_type, dflash_block, (uint64_t)dc.max_seq, log_fp, df_vram_cap)) {
-          hrx_hal_runtime_destroy(rt);
           return 1;
         }
         eng.enable_dflash_hooks(drafter->cfg.target_layers, (int)drafter->cfg.block_size, log_fp);
@@ -5141,17 +5141,25 @@ static int run_dense_transformer(GgufFile& model,
           // Only overwrite resident GPU KV if a RAM/disk slot provides a strictly longer LCP.
           const size_t min_needed = std::max(kMinLcpTokens, gpu_lcp + 1);
           const auto* hit = kv_cache.find_longest_common_prefix(pids, slot_idx, lcp_len, disk_hit, min_needed);
-          if (hit && eng.import_kv_prefix_partial(hit->kv_blob,
-                                                  (uint32_t)hit->token_ids.size(),
-                                                  (uint32_t)lcp_len)) {
-            cache_tokens.assign(hit->token_ids.begin(), hit->token_ids.begin() + (std::ptrdiff_t)lcp_len);
-            cache_text = (lcp_len == hit->token_ids.size()) ? hit->raw_text : std::string();
-            cache_valid = true;
-            cache_hit = true;
-            prefix_cached = lcp_len;
-            prefix_slot = slot_idx;
-            active_gpu_slot = slot_idx;
-            prefix_disk_hit = disk_hit ? 1 : 0;
+          if (hit) {
+            if (eng.import_kv_prefix_partial(hit->kv_blob,
+                                             (uint32_t)hit->token_ids.size(),
+                                             (uint32_t)lcp_len)) {
+              cache_tokens.assign(hit->token_ids.begin(), hit->token_ids.begin() + (std::ptrdiff_t)lcp_len);
+              cache_text = (lcp_len == hit->token_ids.size()) ? hit->raw_text : std::string();
+              cache_valid = true;
+              cache_hit = true;
+              prefix_cached = lcp_len;
+              prefix_slot = slot_idx;
+              active_gpu_slot = slot_idx;
+              prefix_disk_hit = disk_hit ? 1 : 0;
+            } else {
+              // Partial H2D write may have dirtied early layers; never fall back to resident GPU KV.
+              gpu_lcp = 0;
+              cache_valid = false;
+              active_gpu_slot = -1;
+              eng.reset_states();
+            }
           }
         }
         if (!cache_hit && gpu_lcp >= kMinLcpTokens) {
@@ -5291,21 +5299,34 @@ static int run_dense_transformer(GgufFile& model,
         if (use_df_suffix) {
           df_suffix.reset(cache_tokens, next_tok);
         }
+        strata::stream::StreamTextFilter stream_filter(stops);
+        auto flush_stream_tail = [&]() {
+          std::string tail = stream_filter.flush();
+          if (!tail.empty()) {
+            std::fprintf(json_fp, "{\"event\":\"token\",\"id\":-1,\"text\":\"%s\"}\n",
+                         json_escape(tail).c_str());
+            std::fflush(json_fp);
+          }
+        };
         auto emit_one = [&](int32_t tok) -> bool {
           if (model.is_stop_token(tok)) { hit_stop = true; return false; }
           std::string piece = decode_piece(tok);
           accum += piece;
-          for (const auto& st : stops) {
-            if (!st.empty() && accum.size() >= st.size() &&
-                accum.compare(accum.size() - st.size(), st.size(), st) == 0) {
-              hit_stop = true; hit_custom_stop = true; return false;
+          std::string safe_out;
+          if (!stream_filter.push(piece, safe_out)) {
+            if (!safe_out.empty()) {
+              std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
+                           tok, json_escape(safe_out).c_str());
+              std::fflush(json_fp);
             }
+            hit_stop = true; hit_custom_stop = true; return false;
           }
           emitted++;
-          cache_text += piece;
-          std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
-                       tok, json_escape(piece).c_str());
-          std::fflush(json_fp);
+          if (!safe_out.empty()) {
+            std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
+                         tok, json_escape(safe_out).c_str());
+            std::fflush(json_fp);
+          }
           return true;
         };
         if (use_df_req) {
@@ -5322,6 +5343,7 @@ static int run_dense_transformer(GgufFile& model,
               int32_t fed = ct;
               ct = eng.forward_token(fed, cp++, nullptr);
               cache_tokens.push_back(fed);
+              cache_text += decode_piece(fed);
               break;
             }
             strata::dflash::SuffixProposal sprop;
@@ -5380,12 +5402,14 @@ static int run_dense_transformer(GgufFile& model,
               else df_suffix.tick_dflash_round();
             }
             cache_tokens.push_back(ct);
+            cache_text += decode_piece(ct);
             int emitted_drafts = 0;
             bool stopped_mid = false;
             for (int i = 0; i < n_acc; ++i) {
               int32_t dt = acc_toks[(size_t)i];
               if (!emit_one(dt)) { stopped_mid = true; break; }
               cache_tokens.push_back(dt);
+              cache_text += decode_piece(dt);
               emitted_drafts++;
               if (emitted >= avail_max) { stopped_mid = true; break; }
             }
@@ -5405,17 +5429,21 @@ static int run_dense_transformer(GgufFile& model,
             if (model.is_stop_token(ct)) { hit_stop = true; break; }
             std::string piece = decode_piece(ct);
             accum += piece;
-            for (const auto& st : stops) {
-              if (!st.empty() && accum.size() >= st.size() &&
-                  accum.compare(accum.size() - st.size(), st.size(), st) == 0) {
-                hit_stop = true; hit_custom_stop = true; break;
+            std::string safe_out;
+            if (!stream_filter.push(piece, safe_out)) {
+              if (!safe_out.empty()) {
+                std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
+                             ct, json_escape(safe_out).c_str());
+                std::fflush(json_fp);
               }
+              hit_stop = true; hit_custom_stop = true; break;
             }
-            if (hit_stop) break;
             emitted++;
-            std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
-                         ct, json_escape(piece).c_str());
-            std::fflush(json_fp);
+            if (!safe_out.empty()) {
+              std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
+                           ct, json_escape(safe_out).c_str());
+              std::fflush(json_fp);
+            }
             if (s + 1 == avail_max) break;
             int32_t fed = ct;
             ct = eng.forward_token(fed, cp++, nullptr);
@@ -5425,6 +5453,7 @@ static int run_dense_transformer(GgufFile& model,
           }
           if (dflash_active) cache_valid = false; // keep DFlash KV strictly synced
         }
+        flush_stream_tail();
         cache_valid = cache_valid && !hit_custom_stop && ((int)cache_tokens.size() < dc.max_seq - 8);
         if (!cache_valid) {
           cache_text.clear();
@@ -5446,6 +5475,11 @@ static int run_dense_transformer(GgufFile& model,
                      hit_stop ? "stop" : "length", stop_reason);
         std::fflush(json_fp);
         } catch (const std::exception& ex) {
+          cache_valid = false;
+          cache_tokens.clear();
+          cache_text.clear();
+          active_gpu_slot = -1;
+          eng.reset_states();
           std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"internal error: %s\"}\n", json_escape(ex.what()).c_str());
           std::fflush(json_fp);
         }
@@ -5538,7 +5572,6 @@ static int run_dense_transformer(GgufFile& model,
           } catch (const std::exception& ex) {
             std::fprintf(stderr, "FATAL [DT] exception at stage=%s (chunk=%d, vram_layers=%d, gtt_layers=%d, stg_layers=%d, jit=%d): %s\n",
                          dt_stage, eng.prefill_chunk, eng.n_layers_vram, eng.n_layers_gtt, eng.n_layers_staging, eng.jit_count, ex.what());
-            hrx_hal_runtime_destroy(rt);
             return 1;
           }
         } else if (!mmproj_path.empty() && !image_paths.empty()) {
@@ -5546,7 +5579,6 @@ static int run_dense_transformer(GgufFile& model,
           std::string verr;
           if (!vis.load_metadata(mmproj_path, verr)) {
             std::fprintf(stderr, "FATAL [VISION] %s\n", verr.c_str());
-            hrx_hal_runtime_destroy(rt);
             return 1;
           }
           std::vector<float> vis_embeds;
@@ -5555,13 +5587,11 @@ static int run_dense_transformer(GgufFile& model,
           double vis_gpu_us = 0.0;
           double tv0 = now_ms();
           if (!vis.encode_images_streaming(rt, kernel_dir, image_paths, vis_embeds, vis_n_tok, vis_dim, &vis_gpu_us, log_fp, nullptr, nullptr, &per_img_toks, image_max_pixels)) {
-            hrx_hal_runtime_destroy(rt);
             return 1;
           }
           double vis_ms = now_ms() - tv0;
           if (vis_dim != dc.n_embd) {
             std::fprintf(stderr, "FATAL [VISION] projector dim %u != LLM n_embd %u\n", vis_dim, dc.n_embd);
-            hrx_hal_runtime_destroy(rt);
             return 1;
           }
           std::printf("[VISION] encoded %zu image(s) -> %u image tokens x %u dim (%.2f ms wall, %.2f ms GPU, 0 B VRAM retained)\n",
@@ -5949,7 +5979,6 @@ static int run_dense_transformer(GgufFile& model,
       }
     }
   }
-  hrx_hal_runtime_destroy(rt);
   return rc;
 }
 
@@ -6867,6 +6896,7 @@ int main(int argc, char** argv) {
         return tok == model.tok_eos || (model.tok_im_end >= 0 && tok == model.tok_im_end);
       };
 
+      strata::stream::StreamTextFilter stream_filter(stops);
       auto emit_piece = [&](int32_t tok) -> bool {
         if (is_stop_tok(tok)) {
           hit_stop = true;
@@ -6875,18 +6905,23 @@ int main(int argc, char** argv) {
         std::string piece = (tok >= 0 && (size_t)tok < model.vocab.size())
                                 ? decode_gpt2_token(model.vocab[tok]) : "";
         accum += piece;
-        for (const auto& st : stops) {
-          if (!st.empty() && accum.size() >= st.size() &&
-              accum.compare(accum.size() - st.size(), st.size(), st) == 0) {
-            hit_stop = true;
-            hit_custom_stop = true;
-            return true;
+        std::string safe_out;
+        if (!stream_filter.push(piece, safe_out)) {
+          if (!safe_out.empty()) {
+            std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
+                         tok, json_escape(safe_out).c_str());
+            std::fflush(json_fp);
           }
+          hit_stop = true;
+          hit_custom_stop = true;
+          return true;
         }
         emitted++;
-        std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
-                     tok, json_escape(piece).c_str());
-        std::fflush(json_fp);
+        if (!safe_out.empty()) {
+          std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
+                       tok, json_escape(safe_out).c_str());
+          std::fflush(json_fp);
+        }
         return false;
       };
 
@@ -6945,6 +6980,14 @@ int main(int argc, char** argv) {
           if (req_temp > 0.0f) {
             ct = eng.sample_from_last_logits(vocab_size, req_temp, req_top_p, req_top_k, req_rng);
           }
+        }
+      }
+      {
+        std::string tail = stream_filter.flush();
+        if (!tail.empty()) {
+          std::fprintf(json_fp, "{\"event\":\"token\",\"id\":-1,\"text\":\"%s\"}\n",
+                       json_escape(tail).c_str());
+          std::fflush(json_fp);
         }
       }
       cache_prev[0] = rprev[0];

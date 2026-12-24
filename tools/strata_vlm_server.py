@@ -642,8 +642,8 @@ def make_handler(backend, api_key="", allow_remote_images=False, allow_local_dir
                 self._send_error_json(404, f"Unknown path: {self.path}")
                 return
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if ctype and ctype != "application/json":
-                self._send_error_json(415, f"Unsupported Content-Type: {ctype} (expected application/json)")
+            if ctype != "application/json":
+                self._send_error_json(415, f"Unsupported or missing Content-Type: {ctype or '(none)'} (expected application/json)")
                 return
             try:
                 clen = int(self.headers.get("Content-Length", "0"))

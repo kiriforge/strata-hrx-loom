@@ -892,6 +892,10 @@ struct DFlashDrafter {
       std::fprintf(stderr, "FATAL [DFLASH] --kv-type q4_0 is not supported with --dflash (use f32|f16|q8_0)\n");
       return false;
     }
+    if (target_cfg.ple_dim > 0) {
+      std::fprintf(stderr, "FATAL [DFLASH] Per-Layer Embeddings (PLE, ple_dim=%u) are not supported with --dflash\n", target_cfg.ple_dim);
+      return false;
+    }
     rt = runtime;
     kernel_dir = kdir;
     kv_type = kvt;
@@ -912,6 +916,10 @@ struct DFlashDrafter {
     // Validate compatibility with target model
     if (cfg.n_embd != target_cfg.n_embd) {
       std::fprintf(stderr, "FATAL [DFLASH] n_embd mismatch (draft=%u, target=%u)\n", cfg.n_embd, target_cfg.n_embd);
+      return false;
+    }
+    if (cfg.vocab_size > 0 && target_cfg.vocab_size > 0 && cfg.vocab_size != target_cfg.vocab_size) {
+      std::fprintf(stderr, "FATAL [DFLASH] vocab_size mismatch (draft=%u, target=%u)\n", cfg.vocab_size, target_cfg.vocab_size);
       return false;
     }
     for (int32_t tl : cfg.target_layers) {
@@ -1396,8 +1404,9 @@ struct DFlashDrafter {
     max_seq_cap = target_eng.cfg.max_seq;
     // Build NeoX RoPE table with DFlash's freq_base (500000.0)
     uint32_t hd2 = cfg.head_dim / 2;
-    std::vector<float> cs((size_t)max_seq_cap * hd2 * 2);
-    for (int pos = 0; pos < max_seq_cap; ++pos) {
+    const int rope_rows = max_seq_cap + (int)cfg.block_size;
+    std::vector<float> cs((size_t)rope_rows * hd2 * 2);
+    for (int pos = 0; pos < rope_rows; ++pos) {
       for (uint32_t i = 0; i < hd2; ++i) {
         double freq = std::pow((double)cfg.rope_freq_base, -2.0 * (double)i / (double)cfg.head_dim);
         double ang = (double)pos * freq;

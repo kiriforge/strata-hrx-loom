@@ -2377,6 +2377,10 @@ struct DenseTransformerEngine {
         std::fprintf(stderr, "FATAL [DT] kv_type=%s requires head_dim multiple of 32 (layer %u head_dim=%u)\n", kv_type_name(kv_type), l, l_hd);
         std::exit(1);
       }
+      if (kv_type != KV_F32 && l_hd > 256 && hrx_hal_runtime_is_gfx12(rt) != 0) {
+        std::fprintf(stderr, "FATAL [DT] kv_type=%s on Wave32 currently supports head_dim<=256 (layer %u head_dim=%u; use --kv-type f32)\n", kv_type_name(kv_type), l, l_hd);
+        std::exit(1);
+      }
       size_t rb = kv_row_bytes(kv_type, l_kvdim);
       if (rb == 0) {
         std::fprintf(stderr, "FATAL [DT] invalid kv_type=%s for layer %u kv_dim=%u\n", kv_type_name(kv_type), l, l_kvdim);
@@ -2856,6 +2860,7 @@ struct DenseTransformerEngine {
       }
       uint64_t rpb = (uint64_t)nblk * rp_bs;
       uint64_t origb = (uint64_t)nblk * orig_bs;
+      if (origb == 0 || origb != td.nbytes) return false;
       out = {&lw, bit, &td, slot, nblk, origb, rpb, rpb - origb};
       return true;
     };
@@ -3062,7 +3067,33 @@ struct DenseTransformerEngine {
   }
 
   uint64_t compute_layer_caps_hash() const noexcept {
-    return strata::cache::fnv64_int_vec(layer_kv_cap);
+    uint64_t h = strata::cache::fnv64_int_vec(layer_kv_cap);
+    auto mix_u64 = [&](uint64_t v) noexcept {
+      h ^= v; h *= 1099511628211ULL;
+    };
+    auto f32_bits = [](float f) noexcept -> uint32_t {
+      uint32_t u = 0; std::memcpy(&u, &f, sizeof(u)); return u;
+    };
+    mix_u64(2ULL); // fingerprint config-hash generation v2
+    mix_u64((uint64_t)cfg.n_embd);
+    mix_u64((uint64_t)cfg.n_ff);
+    mix_u64((uint64_t)cfg.n_head);
+    mix_u64((uint64_t)cfg.vocab_size);
+    mix_u64((uint64_t)cfg.head_dim_swa);
+    mix_u64((uint64_t)cfg.shared_kv_layers);
+    mix_u64((uint64_t)cfg.rope_dim_count);
+    mix_u64((uint64_t)cfg.rope_dim_count_swa);
+    mix_u64((uint64_t)f32_bits(cfg.rope_freq_base));
+    mix_u64((uint64_t)f32_bits(cfg.rope_freq_base_swa));
+    mix_u64((uint64_t)f32_bits(cfg.rope_scaling_factor));
+    mix_u64((uint64_t)cfg.rope_orig_ctx_len);
+    mix_u64(strata::cache::fnv64_str(cfg.rope_scaling_type));
+    mix_u64((uint64_t)(uint32_t)cfg.swa_window);
+    mix_u64((uint64_t)f32_bits(cfg.rms_eps));
+    mix_u64((uint64_t)f32_bits(cfg.post_norm_eps));
+    mix_u64((uint64_t)f32_bits(cfg.attn_softcap));
+    mix_u64((uint64_t)f32_bits(cfg.query_pre_attn_scalar));
+    return h;
   }
 
   // Minimum KV capacity across all layers (equals swa_window when SWA layers exist, else max_seq).
@@ -5610,7 +5641,7 @@ struct DenseTransformerEngine {
         push(list, get_kernel("prefill_dense_dp4a.loom", qc.str(), "pf_quantize_f32_to_q8_1_batch"),
              {s.attn_out, s.q8_qdim, s.meta});
       }
-    } else if (kv_type == KV_F16 || kv_type == KV_Q8_0 || kv_type == KV_Q4_0 || use_g16) {
+    } else if (kv_type == KV_F16 || kv_type == KV_Q8_0 || kv_type == KV_Q4_0 || use_g16 || layer_kv_cap[l] < cfg.max_seq) {
       const char* gqa_f32_sym = (kv_type == KV_F16) ? "pd_gqa_prefill_causal_f32_f16kv"
                             : (kv_type == KV_Q8_0) ? "pd_gqa_prefill_causal_f32_q8kv"
                             : (kv_type == KV_Q4_0) ? "pd_gqa_prefill_causal_f32_q4kv"
@@ -5879,7 +5910,13 @@ struct DenseTransformerEngine {
     size_t n_taps = df_target_layers.size();
     vf_x = alloc_vram((size_t)M * (size_t)cfg.n_embd * 4ULL, false);
     vf_x_f16 = alloc_vram((size_t)M * (size_t)cfg.n_embd * 2ULL, false);
-    if (vf_use_dp4a || vf_use_i8) {
+    bool vf_all_wmma = !vf_use_dp4a;
+    if (vf_all_wmma) {
+      for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+        if (!is_wmma_pf_layer(l)) { vf_all_wmma = false; break; }
+      }
+    }
+    if (!vf_all_wmma || vf_use_dp4a || vf_use_i8 || has_ple || has_moe || has_attn_sinks) {
       vf_xn = alloc_vram((size_t)M * (size_t)cfg.n_embd * 4ULL, false);
       vf_q8_embd = alloc_vram((size_t)M * ((size_t)cfg.n_embd / 32ULL) * 36ULL, false);
       vf_q8_qdim = alloc_vram((size_t)M * ((size_t)cfg.max_q_dim() / 32ULL) * 36ULL, false);

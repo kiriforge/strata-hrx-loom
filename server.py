@@ -47,6 +47,7 @@ import io
 import json
 import math
 import os
+import queue
 import re
 import signal
 import socket
@@ -79,6 +80,8 @@ _MUSE_HEADERS = (
 )
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
 DEFAULT_REQUEST_TIMEOUT = 60.0
+DEFAULT_ENGINE_READ_TIMEOUT = float(os.environ.get("STRATA_HRX_ENGINE_TIMEOUT", "120") or "120")
+DEFAULT_ENGINE_STARTUP_TIMEOUT = float(os.environ.get("STRATA_HRX_STARTUP_TIMEOUT", "300") or "300")
 DEFAULT_MAX_SEQ_ESTIMATE = 4096
 DEFAULT_CHAT_CACHE_SIZE = 64
 VALID_OFFLOAD_MODES = ("auto", "gtt", "staging", "none")
@@ -1207,13 +1210,49 @@ class EngineWorker:
         if prefix_cache_dir_clean:
             cmd += ["--prefix-cache-dir", prefix_cache_dir_clean]
         self._cmd = cmd
+        self._stdout_q: queue.Queue = queue.Queue()
+        self._stdout_thread: threading.Thread | None = None
+        self.read_timeout: float = DEFAULT_ENGINE_READ_TIMEOUT
+        self.startup_timeout: float = DEFAULT_ENGINE_STARTUP_TIMEOUT
 
         with self.lock:
             self._spawn_locked()
 
+    def _start_stdout_reader_locked(self, proc) -> None:
+        if not isinstance(proc, subprocess.Popen):
+            self._stdout_thread = None
+            return
+        q: queue.Queue = queue.Queue()
+        self._stdout_q = q
+        def _reader():
+            try:
+                while True:
+                    ln = proc.stdout.readline()
+                    q.put(ln)
+                    if not ln:
+                        break
+            except Exception as exc:
+                q.put(exc)
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        self._stdout_thread = t
+
+    def _read_stdout_line_locked(self, timeout: float) -> str:
+        if self._stdout_thread is None:
+            return self.proc.stdout.readline()
+        try:
+            item = self._stdout_q.get(timeout=timeout)
+        except queue.Empty as e:
+            raise TimeoutError(f"Engine stdout read timed out after {timeout:.1f}s") from e
+        if isinstance(item, Exception):
+            raise item
+        return item
+
     def _cleanup_proc_locked(self) -> None:
         proc = self.proc
         self.proc = None
+        self._stdout_q = queue.Queue()
+        self._stdout_thread = None
         if proc is None:
             return
         try:
@@ -1240,12 +1279,13 @@ class EngineWorker:
         except OSError as e:
             self.proc = None
             raise EngineCrashedError(f"Failed to start engine executable: {e}") from e
+        self._start_stdout_reader_locked(self.proc)
 
         # Wait for JSON-lines ready event (all C++ startup logs go to stderr)
         while True:
             try:
-                line = self.proc.stdout.readline()
-            except (OSError, ValueError) as e:
+                line = self._read_stdout_line_locked(self.startup_timeout)
+            except (OSError, ValueError, TimeoutError) as e:
                 self._cleanup_proc_locked()
                 raise EngineCrashedError(f"Engine stdout read failed during startup: {e}") from e
             if not line:
@@ -1333,9 +1373,12 @@ class EngineWorker:
             except Exception:
                 try:
                     self.proc.kill()
+                    self.proc.wait(timeout=5)
                 except Exception:
                     pass
         self.proc = None
+        self._stdout_q = queue.Queue()
+        self._stdout_thread = None
 
     @property
     def arch(self) -> str:
@@ -1405,8 +1448,8 @@ class EngineWorker:
                     try:
                         while True:
                             try:
-                                line = self.proc.stdout.readline()
-                            except (OSError, ValueError) as e:
+                                line = self._read_stdout_line_locked(self.read_timeout)
+                            except (OSError, ValueError, TimeoutError) as e:
                                 crashed = True
                                 finished = True
                                 self._cleanup_proc_locked()
@@ -1439,9 +1482,11 @@ class EngineWorker:
                         # Keep stdio framing synchronized if consumer disconnected mid-stream.
                         while not finished and not crashed and self.is_alive():
                             try:
-                                line = self.proc.stdout.readline()
-                            except (OSError, ValueError):
+                                line = self._read_stdout_line_locked(min(self.read_timeout, 15.0))
+                            except (OSError, ValueError, TimeoutError):
                                 self._cleanup_proc_locked()
+                                with self._state_lock:
+                                    self.crashed = True
                                 break
                             if not line:
                                 self._cleanup_proc_locked()
@@ -1705,11 +1750,11 @@ def make_handler(
             auth = self.headers.get("Authorization", "")
             prefix = "Bearer "
             if not auth.startswith(prefix):
-                self._send_json(401, {"error": {"message": "Missing or invalid Authorization header", "type": "authentication_error"}})
+                self._send_json(401, {"error": {"message": "Missing or invalid Authorization header", "type": "authentication_error"}}, close=True)
                 return False
             token = auth[len(prefix):]
             if not hmac.compare_digest(token.encode("utf-8"), api_key.encode("utf-8")):
-                self._send_json(401, {"error": {"message": "Invalid API key", "type": "authentication_error"}})
+                self._send_json(401, {"error": {"message": "Invalid API key", "type": "authentication_error"}}, close=True)
                 return False
             return True
 
@@ -1772,8 +1817,18 @@ def make_handler(
                 max_ctx = worker.effective_max_seq() if hasattr(worker, "effective_max_seq") else DEFAULT_MAX_SEQ_ESTIMATE
                 waiting = _worker_pending()
                 if is_alive or is_unloaded:
+                    has_valid_auth = (not api_key)
+                    if api_key:
+                        xk = self.headers.get("x-api-key", "")
+                        ah = self.headers.get("Authorization", "")
+                        if (xk and hmac.compare_digest(xk.encode("utf-8"), api_key.encode("utf-8"))) or (
+                            ah.startswith("Bearer ") and hmac.compare_digest(ah[7:].encode("utf-8"), api_key.encode("utf-8"))
+                        ):
+                            has_valid_auth = True
                     engine_info = dict(worker.ready_info) if isinstance(worker.ready_info, dict) else {}
                     engine_info.setdefault("arch", w_arch)
+                    if not has_valid_auth:
+                        engine_info.pop("model", None)
                     self._send_json(200, {
                         "status": "ok",
                         "service": "strata-hrx-loom",
@@ -1791,7 +1846,7 @@ def make_handler(
                         "suffix": getattr(worker, "suffix", "") or None,
                         "iq_repack": getattr(worker, "iq_repack", "") or None,
                         "prefix_slots": getattr(worker, "prefix_slots", None),
-                        "prefix_cache_dir": getattr(worker, "prefix_cache_dir", "") or None,
+                        "prefix_cache_dir": (getattr(worker, "prefix_cache_dir", "") or None) if has_valid_auth else None,
                         "engine": engine_info,
                     })
                 else:
@@ -2037,7 +2092,7 @@ def make_handler(
                 self._handle_anthropic_messages()
                 return
             if path not in ("/v1/chat/completions", "/v1/completions"):
-                self._send_json(404, {"error": {"message": f"Unknown endpoint: {path}"}})
+                self._send_json(404, {"error": {"message": f"Unknown endpoint: {path}"}}, close=True)
                 return
             try:
                 req = self._read_json()

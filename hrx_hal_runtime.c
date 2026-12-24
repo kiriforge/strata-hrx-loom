@@ -592,24 +592,31 @@ int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
   if (launch_art) {
     st = iree_status_from_loomc(
         loomc_launch_config_program_load(launch_art, lalloc, &launch_prog));
-    if (iree_status_is_ok(st) && launch_prog) {
-      loomc_launch_config_function_t lfn =
-          loomc_launch_config_function_invalid();
-      st = iree_status_from_loomc(loomc_launch_config_program_lookup_function(
-          launch_prog, loomc_make_cstring_view(kernel_symbol), &lfn));
-      if (iree_status_is_ok(st)) {
-        loomc_launch_config_t lc;
-        memset(&lc, 0, sizeof(lc));
-        st = iree_status_from_loomc(
-            loomc_launch_config_program_invoke(launch_prog, lfn, NULL, 0, &lc));
-        if (iree_status_is_ok(st)) {
-          gx = lc.workgroup_count.x;
-          gy = lc.workgroup_count.y;
-          gz = lc.workgroup_count.z;
-        }
-      }
-      iree_status_ignore(st);
+    if (!iree_status_is_ok(st) || !launch_prog) {
+      rc = !iree_status_is_ok(st)
+               ? fail_status(st, "launch_config_load", err_buf, err_cap)
+               : (write_err(err_buf, err_cap, "launch_config_load returned NULL"), -1);
+      goto done;
     }
+    loomc_launch_config_function_t lfn =
+        loomc_launch_config_function_invalid();
+    st = iree_status_from_loomc(loomc_launch_config_program_lookup_function(
+        launch_prog, loomc_make_cstring_view(kernel_symbol), &lfn));
+    if (!iree_status_is_ok(st)) {
+      rc = fail_status(st, "launch_config_lookup", err_buf, err_cap);
+      goto done;
+    }
+    loomc_launch_config_t lc;
+    memset(&lc, 0, sizeof(lc));
+    st = iree_status_from_loomc(
+        loomc_launch_config_program_invoke(launch_prog, lfn, NULL, 0, &lc));
+    if (!iree_status_is_ok(st)) {
+      rc = fail_status(st, "launch_config_invoke", err_buf, err_cap);
+      goto done;
+    }
+    gx = lc.workgroup_count.x;
+    gy = lc.workgroup_count.y;
+    gz = lc.workgroup_count.z;
   }
   loomc_result_release(res);
   res = NULL;
@@ -940,10 +947,19 @@ int hrx_hal_run_sync_sequence(hrx_hal_runtime_t* rt,
       write_err(err_buf, err_cap, "too many bindings (>16)");
       return -1;
     }
+    if (!d->kernel) {
+      st = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "null kernel in dispatch");
+      break;
+    }
     for (size_t b = 0; b < d->buffer_count; ++b) {
+      if (!d->buffers || !d->buffers[b] || !d->buffers[b]->handle) {
+        st = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "null buffer binding in dispatch");
+        break;
+      }
       refs[b] = iree_hal_make_buffer_ref(d->buffers[b]->handle, 0,
                                          d->buffers[b]->byte_size);
     }
+    if (!iree_status_is_ok(st)) break;
     iree_hal_buffer_ref_list_t bindings = {d->buffer_count, refs};
     uint64_t sig_val = ++timeline;
     iree_hal_semaphore_list_t sig = {1, &sem, &sig_val};
@@ -1017,10 +1033,19 @@ int hrx_hal_run_command_buffer(hrx_hal_runtime_t* rt,
       st = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "too many bindings (>16)");
       break;
     }
+    if (!d->kernel) {
+      st = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "null kernel in dispatch");
+      break;
+    }
     for (size_t b = 0; b < d->buffer_count; ++b) {
+      if (!d->buffers || !d->buffers[b] || !d->buffers[b]->handle) {
+        st = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "null buffer binding in dispatch");
+        break;
+      }
       refs[b] = iree_hal_make_buffer_ref(d->buffers[b]->handle, 0,
                                          d->buffers[b]->byte_size);
     }
+    if (!iree_status_is_ok(st)) break;
     iree_hal_buffer_ref_list_t bindings = {d->buffer_count, refs};
     uint32_t gx = d->grid_x ? d->grid_x : d->kernel->default_gx;
     uint32_t gy = d->grid_y ? d->grid_y : d->kernel->default_gy;
@@ -1212,10 +1237,19 @@ int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
       st = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "too many bindings (>16)");
       break;
     }
+    if (!d->kernel) {
+      st = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "null kernel in dispatch");
+      break;
+    }
     for (size_t b = 0; b < d->buffer_count; ++b) {
+      if (!d->buffers || !d->buffers[b] || !d->buffers[b]->handle) {
+        st = iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "null buffer binding in dispatch");
+        break;
+      }
       refs[b] = iree_hal_make_buffer_ref(d->buffers[b]->handle, 0,
                                          d->buffers[b]->byte_size);
     }
+    if (!iree_status_is_ok(st)) break;
     iree_hal_buffer_ref_list_t bindings = {d->buffer_count, refs};
     uint32_t gx = d->grid_x ? d->grid_x : d->kernel->default_gx;
     uint32_t gy = d->grid_y ? d->grid_y : d->kernel->default_gy;

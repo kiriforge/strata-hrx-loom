@@ -6,6 +6,7 @@
 #include "../vision_mmproj.hpp"
 #include "../dflash_drafter.hpp"
 #include "../kv_prefix_cache.hpp"
+#include "../stream_text_filter.hpp"
 #include "../suffix_drafter.hpp"
 #include "../repack_r4.hpp"
 
@@ -2389,6 +2390,55 @@ int main() {
     // UNC path rejection
     assert(!strata::vision::load_image_file("\\\\evil-host\\share\\a.png", img, err));
     std::printf("[PASS] test_vision_image_decoder_security_limits\n");
+  }
+  {
+    // UTF-8 3-byte Japanese ("あ" = E3 81 82) and 4-byte emoji ("🚀" = F0 9F 9A 80) split across tokens
+    strata::stream::StreamTextFilter f({});
+    std::string out;
+    assert(f.push(std::string("\xE3\x81", 2), out) && out.empty());
+    assert(f.push(std::string("\x82", 1), out) && out == "\xE3\x81\x82");
+    assert(f.push(std::string("\xF0", 1), out) && out.empty());
+    assert(f.push(std::string("\x9F\x9A", 2), out) && out.empty());
+    assert(f.push(std::string("\x80!", 2), out) && out == "\xF0\x9F\x9A\x80!");
+    assert(f.flush().empty());
+
+    // Mid-token stop sequence & cross-token stop prefix holdback (no prefix leak)
+    strata::stream::StreamTextFilter fs({"STOP", "</s>"});
+    assert(fs.push("hello</", out) && out == "hello");
+    assert(!fs.push("s>trailing", out) && out.empty());
+    assert(fs.stopped());
+    assert(fs.flush().empty());
+
+    strata::stream::StreamTextFilter fs2({"STOP"});
+    assert(!fs2.push("abcSTOPdef", out) && out == "abc");
+    assert(fs2.stopped());
+
+    // Partial stop prefix flushed on normal EOS
+    strata::stream::StreamTextFilter fs3({"</s>"});
+    assert(fs3.push("end</", out) && out == "end");
+    assert(fs3.flush() == "</");
+    std::printf("[PASS] test_stream_text_filter_utf8_and_stops\n");
+  }
+  {
+    // SpeculativeGate K=0 (draft_k=0) with exact_kv_sync=true must not read drafts[-1]
+    strata::gate::VerifyBatchConfig gcfg;
+    gcfg.draft_k = 0;
+    gcfg.max_tokens = 2;
+    gcfg.exact_kv_sync = true;
+    int full_accept_calls = 0;
+    strata::gate::SpeculativeGateHooks hooks;
+    hooks.draft_step = [](int32_t, int32_t, int) -> int32_t { return 99; };
+    hooks.verify_batch = [](const std::vector<int32_t>& toks, int32_t, std::vector<int32_t>& preds, double& ms) {
+      preds.assign(toks.size(), 42);
+      ms = 0.0;
+    };
+    hooks.commit_accepted = [](int, int32_t, double& ms) { ms = 0.0; };
+    hooks.on_full_accept = [&](int32_t, int32_t) { full_accept_calls++; };
+    strata::gate::SpeculativeGate gate(gcfg, std::move(hooks));
+    auto res = gate.step_once(7, 0);
+    assert(res.drafts.empty() && res.n_acc == 1 && res.next_tok == 42);
+    assert(full_accept_calls == 0);
+    std::printf("[PASS] test_speculative_gate_zero_draft_k_guard\n");
   }
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;

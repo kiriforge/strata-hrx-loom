@@ -1943,9 +1943,29 @@ def main() -> int:
                         self.send_header("Content-Length", str(len(png16_bytes)))
                         self.end_headers()
                         self.wfile.write(png16_bytes)
+                import base64 as _b64_http
                 img_srv = _THS(("127.0.0.1", 0), _ImgH)
                 _threading.Thread(target=img_srv.serve_forever, daemon=True).start()
-                png16_uri = f"http://127.0.0.1:{img_srv.server_address[1]}/img0_16bit.png"
+                loopback_png16_uri = f"http://127.0.0.1:{img_srv.server_address[1]}/img0_16bit.png"
+                # SSRF guard check: loopback remote image URL must be rejected with HTTP 400
+                ssrf_rejected = False
+                try:
+                    ssrf_payload = {
+                        "model": "synth-gemma-siglip2",
+                        "messages": [{"role": "user", "content": [
+                            {"type": "image_url", "image_url": {"url": loopback_png16_uri}},
+                        ]}],
+                        "max_tokens": 2,
+                        "temperature": 0,
+                        "stream": False,
+                    }
+                    ssrf_req = _urlreq.Request(base_url + "/v1/chat/completions",
+                                               data=_json.dumps(ssrf_payload).encode("utf-8"),
+                                               headers=auth_json_hdrs)
+                    _urlreq.urlopen(ssrf_req, timeout=15)
+                except _urlerr.HTTPError as he:
+                    ssrf_rejected = (he.code == 400)
+                png16_uri = "data:image/png;base64," + _b64_http.b64encode(png16_bytes).decode("ascii")
                 payload = {
                     "model": "synth-gemma-siglip2",
                     "messages": [{
@@ -1999,7 +2019,7 @@ def main() -> int:
                         hj.get("chat_format") in ("gemma", "llama3") and
                         len(mj.get("data", [])) == 1 and
                         m1.get("id") == "synth-gemma-siglip2" and
-                        auth_rejected and saw_role_chunk and
+                        auth_rejected and ssrf_rejected and saw_role_chunk and
                         srv_mod.default_stop_sequences("chatml") == ["<|im_end|>", "<|endoftext|>"] and
                         cmpl_res.get("object") == "text_completion" and
                         tpl_ok and
@@ -2007,7 +2027,7 @@ def main() -> int:
                         saw_done_sentinel and
                         vb.get("vision_images") == 2 and vb.get("vision_tokens") == 8 and vb.get("vision_cache_hits") == 2)
                 if not h_ok:
-                    h_err = f"hj={hj} va={va} vb={vb} done={saw_done_sentinel}"
+                    h_err = f"hj={hj} ssrf={ssrf_rejected} va={va} vb={vb} done={saw_done_sentinel}"
             except Exception as exc:
                 h_err = str(exc)
             finally:
