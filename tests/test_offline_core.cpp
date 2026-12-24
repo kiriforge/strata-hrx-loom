@@ -2275,6 +2275,49 @@ static void test_q4_1_q5_0_q5_1_swar_dp4a_equivalence() {
   std::printf("[PASS] test_q4_1_q5_0_q5_1_swar_dp4a_equivalence\n");
 }
 
+static void test_quant_kv_q4_0_foundation() {
+  using namespace strata::dt;
+  KvType kvt = KV_F32;
+  assert(parse_kv_type("q4_0", kvt) && kvt == KV_Q4_0);
+  assert(parse_kv_type("Q4", kvt) && kvt == KV_Q4_0);
+  assert(std::string(kv_type_name(KV_Q4_0)) == "q4_0");
+  assert(kv_row_bytes(KV_Q4_0, 128) == 72);
+  assert(kv_row_bytes(KV_Q4_0, 1024) == 576);
+  assert(kv_row_bytes(KV_Q4_0, 100) == 0);
+  assert(kv_type_has_gpu_kernels(KV_F16));
+  assert(kv_type_has_gpu_kernels(KV_Q8_0));
+  assert(!kv_type_has_gpu_kernels(KV_Q4_0));
+
+  // Zero-block exactness
+  std::vector<float> zeros(64, 0.0f), zeros_out(64, 1.0f);
+  std::vector<uint8_t> zbuf(kv_row_bytes(KV_Q4_0, 64), 0xFF);
+  assert(quantize_kv_q4_0_row(zeros.data(), 64, zbuf.data()));
+  assert(dequantize_kv_q4_0_row(zbuf.data(), 64, zeros_out.data()));
+  for (float v : zeros_out) assert(v == 0.0f);
+
+  // Realistic 128-dim K/V vector round-trip & GGML Q4_0 decode_quant_row_f32 bit-exact match
+  constexpr uint32_t D = 128;
+  std::vector<float> x(D), y(D), y_ggml(D);
+  for (uint32_t i = 0; i < D; ++i) {
+    x[i] = std::sin((float)i * 0.37f) * 1.8f + std::cos((float)i * 0.13f) * 0.6f;
+  }
+  std::vector<uint8_t> qbuf(kv_row_bytes(KV_Q4_0, D));
+  assert(quantize_kv_q4_0_row(x.data(), D, qbuf.data()));
+  assert(dequantize_kv_q4_0_row(qbuf.data(), D, y.data()));
+  assert(decode_quant_row_f32(2, qbuf.data(), qbuf.size(), D, y_ggml.data()));
+  double dot = 0.0, nx = 0.0, ny = 0.0;
+  for (uint32_t i = 0; i < D; ++i) {
+    assert(y[i] == y_ggml[i]);
+    dot += (double)x[i] * (double)y[i];
+    nx += (double)x[i] * (double)x[i];
+    ny += (double)y[i] * (double)y[i];
+  }
+  double cos_sim = dot / (std::sqrt(nx) * std::sqrt(ny));
+  assert(cos_sim >= 0.990);
+  std::printf("[PASS] test_quant_kv_q4_0_foundation (cos=%.6f, row_1024=%zuB vs f16=2048B)\n",
+              cos_sim, kv_row_bytes(KV_Q4_0, 1024));
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -2314,6 +2357,7 @@ int main() {
   test_long_ctx_kv_split_policy();
   test_quant_ext_q4_1_q5_0_q5_1();
   test_q4_1_q5_0_q5_1_swar_dp4a_equivalence();
+  test_quant_kv_q4_0_foundation();
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

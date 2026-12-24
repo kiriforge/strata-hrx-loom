@@ -43,7 +43,8 @@ inline bool is_dense_arch(const std::string& arch) {
 enum KvType : int {
   KV_F32 = 0,
   KV_F16 = 1,
-  KV_Q8_0 = 2
+  KV_Q8_0 = 2,
+  KV_Q4_0 = 3
 };
 
 enum KvOffloadMode : int {
@@ -59,6 +60,7 @@ inline bool parse_kv_type(const std::string& s, KvType& out) {
   if (lo == "f32" || lo == "fp32") { out = KV_F32; return true; }
   if (lo == "f16" || lo == "fp16") { out = KV_F16; return true; }
   if (lo == "q8_0" || lo == "q8") { out = KV_Q8_0; return true; }
+  if (lo == "q4_0" || lo == "q4") { out = KV_Q4_0; return true; }
   return false;
 }
 
@@ -67,6 +69,7 @@ inline const char* kv_type_name(KvType t) {
     case KV_F32: return "f32";
     case KV_F16: return "f16";
     case KV_Q8_0: return "q8_0";
+    case KV_Q4_0: return "q4_0";
     default: return "unknown";
   }
 }
@@ -95,8 +98,13 @@ inline size_t kv_row_bytes(KvType t, uint32_t kv_dim) {
     case KV_F32: return (size_t)kv_dim * 4ULL;
     case KV_F16: return (size_t)kv_dim * 2ULL;
     case KV_Q8_0: return ((kv_dim % 32u) == 0u) ? ((size_t)kv_dim / 32ULL) * 34ULL : 0ULL;
+    case KV_Q4_0: return ((kv_dim % 32u) == 0u) ? ((size_t)kv_dim / 32ULL) * 18ULL : 0ULL;
     default: return 0ULL;
   }
+}
+
+inline bool kv_type_has_gpu_kernels(KvType t) {
+  return t == KV_F32 || t == KV_F16 || t == KV_Q8_0;
 }
 
 inline uint32_t next_pow2_u32(uint32_t v) {
@@ -185,6 +193,76 @@ inline float dt_fp16_to_f32(uint16_t h) {
   float out;
   std::memcpy(&out, &f, sizeof(out));
   return out;
+}
+
+inline uint16_t dt_f32_to_fp16(float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  uint32_t sign = (bits >> 16) & 0x8000u;
+  int32_t exp = (int32_t)((bits >> 23) & 0xFFu) - 127 + 15;
+  uint32_t mant = bits & 0x007FFFFFu;
+  if (((bits >> 23) & 0xFFu) == 0xFFu) {
+    return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+  }
+  if (exp <= 0) {
+    if (exp < -10) return (uint16_t)sign;
+    mant |= 0x00800000u;
+    uint32_t shift = (uint32_t)(14 - exp);
+    uint32_t half_bit = 1u << (shift - 1u);
+    return (uint16_t)(sign | ((mant + half_bit) >> shift));
+  }
+  if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+  uint32_t rounded = (mant + 0x00001000u) >> 13;
+  if (rounded >= 0x0400u) { rounded = 0; exp += 1; }
+  if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+  return (uint16_t)(sign | ((uint32_t)exp << 10) | (rounded & 0x03FFu));
+}
+
+inline bool quantize_kv_q4_0_row(const float* src, uint32_t kv_dim, uint8_t* dst) {
+  if (!src || !dst || kv_dim == 0 || (kv_dim % 32u) != 0u) return false;
+  const size_t nblk = (size_t)kv_dim / 32ULL;
+  for (size_t b = 0; b < nblk; ++b) {
+    const float* x = src + b * 32ULL;
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+      float ax = std::fabs(x[i]);
+      if (ax > amax) amax = ax;
+    }
+    const float d_f32 = amax / 7.0f;
+    const uint16_t dh = dt_f32_to_fp16(d_f32);
+    const float d = dt_fp16_to_f32(dh);
+    const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    uint8_t* blk = dst + b * 18ULL;
+    std::memcpy(blk, &dh, 2);
+    uint8_t* qs = blk + 2;
+    for (int j = 0; j < 16; ++j) {
+      int q0 = (int)std::lround(x[j] * inv_d) + 8;
+      int q1 = (int)std::lround(x[j + 16] * inv_d) + 8;
+      if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+      if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+      qs[j] = (uint8_t)((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+    }
+  }
+  return true;
+}
+
+inline bool dequantize_kv_q4_0_row(const uint8_t* src, uint32_t kv_dim, float* dst) {
+  if (!src || !dst || kv_dim == 0 || (kv_dim % 32u) != 0u) return false;
+  const size_t nblk = (size_t)kv_dim / 32ULL;
+  for (size_t b = 0; b < nblk; ++b) {
+    const uint8_t* blk = src + b * 18ULL;
+    uint16_t dh = 0;
+    std::memcpy(&dh, blk, 2);
+    const float d = dt_fp16_to_f32(dh);
+    const uint8_t* qs = blk + 2;
+    float* out = dst + b * 32ULL;
+    for (int j = 0; j < 16; ++j) {
+      const uint8_t q = qs[j];
+      out[j] = d * (float)((int)(q & 0x0Fu) - 8);
+      out[j + 16] = d * (float)((int)(q >> 4) - 8);
+    }
+  }
+  return true;
 }
 
 inline float dt_bf16_to_f32(uint16_t b) {
