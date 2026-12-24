@@ -1,4 +1,5 @@
 #include "hrx_hal_runtime.h"
+#include "hrx_kernel_cache.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -397,6 +398,66 @@ int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
     return -1;
   }
 
+  char cache_dir[1024];
+  char cache_path[1088];
+  int cache_enabled = hrx_kcache_resolve_dir(cache_dir, sizeof(cache_dir));
+  if (cache_enabled) {
+    char target_key[256];
+    char key_hex[33];
+    hrx_hal_runtime_target_key(rt, target_key, sizeof(target_key));
+#ifdef STRATA_HRX_VERSION
+    const char* ver_str = STRATA_HRX_VERSION;
+#else
+    const char* ver_str = "0.0.0";
+#endif
+    hrx_kcache_make_key(ver_str, target_key, kernel_symbol, config_text,
+                        src_bytes, src_len, key_hex, sizeof(key_hex));
+    if (hrx_kcache_build_path(cache_dir, key_hex, cache_path, sizeof(cache_path)) != 0) {
+      cache_enabled = 0;
+    }
+  }
+
+  if (cache_enabled) {
+    uint32_t cgx = 1, cgy = 1, cgz = 1;
+    uint8_t* cached_hsaco = NULL;
+    size_t cached_len = 0;
+    if (hrx_kcache_read(cache_path, &cgx, &cgy, &cgz, &cached_hsaco, &cached_len) == 0) {
+      double tc0 = now_us();
+      iree_hal_executable_t* cexec = NULL;
+      iree_hal_executable_load_params_t clp;
+      iree_hal_executable_load_params_initialize(&clp);
+      clp.executable_data = iree_make_const_byte_span(cached_hsaco, cached_len);
+      iree_status_t cst = iree_hal_executable_load(
+          iree_hal_queue_family(rt->dispatch_queue), rt->executable_target, &clp, &cexec);
+      free(cached_hsaco);
+      if (iree_status_is_ok(cst) && cexec) {
+        iree_hal_executable_function_t cfn;
+        cst = iree_hal_executable_lookup_function_by_name(
+            cexec, iree_make_cstring_view(kernel_symbol), &cfn);
+        if (iree_status_is_ok(cst)) {
+          double tc1 = now_us();
+          hrx_hal_kernel_t* ck = (hrx_hal_kernel_t*)calloc(1, sizeof(hrx_hal_kernel_t));
+          if (ck) {
+            ck->executable = cexec;
+            ck->function = cfn;
+            ck->default_gx = cgx;
+            ck->default_gy = cgy;
+            ck->default_gz = cgz;
+            if (out_parse_ms) *out_parse_ms = 0.0;
+            if (out_compile_ms) *out_compile_ms = 0.0;
+            if (out_load_ms) *out_load_ms = (tc1 - tc0) / 1000.0;
+            if (out_hsaco_bytes) *out_hsaco_bytes = cached_len;
+            *out_kernel = ck;
+            free(src_bytes);
+            return 0;
+          }
+        }
+        iree_hal_executable_release(cexec);
+      }
+      iree_status_ignore(cst);
+    }
+  }
+
   loomc_allocator_t lalloc = loomc_allocator_system();
   loomc_source_t* src = NULL;
   loomc_module_t* mod = NULL;
@@ -660,8 +721,8 @@ int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
       iree_make_const_byte_span(contents.data, contents.data_length);
   st = iree_hal_executable_load(iree_hal_queue_family(rt->dispatch_queue),
                                 rt->executable_target, &load_params, &exec);
-  loomc_allocator_free(lalloc, (void*)contents.data);
   if (!iree_status_is_ok(st)) {
+    loomc_allocator_free(lalloc, (void*)contents.data);
     rc = fail_status(st, "hal_executable_load", err_buf, err_cap);
     goto done;
   }
@@ -669,6 +730,12 @@ int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
   iree_hal_executable_function_t fn;
   st = iree_hal_executable_lookup_function_by_name(
       exec, iree_make_cstring_view(kernel_symbol), &fn);
+  if (iree_status_is_ok(st) && cache_enabled) {
+    (void)hrx_kcache_write_atomic(cache_dir, cache_path, gx, gy, gz,
+                                  (const uint8_t*)contents.data,
+                                  contents.data_length);
+  }
+  loomc_allocator_free(lalloc, (void*)contents.data);
   double t5 = now_us();
   if (out_load_ms) *out_load_ms = (t5 - t4) / 1000.0;
   if (!iree_status_is_ok(st)) {

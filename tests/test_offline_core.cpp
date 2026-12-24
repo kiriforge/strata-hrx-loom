@@ -6,6 +6,7 @@
 #include "../vision_mmproj.hpp"
 #include "../dflash_drafter.hpp"
 #include "../kv_prefix_cache.hpp"
+#include "../hrx_kernel_cache.h"
 #include "../stream_text_filter.hpp"
 #include "../suffix_drafter.hpp"
 #include "../repack_r4.hpp"
@@ -2439,6 +2440,58 @@ int main() {
     assert(res.drafts.empty() && res.n_acc == 1 && res.next_tok == 42);
     assert(full_accept_calls == 0);
     std::printf("[PASS] test_speculative_gate_zero_draft_k_guard\n");
+  }
+  {
+    // Kernel disk cache key determinism/sensitivity, disable flags, atomic write/read, and corruption rejection
+    assert(hrx_kcache_is_disabled_val("0") && hrx_kcache_is_disabled_val("off") &&
+           hrx_kcache_is_disabled_val("NONE") && hrx_kcache_is_disabled_val("false"));
+    assert(!hrx_kcache_is_disabled_val("/tmp/strata_kcache") && !hrx_kcache_is_disabled_val(""));
+
+    const uint8_t src_a[] = "kernel.def @foo() {}";
+    const uint8_t src_b[] = "kernel.def @foo() { }";
+    char k1[33] = {}, k2[33] = {}, k3[33] = {}, k4[33] = {}, k5[33] = {};
+    hrx_kcache_make_key("0.1.0", "amdgpu-gfx1201", "foo", "cfg=1", src_a, sizeof(src_a) - 1, k1, sizeof(k1));
+    hrx_kcache_make_key("0.1.0", "amdgpu-gfx1201", "@foo", "cfg=1", src_a, sizeof(src_a) - 1, k2, sizeof(k2));
+    hrx_kcache_make_key("0.1.0", "amdgpu-gfx1201", "foo", "cfg=2", src_a, sizeof(src_a) - 1, k3, sizeof(k3));
+    hrx_kcache_make_key("0.1.0", "amdgpu-gfx1151", "foo", "cfg=1", src_a, sizeof(src_a) - 1, k4, sizeof(k4));
+    hrx_kcache_make_key("0.1.0", "amdgpu-gfx1201", "foo", "cfg=1", src_b, sizeof(src_b) - 1, k5, sizeof(k5));
+    assert(std::string(k1).size() == 32);
+    assert(std::string(k1) == std::string(k2));
+    assert(std::string(k1) != std::string(k3));
+    assert(std::string(k1) != std::string(k4));
+    assert(std::string(k1) != std::string(k5));
+
+    std::filesystem::path kdir = std::filesystem::temp_directory_path() / "strata_test_kcache_p16";
+    std::error_code kec;
+    std::filesystem::remove_all(kdir, kec);
+    char kpath[1088] = {};
+    assert(hrx_kcache_build_path(kdir.string().c_str(), k1, kpath, sizeof(kpath)) == 0);
+    const uint8_t payload[] = {0x7F, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x40, 0xAB, 0xCD, 0xEF, 0x99};
+    assert(hrx_kcache_write_atomic(kdir.string().c_str(), kpath, 64, 4, 2, payload, sizeof(payload)) == 0);
+
+    uint32_t gx = 0, gy = 0, gz = 0;
+    uint8_t* out_buf = nullptr;
+    size_t out_sz = 0;
+    assert(hrx_kcache_read(kpath, &gx, &gy, &gz, &out_buf, &out_sz) == 0);
+    assert(gx == 64 && gy == 4 && gz == 2 && out_sz == sizeof(payload));
+    assert(out_buf && std::memcmp(out_buf, payload, sizeof(payload)) == 0);
+    std::free(out_buf);
+    out_buf = nullptr;
+
+    // Flip 1 byte in payload -> FNV-1a integrity check must reject
+    {
+      std::fstream f(kpath, std::ios::in | std::ios::out | std::ios::binary);
+      assert(f.is_open());
+      f.seekp(HRX_KCACHE_HEADER_BYTES + 2);
+      char bad = 0x00;
+      f.write(&bad, 1);
+      f.flush();
+    }
+    assert(hrx_kcache_read(kpath, &gx, &gy, &gz, &out_buf, &out_sz) != 0);
+    assert(out_buf == nullptr);
+
+    std::filesystem::remove_all(kdir, kec);
+    std::printf("[PASS] test_kernel_disk_cache\n");
   }
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
