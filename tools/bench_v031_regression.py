@@ -49,10 +49,21 @@ def select_target_and_dflash(
     models: list[Path],
     explicit_model: str | None,
     explicit_dflash: str | None,
+    explicit_model_name: str | None = None,
 ) -> tuple[Path | None, Path | None]:
     """Select target model and optional DFlash drafter GGUF."""
     target: Path | None = Path(explicit_model).expanduser() if explicit_model else None
     dflash: Path | None = Path(explicit_dflash).expanduser() if explicit_dflash else None
+
+    if target is None and explicit_model_name:
+        by_name = {m.name: m for m in models}
+        if explicit_model_name in by_name:
+            target = by_name[explicit_model_name]
+        else:
+            for m in models:
+                if explicit_model_name.lower() in m.name.lower():
+                    target = m
+                    break
 
     if target is None:
         by_name = {m.name: m for m in models}
@@ -129,6 +140,9 @@ def summarize_decode_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
         "pp_tps": _stats("pp_tps"),
         "wall_s": _stats("wall_s"),
         "vram_gib": runs[-1].get("vram_gib"),
+        "kv_type": runs[-1].get("kv_type"),
+        "kv_vram_mib": runs[-1].get("kv_vram_mib"),
+        "kv_gtt_mib": runs[-1].get("kv_gtt_mib"),
     }
     if any(r.get("dflash_enabled") for r in runs):
         out["dflash_enabled"] = True
@@ -227,7 +241,10 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         lines.append(f"| Mean GPU latency (ms/tok) | {gms.get('median', 'N/A')} | {gms.get('min', 'N/A')} | {gms.get('max', 'N/A')} |")
         lines.append(f"| Process wall time (s) | {wall.get('median', 'N/A')} | {wall.get('min', 'N/A')} | {wall.get('max', 'N/A')} |")
         if dec.get("vram_gib") is not None:
-            lines.append(f"- Resident VRAM: `{dec.get('vram_gib')}` GiB, Decode steps: `{dec.get('decode_steps')}`")
+            extra_kv = ""
+            if dec.get("kv_type") is not None:
+                extra_kv = f", KV: `{dec.get('kv_type')}` (VRAM `{dec.get('kv_vram_mib')}` MiB / GTT `{dec.get('kv_gtt_mib')}` MiB)"
+            lines.append(f"- Resident VRAM: `{dec.get('vram_gib')}` GiB, Decode steps: `{dec.get('decode_steps')}`{extra_kv}")
         lines.append("")
 
     cmp_cache = report.get("cache_off_vs_warm", {})
@@ -303,6 +320,13 @@ def run_self_test() -> int:
     cmd = build_cmd(Path("build/strata_hrx_mtp"), Path("/models/test.gguf"), ["--dp4a-ultra"], Path("/tmp/out.json"))
     assert cmd[:3] == ["build/strata_hrx_mtp", "--model", "/models/test.gguf"], cmd
     assert cmd[-2:] == ["--json-out", "/tmp/out.json"], cmd
+    sel_t, _ = select_target_and_dflash(
+        [Path("/m/A-IQ3_XXS.gguf"), Path("/m/B-Q4_K_XL.gguf")],
+        None,
+        None,
+        "Q4_K_XL",
+    )
+    assert sel_t == Path("/m/B-Q4_K_XL.gguf"), sel_t
     print("BENCH_V031_REGRESSION SELF-TEST PASS")
     return 0
 
@@ -326,6 +350,7 @@ def main() -> int:
     ap.add_argument("--exe", default="build/strata_hrx_mtp", help="Path to strata_hrx_mtp binary")
     ap.add_argument("--models-dir", default=str(Path.home() / "models"), help="Directory containing GGUF models")
     ap.add_argument("--model", default=None, help="Explicit target GGUF model path")
+    ap.add_argument("--model-name", default=None, help="Select target GGUF by filename (or substring) inside --models-dir")
     ap.add_argument("--dflash", default=None, help="Explicit DFlash drafter GGUF path")
     ap.add_argument("--max-seq", type=int, default=4096, help="Context capacity (--max-seq)")
     ap.add_argument("--bench-pp", type=int, default=512, help="Prefill benchmark token count")
@@ -345,7 +370,7 @@ def main() -> int:
 
     models_dir = Path(args.models_dir).expanduser()
     discovered = discover_gguf_models(models_dir)
-    target, dflash = select_target_and_dflash(discovered, args.model, args.dflash)
+    target, dflash = select_target_and_dflash(discovered, args.model, args.dflash, args.model_name)
     if target is None or not target.is_file():
         print(f"ERROR: no target GGUF model found under {models_dir}", file=sys.stderr)
         return 2
