@@ -1832,20 +1832,24 @@ struct VisionEmbedCache {
     return h;
   }
 
-  static uint64_t make_key(const std::string& mmproj_path, const std::string& img_ref) {
+  static uint64_t make_key(const std::string& mmproj_path, const std::string& img_ref, uint32_t max_pixels = 0) {
     uint64_t h = fnv1a_bytes(mmproj_path.data(), mmproj_path.size());
     h = fnv1a_bytes("|", 1, h);
     h = fnv1a_bytes(img_ref.data(), img_ref.size(), h);
+    h = fnv1a_bytes("|mp=", 4, h);
+    h = fnv1a_bytes(&max_pixels, sizeof(max_pixels), h);
     if (img_ref.rfind("data:", 0) != 0) {
-      FILE* fp = std::fopen(img_ref.c_str(), "rb");
+      std::string fs_path = normalize_image_file_uri(img_ref);
+      FILE* fp = std::fopen(fs_path.c_str(), "rb");
       if (fp) {
-        std::fseek(fp, 0, SEEK_END);
-        long sz = std::ftell(fp);
-        std::fseek(fp, 0, SEEK_SET);
-        h = fnv1a_bytes(&sz, sizeof(sz), h);
-        uint8_t head[64] = {};
-        size_t nr = std::fread(head, 1, sizeof(head), fp);
-        if (nr > 0) h = fnv1a_bytes(head, nr, h);
+        uint64_t total_sz = 0;
+        uint8_t buf[4096];
+        size_t nr = 0;
+        while ((nr = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
+          h = fnv1a_bytes(buf, nr, h);
+          total_sz += (uint64_t)nr;
+        }
+        h = fnv1a_bytes(&total_sz, sizeof(total_sz), h);
         std::fclose(fp);
       }
     }
@@ -2298,8 +2302,10 @@ struct VisionMmprojEngine {
     uint32_t dst_w = cfg.image_size;
     uint32_t dst_h = cfg.image_size;
     if (max_pixels > 0) {
+      constexpr uint32_t kMaxImagePixelsCap = 16777216u; // 16MP hard safety cap
+      const uint32_t capped_mp = std::min<uint32_t>(max_pixels, kMaxImagePixelsCap);
       const uint32_t factor = cfg.patch_size * std::max<uint32_t>(1u, cfg.spatial_merge_size);
-      smart_resize_dims(img.width, img.height, factor, factor * factor, max_pixels, dst_w, dst_h);
+      smart_resize_dims(img.width, img.height, factor, factor * factor, capped_mp, dst_w, dst_h);
     }
     const uint32_t grid_w = dst_w / cfg.patch_size;
     const uint32_t grid_h = dst_h / cfg.patch_size;
@@ -2925,8 +2931,7 @@ struct VisionMmprojEngine {
     for (const auto& img_ref : image_paths) {
       std::vector<float> single_emb;
       uint32_t nt = 0, ld = 0;
-      std::string cache_ref = (max_pixels > 0) ? (img_ref + "|mp=" + std::to_string(max_pixels)) : img_ref;
-      uint64_t key = cache ? VisionEmbedCache::make_key(gguf_path, cache_ref) : 0;
+      uint64_t key = cache ? VisionEmbedCache::make_key(gguf_path, img_ref, max_pixels) : 0;
       if (cache && cache->get(key, single_emb, nt, ld)) {
         ++hits;
       } else {

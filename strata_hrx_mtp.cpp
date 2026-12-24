@@ -7005,6 +7005,10 @@ int main(int argc, char** argv) {
                    hit_stop ? "stop" : "length", stop_reason);
       std::fflush(json_fp);
       } catch (const std::exception& ex) {
+        cache_valid = false;
+        cache_text.clear();
+        cache_tokens.clear();
+        cache_mtp_synced = false;
         std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"internal error: %s\"}\n", json_escape(ex.what()).c_str());
         std::fflush(json_fp);
       }

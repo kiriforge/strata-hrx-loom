@@ -81,6 +81,7 @@ _MUSE_HEADERS = (
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
 DEFAULT_REQUEST_TIMEOUT = 60.0
 DEFAULT_ENGINE_READ_TIMEOUT = float(os.environ.get("STRATA_HRX_ENGINE_TIMEOUT", "120") or "120")
+DEFAULT_ENGINE_FIRST_TOKEN_TIMEOUT = float(os.environ.get("STRATA_HRX_FIRST_TOKEN_TIMEOUT", "600") or "600")
 DEFAULT_ENGINE_STARTUP_TIMEOUT = float(os.environ.get("STRATA_HRX_STARTUP_TIMEOUT", "300") or "300")
 DEFAULT_MAX_SEQ_ESTIMATE = 4096
 DEFAULT_CHAT_CACHE_SIZE = 64
@@ -1213,6 +1214,7 @@ class EngineWorker:
         self._stdout_q: queue.Queue = queue.Queue()
         self._stdout_thread: threading.Thread | None = None
         self.read_timeout: float = DEFAULT_ENGINE_READ_TIMEOUT
+        self.first_token_timeout: float = max(DEFAULT_ENGINE_FIRST_TOKEN_TIMEOUT, DEFAULT_ENGINE_READ_TIMEOUT)
         self.startup_timeout: float = DEFAULT_ENGINE_STARTUP_TIMEOUT
 
         with self.lock:
@@ -1445,10 +1447,12 @@ class EngineWorker:
 
                     finished = False
                     crashed = False
+                    got_first_event = False
                     try:
                         while True:
+                            cur_timeout = self.read_timeout if got_first_event else max(self.first_token_timeout, self.read_timeout)
                             try:
-                                line = self._read_stdout_line_locked(self.read_timeout)
+                                line = self._read_stdout_line_locked(cur_timeout)
                             except (OSError, ValueError, TimeoutError) as e:
                                 crashed = True
                                 finished = True
@@ -1473,6 +1477,7 @@ class EngineWorker:
                                 ev = json.loads(line)
                             except json.JSONDecodeError:
                                 continue
+                            got_first_event = True
                             if ev.get("event") in ("done", "error"):
                                 finished = True
                             yield ev
@@ -1677,6 +1682,7 @@ def make_handler(
     chat_prefix_cache: bool = True,
     chat_cache: ChatHistoryCache | None = None,
     chat_template: str = "auto",
+    cors_origin: str = "",
 ):
     active_cache = chat_cache if chat_cache is not None else (
         ChatHistoryCache(DEFAULT_CHAT_CACHE_SIZE) if (chat_prefix_cache and not raw_think) else None
@@ -1719,12 +1725,40 @@ def make_handler(
         def log_message(self, fmt, *args):
             print(f"[HTTP] {self.address_string()} - {fmt % args}", flush=True)
 
+        def _send_cors(self):
+            if cors_origin:
+                self.send_header("Access-Control-Allow-Origin", cors_origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, anthropic-version")
+
+        def _is_cross_origin_request(self) -> bool:
+            origin = (self.headers.get("Origin") or "").strip()
+            if not origin:
+                return False
+            if cors_origin and (cors_origin == "*" or origin == cors_origin):
+                return False
+            host = (self.headers.get("Host") or "").strip()
+            if host and origin in (f"http://{host}", f"https://{host}"):
+                return False
+            return True
+
+        def _check_json_content_type(self) -> bool:
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(
+                    415,
+                    {"error": {"message": f"Unsupported or missing Content-Type: {ctype or '(none)'} (expected application/json)", "type": "invalid_request_error"}},
+                    close=True,
+                )
+                return False
+            return True
+
         def _send_json(self, code: int, obj: dict, close: bool = False):
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self._send_cors()
             if close:
                 self.send_header("Connection", "close")
                 self.close_connection = True
@@ -1801,9 +1835,8 @@ def make_handler(
 
         def do_OPTIONS(self):
             self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, anthropic-version")
+            self._send_cors()
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_GET(self):
@@ -1909,7 +1942,7 @@ def make_handler(
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
-                self.send_header("Access-Control-Allow-Origin", "*")
+                self._send_cors()
                 self.end_headers()
                 try:
                     self._send_anthropic_sse("message_start", {
@@ -2069,6 +2102,9 @@ def make_handler(
         def do_POST(self):
             path = self.path.split("?", 1)[0]
             if path == "/api/unload":
+                if self._is_cross_origin_request():
+                    self._send_json(403, {"error": {"message": "Cross-origin /api/unload request rejected", "type": "permission_error"}}, close=True)
+                    return
                 if not self._check_auth(path):
                     return
                 try:
@@ -2088,11 +2124,13 @@ def make_handler(
                 return
             if not self._check_auth(path):
                 return
+            if path not in ("/v1/messages", "/v1/chat/completions", "/v1/completions"):
+                self._send_json(404, {"error": {"message": f"Unknown endpoint: {path}"}}, close=True)
+                return
+            if not self._check_json_content_type():
+                return
             if path == "/v1/messages":
                 self._handle_anthropic_messages()
-                return
-            if path not in ("/v1/chat/completions", "/v1/completions"):
-                self._send_json(404, {"error": {"message": f"Unknown endpoint: {path}"}}, close=True)
                 return
             try:
                 req = self._read_json()
@@ -2153,7 +2191,7 @@ def make_handler(
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
-                self.send_header("Access-Control-Allow-Origin", "*")
+                self._send_cors()
                 self.end_headers()
 
                 splitter = make_stream_splitter(resolved_tmpl) if (is_chat and not raw_think) else None
@@ -2649,6 +2687,7 @@ def _run_self_test() -> int:
             try:
                 s.sendall(
                     f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    f"Content-Type: application/json\r\n"
                     f"Authorization: Bearer secret-123\r\nContent-Length: {raw_cl}\r\n\r\n".encode("ascii")
                 )
                 resp_head = s.recv(4096).decode("utf-8", errors="replace")
@@ -3318,6 +3357,7 @@ def main():
     ap.add_argument("--raw-think", action="store_true", help="Do not separate <think>...</think> into reasoning_content")
     ap.add_argument("--no-chat-prefix-cache", action="store_true", help="Disable multi-turn <think> restoration LRU cache")
     ap.add_argument("--api-key", default=os.environ.get("STRATA_HRX_API_KEY", "").strip(), help="Optional Bearer/x-api-key API key for /v1/* (or STRATA_HRX_API_KEY)")
+    ap.add_argument("--cors-origin", default=os.environ.get("STRATA_HRX_CORS_ORIGIN", "").strip(), help="Optional Access-Control-Allow-Origin header value (disabled by default, or STRATA_HRX_CORS_ORIGIN)")
     ap.add_argument("--max-body-bytes", type=int, default=env_max_body_bytes, help="Max HTTP request body size in bytes (or STRATA_HRX_MAX_BODY_BYTES)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8088)
@@ -3404,6 +3444,7 @@ def main():
             max_body_bytes=args.max_body_bytes,
             chat_prefix_cache=not args.no_chat_prefix_cache,
             chat_template=args.chat_template,
+            cors_origin=args.cors_origin,
         ),
     )
 

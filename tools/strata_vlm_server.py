@@ -61,8 +61,10 @@ def default_stop_sequences(chat_format):
 
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
-DEFAULT_READ_TIMEOUT = 120.0
-DEFAULT_STARTUP_TIMEOUT = 300.0
+DEFAULT_READ_TIMEOUT = float(os.environ.get("STRATA_HRX_ENGINE_TIMEOUT", "120") or "120")
+DEFAULT_FIRST_TOKEN_TIMEOUT = float(os.environ.get("STRATA_HRX_FIRST_TOKEN_TIMEOUT", "600") or "600")
+DEFAULT_STARTUP_TIMEOUT = float(os.environ.get("STRATA_HRX_STARTUP_TIMEOUT", "300") or "300")
+DEFAULT_IMAGE_MAX_PIXELS_CAP = 4 * 1024 * 1024
 
 
 def _validate_public_http_url(url):
@@ -81,8 +83,7 @@ def _validate_public_http_url(url):
         raise ValueError("Remote image host resolved to no addresses")
     for _, _, _, _, sockaddr in infos:
         ip = ipaddress.ip_address(sockaddr[0])
-        if (ip.is_private or ip.is_loopback or ip.is_link_local or
-                ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+        if (not ip.is_global) or ip.is_multicast:
             raise ValueError(f"Blocked non-public remote image IP: {ip}")
 
 
@@ -275,11 +276,12 @@ def flatten_openai_messages(messages, chat_format="generic"):
 class StrataStdioBackend:
     """Thread-safe controller for a resident `strata_hrx_mtp --serve-stdio` subprocess."""
 
-    def __init__(self, cmd, model_id="strata-hrx-loom", chat_format="auto", read_timeout=DEFAULT_READ_TIMEOUT):
+    def __init__(self, cmd, model_id="strata-hrx-loom", chat_format="auto", read_timeout=DEFAULT_READ_TIMEOUT, first_token_timeout=DEFAULT_FIRST_TOKEN_TIMEOUT):
         self.cmd = list(cmd)
         self.model_id = model_id
         self._chat_format_arg = chat_format
         self.read_timeout = float(read_timeout)
+        self.first_token_timeout = max(float(first_token_timeout), self.read_timeout)
         self.lock = threading.Lock()
         self.proc = None
         self._stdout_q = queue.Queue()
@@ -381,11 +383,14 @@ class StrataStdioBackend:
                 raise RuntimeError(f"Backend startup error: {ev.get('message')}")
 
     def health(self):
-        with self.lock:
-            self._ensure_alive_locked()
-            self.proc.stdin.write(json.dumps({"cmd": "health"}) + "\n")
-            self.proc.stdin.flush()
-            return self._read_event_locked(timeout=15.0)
+        proc = self.proc
+        alive = (proc is not None and proc.poll() is None)
+        return {
+            "status": "ok" if alive else "degraded",
+            "alive": alive,
+            "busy": self.lock.locked(),
+            "arch": self.ready_info.get("arch", ""),
+        }
 
     def generate_stream(self, req_payload):
         """Yields (event_dict) from backend until 'done' or 'error', draining on early close."""
@@ -398,9 +403,12 @@ class StrataStdioBackend:
                 self._cleanup_proc_locked()
                 raise RuntimeError(f"strata_hrx_mtp stdin write failed: {exc}") from exc
             finished = False
+            got_first_event = False
             try:
                 while True:
-                    ev = self._read_event_locked()
+                    cur_timeout = self.read_timeout if got_first_event else self.first_token_timeout
+                    ev = self._read_event_locked(timeout=cur_timeout)
+                    got_first_event = True
                     if ev.get("event") in ("done", "error"):
                         finished = True
                     yield ev
@@ -440,7 +448,8 @@ def _model_descriptor(backend):
     }
 
 
-def make_handler(backend, api_key="", allow_remote_images=False, allow_local_dirs=None, cors_origin=""):
+def make_handler(backend, api_key="", allow_remote_images=False, allow_local_dirs=None, cors_origin="", max_image_pixels=0):
+    effective_max_pixels_cap = int(max_image_pixels) if int(max_image_pixels or 0) > 0 else DEFAULT_IMAGE_MAX_PIXELS_CAP
     class OpenAIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         timeout = 60.0
@@ -454,25 +463,28 @@ def make_handler(backend, api_key="", allow_remote_images=False, allow_local_dir
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
-        def _send_json(self, code, obj):
+        def _send_json(self, code, obj, close=False):
             body = json.dumps(obj).encode("utf-8")
             self.send_response(code)
             self._send_cors()
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_error_json(self, code, message, err_type="invalid_request_error", err_code=None):
-            self._send_json(code, {"error": {"message": message, "type": err_type, "code": err_code}})
+        def _send_error_json(self, code, message, err_type="invalid_request_error", err_code=None, close=False):
+            self._send_json(code, {"error": {"message": message, "type": err_type, "code": err_code}}, close=close)
 
-        def _check_auth(self):
+        def _check_auth(self, close_on_fail=False):
             if not api_key:
                 return True
             hdr = self.headers.get("Authorization", "")
             token = hdr[7:].strip() if hdr.startswith("Bearer ") else ""
             if not token or not hmac.compare_digest(token, api_key):
-                self._send_error_json(401, "Invalid or missing Bearer API key", "authentication_error", "invalid_api_key")
+                self._send_error_json(401, "Invalid or missing Bearer API key", "authentication_error", "invalid_api_key", close=close_on_fail)
                 return False
             return True
 
@@ -535,7 +547,9 @@ def make_handler(backend, api_key="", allow_remote_images=False, allow_local_dir
             elif default_stops:
                 req["stop"] = list(default_stops)
             if "image_max_pixels" in body:
-                req["image_max_pixels"] = int(body["image_max_pixels"])
+                req_mp = int(body["image_max_pixels"])
+                if req_mp > 0:
+                    req["image_max_pixels"] = min(req_mp, effective_max_pixels_cap)
             return req
 
         def _handle_completions(self, body):
@@ -635,20 +649,20 @@ def make_handler(backend, api_key="", allow_remote_images=False, allow_local_dir
             })
 
         def do_POST(self):
-            if not self._check_auth():
+            if not self._check_auth(close_on_fail=True):
                 return
             path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
             if path not in ("/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions"):
-                self._send_error_json(404, f"Unknown path: {self.path}")
+                self._send_error_json(404, f"Unknown path: {self.path}", close=True)
                 return
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
-                self._send_error_json(415, f"Unsupported or missing Content-Type: {ctype or '(none)'} (expected application/json)")
+                self._send_error_json(415, f"Unsupported or missing Content-Type: {ctype or '(none)'} (expected application/json)", close=True)
                 return
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
                 if clen < 0 or clen > MAX_BODY_BYTES:
-                    self._send_error_json(413, f"Request body exceeds {MAX_BODY_BYTES} bytes limit")
+                    self._send_error_json(413, f"Request body exceeds {MAX_BODY_BYTES} bytes limit", close=True)
                     return
                 raw = self.rfile.read(clen) if clen > 0 else b"{}"
                 body = json.loads(raw.decode("utf-8"))
@@ -789,8 +803,8 @@ def make_handler(backend, api_key="", allow_remote_images=False, allow_local_dir
     return OpenAIHandler
 
 
-def build_server(backend, host="127.0.0.1", port=8080, api_key="", allow_remote_images=False, allow_local_dirs=None, cors_origin=""):
-    return ThreadingHTTPServer((host, port), make_handler(backend, api_key=api_key, allow_remote_images=allow_remote_images, allow_local_dirs=allow_local_dirs, cors_origin=cors_origin))
+def build_server(backend, host="127.0.0.1", port=8080, api_key="", allow_remote_images=False, allow_local_dirs=None, cors_origin="", max_image_pixels=0):
+    return ThreadingHTTPServer((host, port), make_handler(backend, api_key=api_key, allow_remote_images=allow_remote_images, allow_local_dirs=allow_local_dirs, cors_origin=cors_origin, max_image_pixels=max_image_pixels))
 
 
 def main():
@@ -834,7 +848,8 @@ def main():
     backend = StrataStdioBackend(cmd, model_id=model_id, chat_format=args.chat_format)
     srv = build_server(backend, host=args.host, port=args.port,
                        api_key=args.api_key, allow_remote_images=args.allow_remote_images,
-                       allow_local_dirs=args.allow_local_dir, cors_origin=args.cors_origin)
+                       allow_local_dirs=args.allow_local_dir, cors_origin=args.cors_origin,
+                       max_image_pixels=args.image_max_pixels)
     actual_port = srv.server_address[1]
     print(f"[STRATA-HTTP] Ready on http://{args.host}:{actual_port}/v1 (model={model_id}, chat_format={backend.chat_format}, auth={'on' if args.api_key else 'off'}, remote_img={'on' if args.allow_remote_images else 'off'})", flush=True)
     try:
