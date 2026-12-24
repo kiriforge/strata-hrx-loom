@@ -1665,7 +1665,10 @@ struct DFlashDrafter {
     discard_pending_inject();
     char err[512] = {};
     int32_t meta[4] = {m_actual, base_pos, max_seq_cap, 0};
-    hrx_hal_buffer_upload(rt, inj_pf_meta, meta, sizeof(meta), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, inj_pf_meta, meta, sizeof(meta), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DFLASH] upload inj_pf_meta: %s\n", err);
+      std::exit(1);
+    }
     double gu = 0.0;
     if (hrx_hal_cmdbuf_execute(rt, inj_pf_cmd, &gu, err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DFLASH] inj_pf_cmd exec: %s\n", err);
@@ -1677,7 +1680,10 @@ struct DFlashDrafter {
   void inject_context_ver(int m_actual, int32_t base_pos, double* out_gpu_us = nullptr) {
     char err[512] = {};
     int32_t meta[4] = {m_actual, base_pos, max_seq_cap, 0};
-    hrx_hal_buffer_upload(rt, inj_ver_meta, meta, sizeof(meta), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, inj_ver_meta, meta, sizeof(meta), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DFLASH] upload inj_ver_meta: %s\n", err);
+      std::exit(1);
+    }
     double gu = 0.0;
     if (hrx_hal_cmdbuf_execute(rt, inj_ver_cmd, &gu, err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DFLASH] inj_ver_cmd exec: %s\n", err);
@@ -1760,12 +1766,18 @@ struct DFlashDrafter {
       std::exit(1);
     }
     int32_t meta[4] = {B, base_pos, max_seq_cap, 0};
-    hrx_hal_buffer_upload(rt, dr_meta, meta, sizeof(meta), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, dr_meta, meta, sizeof(meta), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DFLASH] upload dr_meta: %s\n", err);
+      std::exit(1);
+    }
 
     double gu = 0.0;
     if (has_pending_inj_ver && inj_and_draft_cmd) {
       int32_t imeta[4] = {pending_inj_ver_m, pending_inj_ver_pos, max_seq_cap, 0};
-      hrx_hal_buffer_upload(rt, inj_ver_meta, imeta, sizeof(imeta), err, sizeof(err));
+      if (hrx_hal_buffer_upload(rt, inj_ver_meta, imeta, sizeof(imeta), err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DFLASH] upload inj_ver_meta (fused): %s\n", err);
+        std::exit(1);
+      }
       discard_pending_inject();
       if (hrx_hal_cmdbuf_execute(rt, inj_and_draft_cmd, &gu, err, sizeof(err)) != 0) {
         std::fprintf(stderr, "FATAL [DFLASH] inj_and_draft_cmd exec: %s\n", err);

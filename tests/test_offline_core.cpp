@@ -2493,6 +2493,104 @@ int main() {
     std::filesystem::remove_all(kdir, kec);
     std::printf("[PASS] test_kernel_disk_cache\n");
   }
+  {
+    // p15 P2 regression: disk prefix cache LRU cap eviction preserves keep_path and non-.hrxkv files
+    namespace fs = std::filesystem;
+    fs::path d = fs::temp_directory_path() / "strata_test_kv_disk_lru_p17";
+    std::error_code ec;
+    fs::remove_all(d, ec);
+    fs::create_directories(d, ec);
+    assert(!ec);
+
+    auto write_sized = [&](const fs::path& p, size_t n, std::chrono::seconds age_offset) {
+      std::ofstream ofs(p, std::ios::binary);
+      assert(ofs.is_open());
+      std::string buf(n, 'x');
+      ofs.write(buf.data(), (std::streamsize)buf.size());
+      ofs.close();
+      auto now_ft = fs::file_time_type::clock::now();
+      fs::last_write_time(p, now_ft - age_offset, ec);
+      assert(!ec);
+    };
+
+    fs::path oldest = d / "a_oldest.hrxkv";
+    fs::path middle = d / "b_middle.hrxkv";
+    fs::path newest = d / "c_newest.hrxkv";
+    fs::path other  = d / "notes.txt";
+    write_sized(oldest, 1024, std::chrono::seconds(300));
+    write_sized(middle, 1024, std::chrono::seconds(200));
+    write_sized(newest, 1024, std::chrono::seconds(10));
+    write_sized(other,  4096, std::chrono::seconds(400));
+
+    // Cap at 2100 B: oldest (1024 B) must be evicted; middle + newest (2048 B) and notes.txt must stay
+    size_t evicted = strata::cache::KvPrefixCache::prune_disk_cache_dir(d, 2100, newest);
+    assert(evicted == 1);
+    assert(!fs::exists(oldest));
+    assert(fs::exists(middle));
+    assert(fs::exists(newest));
+    assert(fs::exists(other));
+
+    // Cap at 500 B with keep_path = newest: middle evicted, newest kept even though > 500 B
+    size_t evicted2 = strata::cache::KvPrefixCache::prune_disk_cache_dir(d, 500, newest);
+    assert(evicted2 == 1);
+    assert(!fs::exists(middle));
+    assert(fs::exists(newest));
+    assert(fs::exists(other));
+
+    fs::remove_all(d, ec);
+    std::printf("[PASS] test_kv_prefix_disk_lru_cap\n");
+  }
+  {
+    // p17: truncated/mismatched KV prefix blob & corrupted disk entry must fail cleanly without partial state
+    namespace fs = std::filesystem;
+    fs::path d = fs::temp_directory_path() / "strata_test_kv_corrupt_p17";
+    std::error_code ec;
+    fs::remove_all(d, ec);
+    fs::create_directories(d, ec);
+    assert(!ec);
+
+    strata::cache::PrefixFingerprint env{};
+    strata::cache::init_fingerprint_magic(env);
+    env.model_size_bytes = 123456;
+    env.model_name_hash = strata::cache::fnv64_str("test_model.gguf");
+    env.arch_hash = strata::cache::fnv64_str("llama");
+    env.n_layer = 2;
+    env.n_kv = 2;
+    env.head_dim = 64;
+    env.kv_type = 0;
+    env.max_seq = 128;
+    env.layer_caps_hash = 999;
+
+    std::vector<int32_t> toks = {1, 2, 3, 4};
+    std::vector<uint8_t> blob(64, 0x5A);
+    strata::cache::PrefixFingerprint fp = env;
+    fp.valid_tokens = (uint32_t)toks.size();
+    fp.tokens_hash = strata::cache::fnv64_i32_vec(toks);
+    fp.blob_bytes = (uint64_t)blob.size();
+    fp.blob_fnv64 = strata::cache::fnv64_bytes(blob.data(), blob.size());
+    std::string written_path;
+    assert(strata::cache::KvPrefixCache::write_entry_atomic(d.string(), fp, toks, blob, &written_path));
+    assert(!written_path.empty());
+
+    // Valid read must succeed first
+    strata::cache::PrefixSlot ok_slot;
+    std::vector<int32_t> query = {1, 2, 3, 4, 5};
+    assert(strata::cache::KvPrefixCache::read_entry_verified(written_path, env, query, ok_slot));
+    assert(ok_slot.kv_blob == blob);
+
+    // Truncate file by 4 bytes -> read_entry_verified must reject cleanly
+    {
+      auto sz = fs::file_size(written_path, ec);
+      assert(!ec && sz > 4);
+      fs::resize_file(written_path, sz - 4, ec);
+      assert(!ec);
+    }
+    strata::cache::PrefixSlot out_slot;
+    assert(!strata::cache::KvPrefixCache::read_entry_verified(written_path, env, query, out_slot));
+
+    fs::remove_all(d, ec);
+    std::printf("[PASS] test_kv_prefix_corrupt_entry_rejection\n");
+  }
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

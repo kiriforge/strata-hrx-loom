@@ -317,35 +317,46 @@ public:
       return false;
     }
     // Enforce 4 GiB disk cache cap by evicting oldest .hrxkv entries.
-    constexpr uint64_t kMaxDiskCacheBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
-    {
-      struct DiskEntry { fs::path p; uint64_t sz; fs::file_time_type mt; };
-      std::vector<DiskEntry> entries;
-      uint64_t total_sz = 0;
-      std::error_code it_ec;
-      for (const auto& de : fs::directory_iterator(fs::path(dir), it_ec)) {
-        if (it_ec) break;
-        if (!de.is_regular_file(it_ec) || de.path().extension() != ".hrxkv") continue;
-        uint64_t sz = de.file_size(it_ec);
-        if (it_ec) continue;
-        auto mt = de.last_write_time(it_ec);
-        if (it_ec) continue;
-        total_sz += sz;
-        entries.push_back({de.path(), sz, mt});
-      }
-      if (total_sz > kMaxDiskCacheBytes && entries.size() > 1) {
-        std::sort(entries.begin(), entries.end(),
-                  [](const DiskEntry& a, const DiskEntry& b) { return a.mt < b.mt; });
-        for (const auto& e : entries) {
-          if (total_sz <= kMaxDiskCacheBytes) break;
-          if (e.p == final_path) continue;
-          std::error_code rm_ec;
-          if (fs::remove(e.p, rm_ec) && !rm_ec && total_sz >= e.sz) total_sz -= e.sz;
+    prune_disk_cache_dir(fs::path(dir), kDefaultMaxDiskCacheBytes, final_path);
+    if (out_path) *out_path = final_path.string();
+    return true;
+  }
+
+  static constexpr uint64_t kDefaultMaxDiskCacheBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+
+  static size_t prune_disk_cache_dir(const std::filesystem::path& dir,
+                                     uint64_t max_bytes,
+                                     const std::filesystem::path& keep_path = {}) {
+    namespace fs = std::filesystem;
+    struct DiskEntry { fs::path p; uint64_t sz; fs::file_time_type mt; };
+    std::vector<DiskEntry> entries;
+    uint64_t total_sz = 0;
+    size_t removed = 0;
+    std::error_code it_ec;
+    for (const auto& de : fs::directory_iterator(dir, it_ec)) {
+      if (it_ec) break;
+      if (!de.is_regular_file(it_ec) || de.path().extension() != ".hrxkv") continue;
+      uint64_t sz = de.file_size(it_ec);
+      if (it_ec) continue;
+      auto mt = de.last_write_time(it_ec);
+      if (it_ec) continue;
+      total_sz += sz;
+      entries.push_back({de.path(), sz, mt});
+    }
+    if (total_sz > max_bytes && entries.size() > 1) {
+      std::sort(entries.begin(), entries.end(),
+                [](const DiskEntry& a, const DiskEntry& b) { return a.mt < b.mt; });
+      for (const auto& e : entries) {
+        if (total_sz <= max_bytes) break;
+        if (!keep_path.empty() && e.p == keep_path) continue;
+        std::error_code rm_ec;
+        if (fs::remove(e.p, rm_ec) && !rm_ec && total_sz >= e.sz) {
+          total_sz -= e.sz;
+          removed++;
         }
       }
     }
-    if (out_path) *out_path = final_path.string();
-    return true;
+    return removed;
   }
 
   static bool read_entry_verified(const std::filesystem::path& path,

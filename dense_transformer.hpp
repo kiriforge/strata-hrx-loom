@@ -3063,7 +3063,10 @@ struct DenseTransformerEngine {
     // KV cache is overwritten monotonically at pos; zeroing is optional for determinism.
     int32_t z = 0;
     char err[256] = {};
-    hrx_hal_buffer_upload(rt, b_pos, &z, sizeof(z), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, b_pos, &z, sizeof(z), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT] reset_states upload b_pos: %s\n", err);
+      std::exit(1);
+    }
   }
 
   uint64_t compute_layer_caps_hash() const noexcept {
@@ -4055,13 +4058,22 @@ struct DenseTransformerEngine {
     char err[512] = {};
     std::vector<float> emb;
     read_embed_row(tok, emb);
-    hrx_hal_buffer_upload(rt, b_x, emb.data(), emb.size() * sizeof(float), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, b_x, emb.data(), emb.size() * sizeof(float), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT] forward_token upload b_x: %s\n", err);
+      std::exit(1);
+    }
     if (has_ple) {
       std::vector<float> ple_row;
       read_ple_embed_row(tok, ple_row);
-      hrx_hal_buffer_upload(rt, b_ple_tok, ple_row.data(), ple_row.size() * sizeof(float), err, sizeof(err));
+      if (hrx_hal_buffer_upload(rt, b_ple_tok, ple_row.data(), ple_row.size() * sizeof(float), err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DT] forward_token upload b_ple_tok: %s\n", err);
+        std::exit(1);
+      }
     }
-    hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT] forward_token upload b_pos: %s\n", err);
+      std::exit(1);
+    }
 
     double gpu_us = 0.0;
     if (full_cmd) {
@@ -4112,18 +4124,30 @@ struct DenseTransformerEngine {
     if (out_gpu_us) *out_gpu_us = gpu_us;
 
     int32_t out_id = 0;
-    hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err));
+    if (hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT] forward_token download b_out_id: %s\n", err);
+      std::exit(1);
+    }
     return out_id;
   }
 
   int32_t forward_embedding(const float* emb, int32_t pos, double* out_gpu_us = nullptr) {
     char err[512] = {};
-    hrx_hal_buffer_upload(rt, b_x, emb, (size_t)cfg.n_embd * sizeof(float), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, b_x, emb, (size_t)cfg.n_embd * sizeof(float), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT] forward_embedding upload b_x: %s\n", err);
+      std::exit(1);
+    }
     if (has_ple) {
       std::vector<float> ple_zero((size_t)cfg.n_layer * (size_t)cfg.ple_dim, 0.0f);
-      hrx_hal_buffer_upload(rt, b_ple_tok, ple_zero.data(), ple_zero.size() * sizeof(float), err, sizeof(err));
+      if (hrx_hal_buffer_upload(rt, b_ple_tok, ple_zero.data(), ple_zero.size() * sizeof(float), err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DT] forward_embedding upload b_ple_tok: %s\n", err);
+        std::exit(1);
+      }
     }
-    hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT] forward_embedding upload b_pos: %s\n", err);
+      std::exit(1);
+    }
 
     double gpu_us = 0.0;
     if (full_cmd) {
@@ -4174,7 +4198,10 @@ struct DenseTransformerEngine {
     if (out_gpu_us) *out_gpu_us = gpu_us;
 
     int32_t out_id = 0;
-    hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err));
+    if (hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT] forward_embedding download b_out_id: %s\n", err);
+      std::exit(1);
+    }
     return out_id;
   }
 
@@ -6189,12 +6216,18 @@ struct DenseTransformerEngine {
     if (m_actual != vf_last_meta_m_actual) {
       for (const auto& we : vf_w1_meta_list) {
         int32_t wm[4] = {m_actual, we.sk, we.rows, verify_max_m()};
-        hrx_hal_buffer_upload(rt, we.buf, wm, sizeof(wm), err, sizeof(err));
+        if (hrx_hal_buffer_upload(rt, we.buf, wm, sizeof(wm), err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [DT-VF] upload vf_w1_meta: %s\n", err);
+          std::exit(1);
+        }
       }
       int32_t n_taps = (int32_t)df_target_layers.size();
       for (int32_t i = 0; i < n_taps; ++i) {
         int32_t pm[4] = {m_actual, i, n_taps, 0};
-        hrx_hal_buffer_upload(rt, df_pack_meta_ver[(size_t)i], pm, sizeof(pm), err, sizeof(err));
+        if (hrx_hal_buffer_upload(rt, df_pack_meta_ver[(size_t)i], pm, sizeof(pm), err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [DT-VF] upload df_pack_meta_ver[%d]: %s\n", i, err);
+          std::exit(1);
+        }
       }
       vf_last_meta_m_actual = m_actual;
     }
@@ -6458,7 +6491,10 @@ struct DenseTransformerEngine {
         int32_t n_taps = (int32_t)df_target_layers.size();
         for (int32_t i = 0; i < n_taps; ++i) {
           int32_t pm[4] = {(int32_t)chunk, i, n_taps, 0};
-          hrx_hal_buffer_upload(rt, df_pack_meta_pf[(size_t)i], pm, sizeof(pm), err, sizeof(err));
+          if (hrx_hal_buffer_upload(rt, df_pack_meta_pf[(size_t)i], pm, sizeof(pm), err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL [DT-PF] upload df_pack_meta_pf[%d]: %s\n", i, err);
+            std::exit(1);
+          }
         }
       }
       double u = 0.0;
@@ -6554,7 +6590,10 @@ struct DenseTransformerEngine {
     if (out_gpu_us) *out_gpu_us = gpu_us_total;
 
     int32_t out_id = 0;
-    hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err));
+    if (hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT-PF] download b_out_id: %s\n", err);
+      std::exit(1);
+    }
     return out_id;
   }
 
@@ -6648,7 +6687,10 @@ struct DenseTransformerEngine {
     if (out_gpu_us) *out_gpu_us = gpu_us_total;
 
     int32_t out_id = 0;
-    hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err));
+    if (hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT-PF] download b_out_id (emb): %s\n", err);
+      std::exit(1);
+    }
     return out_id;
   }
 };

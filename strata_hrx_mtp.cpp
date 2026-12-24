@@ -3858,7 +3858,10 @@ struct Engine {
     if (out_gpu_us) *out_gpu_us = gpu_us_total;
     if (out_mtp_kv_us) *out_mtp_kv_us = mtp_kv_us_total;
     int32_t out_id = -1;
-    hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err));
+    if (hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL prefill download b_out_id: %s\n", err);
+      std::exit(1);
+    }
     return out_id;
   }
 
@@ -3943,7 +3946,10 @@ struct Engine {
   void copy_r_slice_to_mtp_h(int32_t one_based_idx) {
     char err[512] = {};
     double gpu_us = 0.0;
-    hrx_hal_buffer_upload(rt, b_n_acc, &one_based_idx, sizeof(one_based_idx), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, b_n_acc, &one_based_idx, sizeof(one_based_idx), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL copy_r_slice_to_h upload b_n_acc: %s\n", err);
+      std::exit(1);
+    }
     if (hrx_hal_cmdbuf_execute(rt, copy_r_slice_to_h_cmd, &gpu_us, err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL copy_r_slice_to_h: %s\n", err);
       std::exit(1);
@@ -3954,8 +3960,11 @@ struct Engine {
     char err[512] = {};
     float emb_f32[2048];
     read_embed_row(model, tok, emb_f32);
-    hrx_hal_buffer_upload(rt, b_emb_1, emb_f32, sizeof(emb_f32), err, sizeof(err));
-    hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, b_emb_1, emb_f32, sizeof(emb_f32), err, sizeof(err)) != 0 ||
+        hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL draft_mtp_one upload: %s\n", err);
+      std::exit(1);
+    }
     double gpu_us = 0.0;
     if (hrx_hal_cmdbuf_execute(rt, draft_cmd, &gpu_us, err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL draft_cmd: %s\n", err);
@@ -3963,7 +3972,10 @@ struct Engine {
     }
     if (out_gpu_us) *out_gpu_us = gpu_us;
     int32_t did = -1;
-    hrx_hal_buffer_download(rt, b_draft_id, &did, sizeof(did), err, sizeof(err));
+    if (hrx_hal_buffer_download(rt, b_draft_id, &did, sizeof(did), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL draft_mtp_one download b_draft_id: %s\n", err);
+      std::exit(1);
+    }
     return did;
   }
 
@@ -3981,20 +3993,29 @@ struct Engine {
       for (int c = 0; c < 4; ++c) std::memcpy(rdst + c * 2048, emb, 2048 * sizeof(float));
       compute_ple_row(model, ngram, ngram_data_off, tokens[t], tmp_prev, ple_t4.data() + (size_t)t * 2048);
     }
-    hrx_hal_buffer_upload(rt, b_R_t4, r_t4.data(), r_t4.size() * sizeof(float), err, sizeof(err));
-    hrx_hal_buffer_upload(rt, b_ple_emb_t4, ple_t4.data(), ple_t4.size() * sizeof(float), err, sizeof(err));
-    hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, b_R_t4, r_t4.data(), r_t4.size() * sizeof(float), err, sizeof(err)) != 0 ||
+        hrx_hal_buffer_upload(rt, b_ple_emb_t4, ple_t4.data(), ple_t4.size() * sizeof(float), err, sizeof(err)) != 0 ||
+        hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL verify_t4_batch upload: %s\n", err);
+      std::exit(1);
+    }
     if (hrx_hal_cmdbuf_execute(rt, verify_t4_cmd, &out_gpu_us, err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL verify_t4_cmd: %s\n", err);
       std::exit(1);
     }
     preds_out.resize(4);
-    hrx_hal_buffer_download(rt, b_pred4, preds_out.data(), 4 * sizeof(int32_t), err, sizeof(err));
+    if (hrx_hal_buffer_download(rt, b_pred4, preds_out.data(), 4 * sizeof(int32_t), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL verify_t4_batch download b_pred4: %s\n", err);
+      std::exit(1);
+    }
   }
 
   void commit_t4_exact(int32_t n_acc, double& out_gpu_us) {
     char err[512] = {};
-    hrx_hal_buffer_upload(rt, b_n_acc, &n_acc, sizeof(n_acc), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, b_n_acc, &n_acc, sizeof(n_acc), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL commit_t4_exact upload b_n_acc: %s\n", err);
+      std::exit(1);
+    }
     if (hrx_hal_cmdbuf_execute(rt, commit_t4_cmd, &out_gpu_us, err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL commit_t4_cmd: %s\n", err);
       std::exit(1);
@@ -4184,9 +4205,12 @@ struct Engine {
     prev[1] = tok;
 
     // 3. Upload R, ple_emb, pos
-    hrx_hal_buffer_upload(rt, b_R, r_host, sizeof(r_host), err, sizeof(err));
-    hrx_hal_buffer_upload(rt, b_ple_emb, ple_emb, sizeof(ple_emb), err, sizeof(err));
-    hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err));
+    if (hrx_hal_buffer_upload(rt, b_R, r_host, sizeof(r_host), err, sizeof(err)) != 0 ||
+        hrx_hal_buffer_upload(rt, b_ple_emb, ple_emb, sizeof(ple_emb), err, sizeof(err)) != 0 ||
+        hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL forward_token upload R/ple/pos: %s\n", err);
+      std::exit(1);
+    }
     double th1 = now_ms();
     if (out_host_us) *out_host_us = (th1 - th0) * 1000.0;
 
@@ -4209,7 +4233,10 @@ struct Engine {
         }
         gpu_us += eu;
         if (l == 0 || l == 1 || l == 3 || l == 10 || l == 39) {
-          hrx_hal_buffer_download(rt, b_R, rtmp.data(), 8192 * 4, err, sizeof(err));
+          if (hrx_hal_buffer_download(rt, b_R, rtmp.data(), 8192 * 4, err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL debug download b_R layer %d: %s\n", l, err);
+            std::exit(1);
+          }
           double l2 = 0; int nans = 0;
           for (float v : rtmp) { if (!std::isfinite(v)) nans++; else l2 += (double)v * v; }
           std::printf("  [DBG pos=%d blk.%02d] R_l2=%.4f nans=%d r0=%.4f\n", pos, l, std::sqrt(l2), nans, rtmp[0]);
@@ -4286,7 +4313,10 @@ struct Engine {
     if (out_gpu_us) *out_gpu_us = gpu_us;
 
     int32_t out_id = -1;
-    hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err));
+    if (hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL forward_token download b_out_id: %s\n", err);
+      std::exit(1);
+    }
     return out_id;
   }
 
@@ -7189,7 +7219,10 @@ int main(int argc, char** argv) {
   std::vector<TopEntry> top5;
   if (check_oracle) {
     std::vector<float> logits(248320);
-    hrx_hal_buffer_download(eng.rt, eng.b_logits, logits.data(), logits.size() * 4, err, sizeof(err));
+    if (hrx_hal_buffer_download(eng.rt, eng.b_logits, logits.data(), logits.size() * 4, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL oracle download b_logits: %s\n", err);
+      std::exit(1);
+    }
     float mx = -1e30f;
     for (float v : logits) if (v > mx) mx = v;
     double sum_exp = 0.0;
