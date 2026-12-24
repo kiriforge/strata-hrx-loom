@@ -4785,7 +4785,7 @@ static int run_dense_transformer(GgufFile& model,
     if (!kv_type_str.empty()) {
       strata::dt::KvType kvt = strata::dt::KV_F32;
       if (!strata::dt::parse_kv_type(kv_type_str, kvt)) {
-        std::fprintf(stderr, "FATAL [DT] invalid --kv-type '%s' (expected f32|f16|q8_0)\n", kv_type_str.c_str());
+        std::fprintf(stderr, "FATAL [DT] invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0)\n", kv_type_str.c_str());
         hrx_hal_runtime_destroy(rt);
         return 1;
       }
@@ -6100,7 +6100,7 @@ int main(int argc, char** argv) {
           "  --bench-pp-iters <N>    Warm median iterations for --bench-pp (default: 5, env: STRATA_HRX_BENCH_PP_ITERS)\n"
           "  --vram-budget-mb <N>    VRAM budget in MiB (0 = auto from HAL free VRAM - 1536 MiB, env: STRATA_HRX_VRAM_BUDGET_MB)\n"
           "  --offload <mode>        Weight offload policy: auto|gtt|staging|none (default: auto, env: STRATA_HRX_OFFLOAD)\n"
-          "  --kv-type <type>        Dense KV cache type: f32|f16|q8_0 (env: STRATA_HRX_KV_TYPE)\n"
+          "  --kv-type <type>        Dense KV cache type: f32|f16|q8_0|q4_0 (env: STRATA_HRX_KV_TYPE)\n"
           "  --kv-offload <mode>     Dense KV cache placement: auto|vram|gtt (default: auto, env: STRATA_HRX_KV_OFFLOAD)\n"
           "  --dflash <path.gguf>    DFlash-2 block-diffusion drafter GGUF (env: STRATA_HRX_DFLASH)\n"
           "  --dflash-block <N>      Override DFlash-2 block size (default: GGUF dflash.block_size, env: STRATA_HRX_DFLASH_BLOCK)\n"
@@ -6446,7 +6446,7 @@ int main(int argc, char** argv) {
   if (!kv_type_str.empty()) {
     strata::dt::KvType kvt = strata::dt::KV_F32;
     if (!strata::dt::parse_kv_type(kv_type_str, kvt)) {
-      std::fprintf(stderr, "FATAL invalid --kv-type '%s' (expected f32|f16|q8_0)\n", kv_type_str.c_str());
+      std::fprintf(stderr, "FATAL invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0)\n", kv_type_str.c_str());
       return 1;
     }
     eng.kv_type = kvt;

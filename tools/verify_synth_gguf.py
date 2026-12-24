@@ -793,6 +793,8 @@ def build_synth_model(name: str, seed: int) -> Tuple[dict, List[Tuple[str, int, 
         add_1d("output_norm.weight", n_embd)
         add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
 
+    elif name == "synth_kv_q4_0":
+        return build_synth_model("synth_q40_iq4nl_q3k", seed)
     elif name == "synth_q41_q50_q51":
         # 3 layers exercising all 6 new GPU DP4A kernels (Q4_1 / Q5_0 / Q5_1 GEMV + prefill GEMM)
         arch, n_layer = "llama", 3
@@ -1577,6 +1579,7 @@ def _ppm_to_jpeg(ppm_bytes: bytes) -> bytes:
 ALL_MODELS = [
     ("synth_q40_iq4nl_q3k", 175),
     ("synth_q41_q50_q51", 181),
+    ("synth_kv_q4_0", 193),
     ("synth_mistral3_yarn", 112),
     ("synth_granite", 158),
     ("synth_phi3_longrope", 108),
@@ -1693,7 +1696,7 @@ def main() -> int:
                 "--max-tokens", "2",
                 "--prefill-chunk", str(args.prefill_chunk),
                 "--prefill-wmma", wm,
-                "--kv-type", "f16",
+                "--kv-type", ("q4_0" if mname == "synth_kv_q4_0" else "f16"),
                 "--temp", "0",
                 "--dump-logits", dump_path,
             ]
@@ -1720,7 +1723,8 @@ def main() -> int:
 
             cos0, err0, top0 = compare_logits(ref_steps[0], gpu_steps[0])
             cos1, err1, top1 = compare_logits(ref_steps[1], gpu_steps[1])
-            passed = (cos0 >= args.cos_thresh and cos1 >= args.cos_thresh and top0 and top1)
+            eff_thresh = min(args.cos_thresh, 0.990) if mname == "synth_kv_q4_0" else args.cos_thresh
+            passed = (cos0 >= eff_thresh and cos1 >= eff_thresh and top0 and top1)
             if not passed:
                 all_ok = False
             rows.append((mname, f"{fsize_kb:.1f} KB", wm, cos0, err0, cos1, err1, top0 and top1, "PASS" if passed else "FAIL"))

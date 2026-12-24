@@ -2286,7 +2286,7 @@ static void test_quant_kv_q4_0_foundation() {
   assert(kv_row_bytes(KV_Q4_0, 100) == 0);
   assert(kv_type_has_gpu_kernels(KV_F16));
   assert(kv_type_has_gpu_kernels(KV_Q8_0));
-  assert(!kv_type_has_gpu_kernels(KV_Q4_0));
+  assert(kv_type_has_gpu_kernels(KV_Q4_0));
 
   // Zero-block exactness
   std::vector<float> zeros(64, 0.0f), zeros_out(64, 1.0f);
