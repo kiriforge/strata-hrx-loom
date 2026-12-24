@@ -1233,7 +1233,9 @@ struct DenseConfig {
 
   float effective_rope_scale() const {
     if (rope_scaling_factor <= 0.0f) return 1.0f;
-    if (rope_scaling_type == "linear" || rope_scaling_type == "yarn") return rope_scaling_factor;
+    if (rope_scaling_type == "linear" || rope_scaling_type == "yarn" || rope_scaling_type == "longrope") {
+      return rope_scaling_factor;
+    }
     if (rope_scaling_type.empty() && is_gemma3() && rope_scaling_factor > 1.0f) return rope_scaling_factor;
     return 1.0f;
   }
@@ -1249,35 +1251,48 @@ struct DenseConfig {
   static void compute_rope_cos_sin(std::vector<float>& out, int max_seq_len, uint32_t head_dim_val,
                                    float base, float scale, const std::string& scaling_type = "",
                                    uint32_t orig_ctx_len = 0, const float* rope_factors = nullptr,
-                                   uint32_t rot_dim = 0) {
+                                   uint32_t rot_dim = 0, uint32_t rope_factors_len = 0) {
     uint32_t hd2 = head_dim_val / 2;
     uint32_t rot_pairs = (rot_dim > 0 && rot_dim < head_dim_val) ? (rot_dim / 2) : hd2;
     out.resize((size_t)max_seq_len * hd2 * 2);
     const bool is_yarn = (!rope_factors && scaling_type == "yarn" && scale > 1.0f);
+    const bool is_longrope = (scaling_type == "longrope");
+    const double max_pair_idx = (double)(rot_pairs > 0 ? rot_pairs - 1 : 0);
     double yarn_low = 0.0;
-    double yarn_high = (double)(rot_pairs > 0 ? rot_pairs - 1 : 0);
+    double yarn_high = max_pair_idx;
     double mscale = 1.0;
     if (is_yarn) {
       constexpr double kTwoPi = 6.28318530717958647692;
       double n_ctx_orig = (orig_ctx_len > 0) ? (double)orig_ctx_len : (double)max_seq_len;
-      double log_base = std::log((double)base);
-      auto corr_dim = [&](double n_rot) -> double {
-        return (double)head_dim_val * std::log(n_ctx_orig / (n_rot * kTwoPi)) / (2.0 * log_base);
-      };
-      yarn_low = std::max(0.0, std::floor(corr_dim(32.0)));
-      yarn_high = std::min((double)(rot_pairs > 0 ? rot_pairs - 1 : 0), std::ceil(corr_dim(1.0)));
+      if (base > 1.0f && n_ctx_orig > 0.0) {
+        double log_base = std::log((double)base);
+        auto corr_dim = [&](double n_rot) -> double {
+          return (double)head_dim_val * std::log(n_ctx_orig / (n_rot * kTwoPi)) / (2.0 * log_base);
+        };
+        yarn_low = std::clamp(std::floor(corr_dim(32.0)), 0.0, max_pair_idx);
+        yarn_high = std::clamp(std::ceil(corr_dim(1.0)), yarn_low, max_pair_idx);
+      }
       mscale = 0.1 * std::log((double)scale) + 1.0;
+    } else if (is_longrope && orig_ctx_len > 1) {
+      double lr_scale = (scale > 1.0f) ? (double)scale
+                        : ((max_seq_len > (int)orig_ctx_len) ? ((double)max_seq_len / (double)orig_ctx_len) : 1.0);
+      if (lr_scale > 1.0) {
+        mscale = std::sqrt(1.0 + std::log(lr_scale) / std::log((double)orig_ctx_len));
+      }
     }
+    const uint32_t fac_limit = (rope_factors != nullptr)
+        ? (rope_factors_len > 0 ? rope_factors_len : rot_pairs)
+        : 0u;
     for (int pos = 0; pos < max_seq_len; ++pos) {
       for (uint32_t i = 0; i < hd2; ++i) {
         if (i >= rot_pairs) {
-          out[((size_t)pos * hd2 + i) * 2 + 0] = 1.0f;
+          out[((size_t)pos * hd2 + i) * 2 + 0] = (float)mscale;
           out[((size_t)pos * hd2 + i) * 2 + 1] = 0.0f;
           continue;
         }
         double freq = std::pow((double)base, -2.0 * (double)i / (double)head_dim_val);
         double ang = 0.0;
-        if (rope_factors != nullptr) {
+        if (rope_factors != nullptr && i < fac_limit) {
           double fac = (rope_factors[i] > 0.0f) ? (double)rope_factors[i] : 1.0;
           ang = (double)pos * (freq / fac);
         } else if (is_yarn) {
@@ -2025,9 +2040,11 @@ struct DenseTransformerEngine {
   void build_rope_table(std::vector<float>& out, float base, float scale,
                         const std::string& scaling_type = "", uint32_t orig_ctx_len = 0,
                         const float* rope_factors = nullptr,
-                        uint32_t hd_override = 0, uint32_t rot_dim = 0) const {
+                        uint32_t hd_override = 0, uint32_t rot_dim = 0,
+                        uint32_t rope_factors_len = 0) const {
     uint32_t hd = hd_override ? hd_override : cfg.head_dim;
-    DenseConfig::compute_rope_cos_sin(out, cfg.max_seq, hd, base, scale, scaling_type, orig_ctx_len, rope_factors, rot_dim);
+    DenseConfig::compute_rope_cos_sin(out, cfg.max_seq, hd, base, scale, scaling_type, orig_ctx_len,
+                                      rope_factors, rot_dim, rope_factors_len);
   }
 
   void init(hrx_hal_runtime_t* runtime,
@@ -2164,15 +2181,19 @@ struct DenseTransformerEngine {
           prefer_long ? "rope_factors_long.weight" : "rope_factors_short.weight",
           prefer_long ? "rope_factors_short.weight" : "rope_factors_long.weight"
       };
+      const uint32_t expected_rot_pairs =
+          (cfg.rope_dim_count > 0 && cfg.rope_dim_count < cfg.head_dim) ? (cfg.rope_dim_count / 2) : (cfg.head_dim / 2);
       for (const char* cname : cand) {
         auto it = tmeta.find(cname);
-        if (it != tmeta.end() && !it->second.dims.empty() && it->second.dims[0] == cfg.head_dim / 2) {
+        if (it != tmeta.end() && !it->second.dims.empty() &&
+            (it->second.dims[0] == expected_rot_pairs || it->second.dims[0] == cfg.head_dim / 2)) {
+          uint32_t n_fac = (uint32_t)it->second.dims[0];
           std::vector<uint8_t> raw;
           if (read_tensor_bytes(it->second, raw)) {
-            rope_factors_buf.resize(cfg.head_dim / 2);
-            if (decode_quant_row_f32(it->second.type, raw.data(), raw.size(), cfg.head_dim / 2, rope_factors_buf.data())) {
+            rope_factors_buf.resize(n_fac);
+            if (decode_quant_row_f32(it->second.type, raw.data(), raw.size(), n_fac, rope_factors_buf.data())) {
               rope_factors_ptr = rope_factors_buf.data();
-              if (log_fp) std::fprintf(log_fp, "[DT] LongRoPE active: loaded %s (%u freqs)\n", cname, cfg.head_dim / 2);
+              if (log_fp) std::fprintf(log_fp, "[DT] LongRoPE active: loaded %s (%u freqs)\n", cname, n_fac);
               break;
             }
           }
@@ -2188,7 +2209,7 @@ struct DenseTransformerEngine {
     }
     std::vector<float> cs_g, cs_s;
     build_rope_table(cs_g, cfg.rope_freq_base, eff_rope_scale, cfg.rope_scaling_type, cfg.rope_orig_ctx_len, rope_factors_ptr,
-                     cfg.head_dim, cfg.rope_dim_count);
+                     cfg.head_dim, cfg.rope_dim_count, (uint32_t)rope_factors_buf.size());
     b_cos_sin_global = upload_new_vram(cs_g.data(), cs_g.size() * sizeof(float));
     if (cfg.is_gemma4()) {
       uint32_t swa_hd = cfg.head_dim_swa > 0 ? cfg.head_dim_swa : cfg.head_dim;

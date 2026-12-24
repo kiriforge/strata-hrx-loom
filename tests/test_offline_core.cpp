@@ -2591,6 +2591,38 @@ int main() {
     fs::remove_all(d, ec);
     std::printf("[PASS] test_kv_prefix_corrupt_entry_rejection\n");
   }
+  {
+    // p18: LongRoPE mscale, partial-RoPE rope_factors_len, YaRN uniform mscale on unrotated dims & clamp guard
+    using strata::dt::DenseConfig;
+    DenseConfig lr;
+    lr.rope_scaling_type = "longrope";
+    lr.rope_scaling_factor = 32.0f;
+    assert(std::abs(lr.effective_rope_scale() - 32.0f) < 1e-6f);
+
+    // LongRoPE with partial rotation (head_dim=96, rot_dim=64 -> rot_pairs=32) and scale=32, orig_ctx=4096
+    std::vector<float> fac(32, 1.0f);
+    fac[0] = 2.0f;
+    fac[31] = 4.0f;
+    std::vector<float> cs;
+    DenseConfig::compute_rope_cos_sin(cs, 6, 96, 10000.0f, 32.0f, "longrope", 4096, fac.data(), 64, 32);
+    const double lr_mscale = std::sqrt(1.0 + std::log(32.0) / std::log(4096.0));
+    const double ang0 = 4.0 * (1.0 / 2.0);
+    assert(std::abs((double)cs[(4ULL * 48 + 0) * 2 + 0] - std::cos(ang0) * lr_mscale) < 1e-5);
+    assert(std::abs((double)cs[(4ULL * 48 + 0) * 2 + 1] - std::sin(ang0) * lr_mscale) < 1e-5);
+    // Unrotated pair i=32..47 must carry uniform mscale on cos and 0 on sin
+    assert(std::abs((double)cs[(4ULL * 48 + 32) * 2 + 0] - lr_mscale) < 1e-5);
+    assert(std::abs((double)cs[(4ULL * 48 + 32) * 2 + 1]) < 1e-6);
+
+    // YaRN with partial rotation (head_dim=128, rot_dim=64) + small orig_ctx clamp guard (no NaN/Inf)
+    std::vector<float> cs_y;
+    DenseConfig::compute_rope_cos_sin(cs_y, 4, 128, 1000000.0f, 8.0f, "yarn", 32, nullptr, 64);
+    const double y_mscale = 0.1 * std::log(8.0) + 1.0;
+    for (float v : cs_y) assert(std::isfinite(v));
+    assert(std::abs((double)cs_y[(2ULL * 64 + 32) * 2 + 0] - y_mscale) < 1e-5);
+    assert(std::abs((double)cs_y[(2ULL * 64 + 32) * 2 + 1]) < 1e-6);
+
+    std::printf("[PASS] test_longrope_yarn_partial_rope_fixes\n");
+  }
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
