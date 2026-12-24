@@ -2358,6 +2358,17 @@ int main() {
   test_quant_ext_q4_1_q5_0_q5_1();
   test_q4_1_q5_0_q5_1_swar_dp4a_equivalence();
   test_quant_kv_q4_0_foundation();
+  {
+    assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q4_0, 64));
+    assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q4_0, 128));
+    assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q4_0, 256));
+    assert(!strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q4_0, 80));
+    assert(!strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q4_0, 48));
+    assert(!strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q8_0, 80));
+    assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_F16, 80));
+    assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_F32, 80));
+    std::printf("[PASS] test_kv_type_head_dim_alignment\n");
+  }
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }

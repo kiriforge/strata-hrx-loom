@@ -888,6 +888,10 @@ struct DFlashDrafter {
             uint64_t max_seq,
             FILE* log_fp,
             uint64_t vram_budget_bytes = UINT64_MAX) {
+    if (kvt == dt::KV_Q4_0) {
+      std::fprintf(stderr, "FATAL [DFLASH] --kv-type q4_0 is not supported with --dflash (use f32|f16|q8_0)\n");
+      return false;
+    }
     rt = runtime;
     kernel_dir = kdir;
     kv_type = kvt;

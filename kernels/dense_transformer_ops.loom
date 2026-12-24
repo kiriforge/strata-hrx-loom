@@ -1429,6 +1429,7 @@ func.def inline @dt_store_q4_0_kv_blk(%kv_na: buffer, %blk_idx: index, %lane: in
   %q_c0 = scf.select %lt0, %c0_i, %q_off : i32
   %gt15 = scalar.cmpi sgt, %q_c0, %c15_i : i32
   %q4 = scf.select %gt15, %c15_i, %q_c0 : i32
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   %lds_i = buffer.view %lds[%base] : buffer -> view<[%hd]xi32>
   view.store %q4, %lds_i[%tid] : i32, view<[%hd]xi32>
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)

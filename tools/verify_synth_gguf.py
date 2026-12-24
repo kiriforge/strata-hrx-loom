@@ -812,8 +812,29 @@ def build_synth_model(name: str, seed: int) -> Tuple[dict, List[Tuple[str, int, 
         add_1d("output_norm.weight", n_embd)
         add_2d("output.weight", GGML_Q8_0, vocab, n_embd, scale=0.1)
 
-    elif name == "synth_kv_q4_0":
+    elif name in ("synth_kv_q4_0", "synth_kv_q4_0_nosplit"):
         return build_synth_model("synth_q40_iq4nl_q3k", seed)
+    elif name == "synth_kv_q4_0_neox128":
+        # 2-layer qwen2 (NeoX RoPE, head_dim=128) exercising Q4_0 KV store LDS barrier on Wave32/Wave64
+        arch, n_layer = "qwen2", 2
+        hd128, nh4, nkv2, emb512, ff1024 = 128, 4, 2, 512, 1024
+        kv = _base_kv(arch, n_layer, emb512, ff1024, nh4, nkv2, hd128, vocab, rms_eps)
+        cfg = dict(arch=arch, n_layer=n_layer, n_embd=emb512, n_ff=ff1024, n_head=nh4,
+                   n_head_kv=nkv2, head_dim=hd128, rms_eps=rms_eps, rope_freq_base=10000.0)
+        add_2d("token_embd.weight", GGML_Q8_0, vocab, emb512, scale=0.2)
+        for l in range(n_layer):
+            p = f"blk.{l}."
+            add_1d(p + "attn_norm.weight", emb512)
+            add_2d(p + "attn_q.weight", GGML_Q8_0, nh4 * hd128, emb512)
+            add_2d(p + "attn_k.weight", GGML_Q8_0, nkv2 * hd128, emb512)
+            add_2d(p + "attn_v.weight", GGML_Q8_0, nkv2 * hd128, emb512)
+            add_2d(p + "attn_output.weight", GGML_Q8_0, emb512, nh4 * hd128)
+            add_1d(p + "ffn_norm.weight", emb512)
+            add_2d(p + "ffn_gate.weight", GGML_Q8_0, ff1024, emb512)
+            add_2d(p + "ffn_up.weight", GGML_Q8_0, ff1024, emb512)
+            add_2d(p + "ffn_down.weight", GGML_Q8_0, emb512, ff1024)
+        add_1d("output_norm.weight", emb512)
+        add_2d("output.weight", GGML_Q8_0, vocab, emb512, scale=0.1)
     elif name == "synth_q41_q50_q51":
         # 3 layers exercising all 6 new GPU DP4A kernels (Q4_1 / Q5_0 / Q5_1 GEMV + prefill GEMM)
         arch, n_layer = "llama", 3
@@ -1599,6 +1620,8 @@ ALL_MODELS = [
     ("synth_q40_iq4nl_q3k", 175),
     ("synth_q41_q50_q51", 181),
     ("synth_kv_q4_0", 193),
+    ("synth_kv_q4_0_neox128", 201),
+    ("synth_kv_q4_0_nosplit", 195),
     ("synth_mistral3_yarn", 112),
     ("synth_granite", 158),
     ("synth_phi3_longrope", 108),
@@ -1697,7 +1720,7 @@ def main() -> int:
             gguf_path = os.path.join(work_dir, f"{mname}.gguf")
             write_gguf(gguf_path, kv, tensors)
             fsize_kb = os.path.getsize(gguf_path) / 1024.0
-            ref_kvt = "q4_0" if mname == "synth_kv_q4_0" else "f32"
+            ref_kvt = "q4_0" if mname.startswith("synth_kv_q4_0") else "f32"
             ref_steps, ref_ids = run_fp32_reference(cfg, weights, prompt_ids, n_decode_steps=1, kv_type=ref_kvt)
         assert all(np.all(np.isfinite(s)) for s in ref_steps), f"Non-finite ref logits in {mname}"
 
@@ -1716,7 +1739,7 @@ def main() -> int:
                 "--max-tokens", "2",
                 "--prefill-chunk", str(args.prefill_chunk),
                 "--prefill-wmma", wm,
-                "--kv-type", ("q4_0" if mname == "synth_kv_q4_0" else "f16"),
+                "--kv-type", ("q4_0" if mname.startswith("synth_kv_q4_0") else "f16"),
                 "--temp", "0",
                 "--dump-logits", dump_path,
             ]
@@ -1726,7 +1749,10 @@ def main() -> int:
                     cmd.extend(["--image", ip])
             if args.device:
                 cmd.extend(["--device", args.device])
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            run_env = os.environ.copy()
+            if mname == "synth_kv_q4_0_nosplit":
+                run_env["STRATA_HRX_DECODE_KV_SPLIT"] = "0"
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=run_env)
             if proc.returncode != 0 or not os.path.exists(dump_path):
                 print(f"[FAIL] {mname} (wmma={wm}) rc={proc.returncode}")
                 print("STDOUT:", proc.stdout[-800:])

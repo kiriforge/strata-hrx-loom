@@ -107,6 +107,12 @@ inline bool kv_type_has_gpu_kernels(KvType t) {
   return t == KV_F32 || t == KV_F16 || t == KV_Q8_0 || t == KV_Q4_0;
 }
 
+inline bool kv_type_supports_head_dim(KvType t, uint32_t head_dim) {
+  if (head_dim == 0u) return false;
+  if (t == KV_Q8_0 || t == KV_Q4_0) return (head_dim % 32u) == 0u;
+  return t == KV_F32 || t == KV_F16;
+}
+
 inline uint32_t next_pow2_u32(uint32_t v) {
   if (v <= 1u) return 1u;
   if (v > 0x80000000u) return 0x80000000u;
@@ -2365,7 +2371,12 @@ struct DenseTransformerEngine {
         layer_kv_bytes[l] = 0;
         continue;
       }
+      uint32_t l_hd = cfg.layer_head_dim((int)l);
       uint32_t l_kvdim = cfg.layer_kv_dim((int)l);
+      if (!kv_type_supports_head_dim(kv_type, l_hd)) {
+        std::fprintf(stderr, "FATAL [DT] kv_type=%s requires head_dim multiple of 32 (layer %u head_dim=%u)\n", kv_type_name(kv_type), l, l_hd);
+        std::exit(1);
+      }
       size_t rb = kv_row_bytes(kv_type, l_kvdim);
       if (rb == 0) {
         std::fprintf(stderr, "FATAL [DT] invalid kv_type=%s for layer %u kv_dim=%u\n", kv_type_name(kv_type), l, l_kvdim);
@@ -2445,7 +2456,13 @@ struct DenseTransformerEngine {
       lw.bv = upload_small_f32_opt(pfx + "attn_v.bias", 1u, cfg.layer_kv_dim((int)l));
       lw.bo = upload_small_f32_opt(pfx + "attn_output.bias", 1u, cfg.n_embd);
       lw.attn_sinks = upload_small_f32_opt(pfx + "attn_sinks.weight", 1u, cfg.n_head);
-      if (lw.attn_sinks) has_attn_sinks = true;
+      if (lw.attn_sinks) {
+        has_attn_sinks = true;
+        if (kv_type == KV_Q4_0) {
+          std::fprintf(stderr, "FATAL [DT] --kv-type q4_0 is not supported with attn_sinks models (use f32|f16|q8_0)\n");
+          std::exit(1);
+        }
+      }
       lw.is_moe = layer_is_moe_meta(l);
       if (lw.is_moe) {
         std::string rname = pfx + "ffn_gate_inp.weight";
@@ -3334,6 +3351,10 @@ struct DenseTransformerEngine {
                              hrx_hal_buffer_t* q_buf, hrx_hal_buffer_t* kc_buf, hrx_hal_buffer_t* vc_buf,
                              hrx_hal_buffer_t* out_buf, hrx_hal_buffer_t* sinks_buf,
                              hrx_hal_buffer_t* pos_buf, hrx_hal_buffer_t* pa_buf) {
+    if (kv_type == KV_Q4_0) {
+      std::fprintf(stderr, "FATAL [DT] --kv-type q4_0 is not supported with attn_sinks decode\n");
+      std::exit(1);
+    }
     const char* sym = (kv_type == KV_F16) ? "dm_gqa_decode_sinks_f16kv"
                     : (kv_type == KV_Q8_0) ? "dm_gqa_decode_sinks_q8kv"
                     : "dm_gqa_decode_sinks_f32kv";
@@ -3344,6 +3365,10 @@ struct DenseTransformerEngine {
                               hrx_hal_buffer_t* q_buf, hrx_hal_buffer_t* kc_buf, hrx_hal_buffer_t* vc_buf,
                               hrx_hal_buffer_t* out_buf, hrx_hal_buffer_t* sinks_buf,
                               hrx_hal_buffer_t* pa_buf, hrx_hal_buffer_t* meta_buf, int max_m) {
+    if (kv_type == KV_Q4_0) {
+      std::fprintf(stderr, "FATAL [DT] --kv-type q4_0 is not supported with attn_sinks prefill\n");
+      std::exit(1);
+    }
     const char* sym = (kv_type == KV_F16) ? "dm_gqa_prefill_sinks_f16kv"
                     : (kv_type == KV_Q8_0) ? "dm_gqa_prefill_sinks_q8kv"
                     : "dm_gqa_prefill_sinks_f32kv";
@@ -5835,6 +5860,7 @@ struct DenseTransformerEngine {
       else if (sm == "dp4a") vf_use_dp4a = (df_block_size <= 16);
     }
     bool can_tree = use_dflash_tree_env() && !vf_use_dp4a &&
+                    (kv_type != KV_Q4_0) &&
                     (hrx_hal_runtime_is_gfx12(rt) != 0) &&
                     (cfg.head_dim == 128 || cfg.head_dim == 256) &&
                     (df_block_size > 1 && df_block_size <= 32);

@@ -82,7 +82,7 @@ DEFAULT_REQUEST_TIMEOUT = 60.0
 DEFAULT_MAX_SEQ_ESTIMATE = 4096
 DEFAULT_CHAT_CACHE_SIZE = 64
 VALID_OFFLOAD_MODES = ("auto", "gtt", "staging", "none")
-VALID_KV_TYPES = ("f32", "f16", "q8_0")
+VALID_KV_TYPES = ("f32", "f16", "q8_0", "q4_0")
 VALID_KV_OFFLOAD_MODES = ("auto", "vram", "gtt")
 VALID_AUTO_TOGGLE_MODES = ("auto", "0", "1")
 VALID_CHAT_TEMPLATES = ("auto", "qwen", "gemma", "llama3", "muse")
@@ -3248,7 +3248,7 @@ def main():
     ap.add_argument("--prefill-chunk", type=int, default=env_prefill_chunk, help="Prefill batch chunk size passed to engine (>= 1, or STRATA_HRX_PREFILL_CHUNK)")
     ap.add_argument("--vram-budget-mb", type=int, default=env_vram_budget_mb, help="VRAM budget in MiB for engine offload (0=auto, or STRATA_HRX_VRAM_BUDGET_MB)")
     ap.add_argument("--offload", choices=VALID_OFFLOAD_MODES, default=env_offload or None, help="Offload mode: auto|gtt|staging|none (or STRATA_HRX_OFFLOAD)")
-    ap.add_argument("--kv-type", choices=VALID_KV_TYPES, default=env_kv_type or None, help="KV cache type: f32|f16|q8_0 (or STRATA_HRX_KV_TYPE)")
+    ap.add_argument("--kv-type", choices=VALID_KV_TYPES, default=env_kv_type or None, help="KV cache type: f32|f16|q8_0|q4_0 (or STRATA_HRX_KV_TYPE)")
     ap.add_argument("--kv-offload", choices=VALID_KV_OFFLOAD_MODES, default=env_kv_offload or None, help="KV cache placement: auto|vram|gtt (or STRATA_HRX_KV_OFFLOAD)")
     ap.add_argument("--dflash", default=env_dflash, help="Optional DFlash-2 drafter GGUF path (or STRATA_HRX_DFLASH)")
     ap.add_argument("--dflash-block", type=int, default=env_dflash_block, help="Optional DFlash-2 block size (>= 1, or STRATA_HRX_DFLASH_BLOCK)")

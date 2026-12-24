@@ -1968,6 +1968,10 @@ struct Engine {
 
     // Pass 1.5: Allocate Full-Attention (QSA) KV caches (10 main layers + optional blk.40 MTP)
     // BEFORE routed MoE experts so --kv-offload auto evicts KV to GTT before any MoE weights.
+    if (kv_type == strata::dt::KV_Q4_0) {
+      std::fprintf(stderr, "FATAL --kv-type q4_0 is not supported for qwen4 (QSA) models (use f32|f16|q8_0)\n");
+      std::exit(1);
+    }
     qsa_kv_half_bytes = (size_t)max_seq * 2ULL * strata::dt::kv_row_bytes(kv_type, 256);
     std::vector<int> qsa_layers;
     for (int l = 0; l < 40; ++l) {
@@ -6447,6 +6451,10 @@ int main(int argc, char** argv) {
     strata::dt::KvType kvt = strata::dt::KV_F32;
     if (!strata::dt::parse_kv_type(kv_type_str, kvt)) {
       std::fprintf(stderr, "FATAL invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0)\n", kv_type_str.c_str());
+      return 1;
+    }
+    if (kvt == strata::dt::KV_Q4_0) {
+      std::fprintf(stderr, "FATAL --kv-type q4_0 is not supported for qwen4 (QSA) models (use f32|f16|q8_0)\n");
       return 1;
     }
     eng.kv_type = kvt;
