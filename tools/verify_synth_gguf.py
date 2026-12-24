@@ -381,9 +381,25 @@ def apply_rope(x: np.ndarray, pos: int, cos_t: np.ndarray, sin_t: np.ndarray, ne
     return out
 
 
+def quant_dequant_kv_q4_0(arr: np.ndarray) -> np.ndarray:
+    """Exact Q4_0 KV round-trip matching @dt_store_q4_0_kv_blk / @pd_store_q4_0_kv_blk."""
+    orig_shape = arr.shape
+    x = arr.astype(np.float32, copy=False).reshape(-1, 32)
+    amax = np.max(np.abs(x), axis=1, keepdims=True)
+    d = (amax / np.float32(7.0)).astype(np.float16).astype(np.float32)
+    inv_d = np.where(d > 0.0, np.float32(1.0) / np.where(d > 0.0, d, np.float32(1.0)), np.float32(0.0))
+    scaled = np.clip(x * inv_d, np.float32(-8.0), np.float32(7.0))
+    bias = np.where(scaled < 0.0, np.float32(-0.5), np.float32(0.5))
+    qi = np.trunc(scaled + bias).astype(np.int32)
+    q4 = np.clip(qi + 8, 0, 15)
+    out = d * (q4 - 8).astype(np.float32)
+    return out.reshape(orig_shape)
+
+
 def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
                        prompt_ids: List[int], n_decode_steps: int = 1,
-                       vision_embeds: Optional[np.ndarray] = None) -> Tuple[List[np.ndarray], List[int]]:
+                       vision_embeds: Optional[np.ndarray] = None,
+                       kv_type: str = "f32") -> Tuple[List[np.ndarray], List[int]]:
     """Run exact FP32 forward pass for prompt prefill + n_decode_steps greedy decode steps."""
     arch = cfg["arch"]
     n_layer = cfg["n_layer"]
@@ -538,6 +554,9 @@ def run_fp32_reference(cfg: dict, weights: Dict[str, np.ndarray],
                 cos_t, sin_t = rope_tables[l]
                 q = apply_rope(q, pos, cos_t, sin_t, neox)
                 k_rot = apply_rope(k_raw, pos, cos_t, sin_t, neox)
+                if kv_type == "q4_0":
+                    k_rot = quant_dequant_kv_q4_0(k_rot)
+                    v_raw = quant_dequant_kv_q4_0(v_raw)
                 k_cache[l].append(k_rot)
                 v_cache[l].append(v_raw)
                 k_hist = k_cache[l]
@@ -1678,7 +1697,8 @@ def main() -> int:
             gguf_path = os.path.join(work_dir, f"{mname}.gguf")
             write_gguf(gguf_path, kv, tensors)
             fsize_kb = os.path.getsize(gguf_path) / 1024.0
-            ref_steps, ref_ids = run_fp32_reference(cfg, weights, prompt_ids, n_decode_steps=1)
+            ref_kvt = "q4_0" if mname == "synth_kv_q4_0" else "f32"
+            ref_steps, ref_ids = run_fp32_reference(cfg, weights, prompt_ids, n_decode_steps=1, kv_type=ref_kvt)
         assert all(np.all(np.isfinite(s)) for s in ref_steps), f"Non-finite ref logits in {mname}"
 
         if args.self_test:
@@ -1723,8 +1743,7 @@ def main() -> int:
 
             cos0, err0, top0 = compare_logits(ref_steps[0], gpu_steps[0])
             cos1, err1, top1 = compare_logits(ref_steps[1], gpu_steps[1])
-            eff_thresh = min(args.cos_thresh, 0.990) if mname == "synth_kv_q4_0" else args.cos_thresh
-            passed = (cos0 >= eff_thresh and cos1 >= eff_thresh and top0 and top1)
+            passed = (cos0 >= args.cos_thresh and cos1 >= args.cos_thresh and top0 and top1)
             if not passed:
                 all_ok = False
             rows.append((mname, f"{fsize_kb:.1f} KB", wm, cos0, err0, cos1, err1, top0 and top1, "PASS" if passed else "FAIL"))
