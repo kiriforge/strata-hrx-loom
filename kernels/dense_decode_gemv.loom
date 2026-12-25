@@ -1260,4 +1260,3 @@ kernel.def @gemv_iq3_s_dp4a_pipe2() {
   }
   kernel.return
 }
-

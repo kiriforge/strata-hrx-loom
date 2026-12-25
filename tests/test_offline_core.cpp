@@ -2369,6 +2369,25 @@ static void test_quant_kv_q4_0_foundation() {
               cos_sim, kv_row_bytes(KV_Q4_0, 1024));
 }
 
+static void test_read_ahead_target() {
+  using E = strata::dt::DenseTransformerEngine;
+  const std::string norm = "dn_fused_postnorm_res_prenorm_q8_1", attn = "dt_gqa_attn_f16kv_split", comb = "dt_gqa_split_combine_gated_q8_1";
+  const std::vector<std::string> syms = {"gemv_k", "gemv_v", "gemv_q", "dt_qknorm_rope_kv_write_f16", attn, "gemv_gate", comb, "gemv_o",
+                                         norm, "gemv_gu_act_x", "gemv_d", norm, "gemv_k", "gemv_v", "gemv_q", "dt_x", norm, "dt_argmax"};
+  const std::vector<uint64_t> bytes = {1, 1, 15, 0, 0, 15, 0, 15, 0, 57, 75, 0, 1, 1, 15, 0, 0, 0};
+  std::vector<bool> chained(syms.size(), false);
+  chained[10] = true;  // down reads what gate+up wrote
+  const size_t none = syms.size();
+  auto t = [&](size_t i) { return E::read_ahead_target(syms, bytes, chained, i); };
+  assert(t(4) == 7);    // attention: the weights behind the combine, not the gate that runs next to it
+  assert(t(8) == 9);    // norm: gate+up, although the down weights behind it are larger
+  assert(t(11) == 14);  // norm: the largest of the K / V / Q run
+  assert(t(16) == none && t(0) == none && t(6) == none && t(17) == none);
+  assert(E::read_ahead_target({attn, "gemv_gate"}, {0, 15}, {false, false}, 0) == 2);  // no combine
+  assert(E::read_ahead_target({norm, "gemv_a"}, {0, 0}, {false, false}, 0) == 2);      // not a known weight
+  std::printf("[PASS] test_read_ahead_target\n");
+}
+
 static void test_inst_prefetch_descriptor() {
   // Minimal ELF64: null, .dynsym, .dynstr, .rodata (three 64-byte descriptors), .text; kernels of 4708, 128 and 100000 bytes.
   auto put = [](std::vector<uint8_t>& b, size_t at, uint64_t v, int n) {
@@ -2494,6 +2513,7 @@ int main() {
   test_quant_kv_q4_0_foundation();
   test_fast_gemv_selection();
   test_inst_prefetch_descriptor();
+  test_read_ahead_target();
   {
     assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q4_0, 64));
     assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q4_0, 128));

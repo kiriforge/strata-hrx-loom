@@ -1798,6 +1798,7 @@ struct DenseTransformerEngine {
   hrx_hal_buffer_t* vf_fa_part_ml = nullptr;  // [ns][M][nh][2] f32
   int vf_fa_kv_split = 1;
   hrx_hal_buffer_t* b_kv_part = nullptr;      // [nh][ns][hd+2] f32 (Decode GQA Split-KV)
+  hrx_hal_buffer_t* b_read_ahead_sink = nullptr;  // never read
   int dec_kv_split = 1;
   hrx_hal_buffer_t* vf_splitk_buf = nullptr;
   std::unordered_map<uint64_t, hrx_hal_buffer_t*> vf_w1_meta_map;
@@ -4019,6 +4020,87 @@ struct DenseTransformerEngine {
     return n_done;
   }
 
+  // STRATA_HRX_READ_AHEAD: KiB of the next large weight tensor to pull into L2 behind each small kernel of the decode graph
+  // (default 1024, 0 = off; gfx12 with every weight in VRAM only).
+  int read_ahead_kib() const {
+    if (hrx_hal_runtime_is_gfx12(rt) == 0 || n_layers_gtt > 0 || n_layers_staging > 0) return 0;
+    const char* e = std::getenv("STRATA_HRX_READ_AHEAD");
+    return e && *e ? std::clamp(std::atoi(e), 0, 8192) : 1024;
+  }
+
+  // Index of the weight kernel behind the small kernel at |i| whose start a read-ahead can cover: the
+  // largest one of the run of gemv_* items after a fused norm, or after the attention combine that follows a split attention.
+  // The run ends at an item that consumes the output of the one before it (|chained|): that one has to wait for a barrier.
+  // Returns items.size() if there is none.
+  static size_t read_ahead_target(const std::vector<std::string>& syms, const std::vector<uint64_t>& weight_bytes,
+                                  const std::vector<bool>& chained, size_t i) {
+    const size_t n = syms.size();
+    auto is = [&](size_t k, const char* p) { return k < n && syms[k].rfind(p, 0) == 0; };
+    size_t j = i + 1;
+    if (is(i, "dt_gqa_attn_")) {
+      while (j < n && !is(j, "dt_gqa_split_combine")) ++j;
+      ++j;
+    } else if (!is(i, "dn_fused_postnorm_res_prenorm_q8_1") && !is(i, "dt_fused_postnorm_res_prenorm_q8_1")) {
+      return n;
+    }
+    size_t best = n;
+    for (const size_t j0 = j; is(j, "gemv_") && (j == j0 || !chained[j]); ++j) if (weight_bytes[j] && (best == n || weight_bytes[j] > weight_bytes[best])) best = j;
+    return best;
+  }
+
+  int insert_read_ahead(std::vector<DispatchItem>& items) {
+    constexpr uint64_t kChunkKib = 256;  // one workgroup of @ra_touch
+    const int kib = read_ahead_kib();
+    if (kib < (int)kChunkKib) return 0;
+    std::unordered_map<hrx_hal_buffer_t*, uint64_t> bytes;
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      const LayerWeights& lw = layers[l];
+      const std::pair<hrx_hal_buffer_t*, const char*> ws[] = {
+          {lw.wq, "attn_q"}, {lw.wk, "attn_k"}, {lw.wv, "attn_v"}, {lw.wo, "attn_output"},
+          {lw.wgate, "attn_gate"}, {lw.wg, "ffn_gate"}, {lw.wu, "ffn_up"}, {lw.wd, "ffn_down"}};
+      for (const auto& w : ws) {
+        auto it = tmeta.find("blk." + std::to_string(l) + "." + w.second + ".weight");
+        if (w.first && it != tmeta.end()) bytes[w.first] = it->second.nbytes;
+      }
+    }
+    std::vector<std::string> syms;
+    std::vector<uint64_t> wb;  // first weight tensor of the item, 0 = not a known weight
+    std::vector<bool> chained;
+    hrx_hal_buffer_t* prev_out = nullptr;
+    for (const auto& it : items) {
+      syms.push_back(kernel_sym[it.kernel]);
+      chained.push_back(prev_out && std::find(it.bufs.begin(), it.bufs.end(), prev_out) != it.bufs.end());
+      prev_out = it.bufs.empty() ? nullptr : it.bufs.back();
+      auto b0 = it.bufs.empty() ? bytes.end() : bytes.find(it.bufs[0]);
+      wb.push_back(b0 == bytes.end() ? 0 : b0->second);
+    }
+    std::vector<DispatchItem> out;
+    int n_added = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+      const size_t t = read_ahead_target(syms, wb, chained, i);
+      std::vector<hrx_hal_buffer_t*> from;
+      if (t < items.size()) {
+        from.push_back(items[t].bufs[0]);
+        if (syms[t].rfind("gemv_gu_", 0) == 0 && bytes.count(items[t].bufs[1])) from.push_back(items[t].bufs[1]);  // gate and up
+      }
+      out.push_back(std::move(items[i]));
+      const bool bar = out.back().force_bar;
+      const size_t at = out.size() - 1;
+      for (hrx_hal_buffer_t* w : from) {
+        const uint64_t wgs = std::min<uint64_t>((uint64_t)kib / kChunkKib / from.size(), bytes[w] / (kChunkKib << 10));
+        if (!wgs) continue;
+        if (!b_read_ahead_sink) b_read_ahead_sink = alloc_vram(1024, false);
+        push(out, get_kernel("dense_read_ahead.loom", "config.def @ra.wgs = " + std::to_string(wgs) + " : index\n", "ra_touch"),
+             {w, b_read_ahead_sink});
+        ++n_added;
+      }
+      if (bar && out.size() - 1 > at) { out[at].force_bar = false; out.back().force_bar = true; }
+      // (items[t] is still intact: t > i)
+    }
+    items = std::move(out);
+    return n_added;
+  }
+
   hrx_hal_cmdbuf_t* compile_decode_minbar(std::vector<DispatchItem>& items, std::vector<hrx_hal_dispatch_desc_t>& descs, const char* label, FILE* log_fp) {
     std::unordered_set<hrx_hal_buffer_t*> mut_bufs;
     auto add_mut = [&](hrx_hal_buffer_t* b) { if (b) mut_bufs.insert(b); };
@@ -4075,6 +4157,10 @@ struct DenseTransformerEngine {
     if (const char* eo = decode_order_spec()) {
       int n_ord = apply_decode_order(items, eo, get_ws);
       if (log_fp) std::fprintf(log_fp, "[DT GRAPH %s] decode order '%s': %s (%d layers)\n", label, eo, n_ord < 0 ? "not understood, ignored" : "applied", std::max(0, n_ord));
+    }
+    if (&items == &full_items) {
+      const int n_ra = insert_read_ahead(items);
+      if (log_fp && n_ra) std::fprintf(log_fp, "[DT GRAPH %s] read-ahead: %d KiB, %d dispatches\n", label, read_ahead_kib(), n_ra);
     }
     descs.resize(items.size());
     for (size_t i = 0; i < items.size(); ++i) {

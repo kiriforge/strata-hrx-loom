@@ -1,0 +1,47 @@
+// Weight read-ahead for the decode graph (gfx12). Changes no buffer that the model reads.
+//
+// @ra_touch reads one dword in every 256 bytes of the first @ra.wgs * 256 KiB of |w|, so that those L2 lines are filled while
+// a small kernel (norm, attention) leaves VRAM idle; the weight kernel behind the next barrier then starts on cache hits.
+// The xor of all dwords only guards a store to |sink|, which nothing reads: it keeps the loads alive.
+amdgpu.target<gfx12-generic> @rdna4_w32 {subgroup_size = 32}
+config.def @ra.wgs = 4 : index
+
+kernel.def target(@rdna4_w32) @ra_touch() {
+  %u = index.constant 1 : index
+  %n = config.get @ra.wgs : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%n, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%w: buffer, %sink: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %wg = index.constant 256 : index
+  %zero = scalar.constant 0 : i32
+  %per = index.constant 4 : index
+  %sd = index.constant 64 : index
+  %magic = scalar.constant 1515870810 : i32
+  %n = config.get @ra.wgs : index
+  %bx = kernel.workgroup.id<x> : index
+  %tid = kernel.workitem.id<x> : index
+  %w_na, %s_na = buffer.assume.noalias %w, %sink : buffer, buffer
+  %lines_wg = index.mul %wg, %per : index
+  %lines = index.mul %lines_wg, %n : index
+  %dw = index.mul %lines, %sd : index
+  %wv = buffer.view %w_na[%base] : buffer -> view<[%dw]xi32>
+  %first = index.mul %bx, %lines_wg : index
+  %x = scf.for %p = [%c0 to %per step %c1](%a = %zero : i32) -> (i32) unroll {
+    %r = index.mul %p, %wg : index
+    %l0 = index.add %first, %r : index
+    %l = index.add %l0, %tid : index
+    %i = index.mul %l, %sd : index
+    %v = view.load %wv[%i] : view<[%dw]xi32> -> i32
+    %n1 = scalar.xori %a, %v : i32
+    scf.yield %n1 : i32
+  }
+  %hit = scalar.cmpi eq, %x, %magic : i32
+  scf.if %hit {
+    %sv = buffer.view %s_na[%base] : buffer -> view<256xi32>
+    view.store %x, %sv[%tid] : i32, view<256xi32>
+  }
+  kernel.return
+}
