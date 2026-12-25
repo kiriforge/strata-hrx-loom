@@ -3721,7 +3721,7 @@ struct DenseTransformerEngine {
     }
     // 6+7. Residual (+ optional fused Post-Attn RMSNorm + Pre-FFN RMSNorm + Q8_1)
     if (can_fuse_post_pre_decode_attn(l)) {
-      push(list, get_kernel("dense_transformer_ops.loom", dc, "dt_fused_postnorm_res_prenorm_q8_1"),
+      push(list, fused_post_pre_norm_kernel(dc),
            {b_x, b_proj_out, lw.post_attn_norm, lw.ffn_norm, b_q8_embd, b_params_post_pre_norm});
     } else if (can_fuse_res_prenorm_decode_attn(l)) {
       push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_res_scaled_prenorm_q8_1"),
@@ -3806,7 +3806,7 @@ struct DenseTransformerEngine {
     bool fused_ple_in_q8 = false;
     bool fused_layer_scale = false;
     if (can_fuse_post_pre_decode_ffn(l)) {
-      push(list, get_kernel("dense_transformer_ops.loom", dc, "dt_fused_postnorm_res_prenorm_q8_1"),
+      push(list, fused_post_pre_norm_kernel(dc),
            {b_x, b_proj_out, lw.post_ffn_norm, layers[l + 1].attn_norm, b_q8_embd, b_params_post_pre_norm});
     } else if (can_fuse_res_prenorm_decode_ffn(l)) {
       push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_res_scaled_prenorm_q8_1"),
@@ -3922,7 +3922,7 @@ struct DenseTransformerEngine {
       if (sym == "dt_gated_attn_to_q8_1") return {it.bufs[0], it.bufs[2]};
       if (sym == "quantize_f32_to_q8_1") return {it.bufs[1]};
       if (sym == "dt_residual_add_f32" || sym == "dt_residual_scaled_add_f32" || sym == "dt_residual_rmsnorm_add_f32") return {it.bufs[0]};
-      if (sym == "dt_fused_postnorm_res_prenorm_q8_1") return {it.bufs[0], it.bufs[4]};
+      if (sym == "dt_fused_postnorm_res_prenorm_q8_1" || sym == "dn_fused_postnorm_res_prenorm_q8_1") return {it.bufs[0], it.bufs[4]};
       if (sym == "dt_res_rn_scale_f32") return {it.bufs[0]};
       if (sym == "dt_res_scaled_prenorm_q8_1" || sym == "dt_postnorm_res_q8_1") return {it.bufs[0], it.bufs[3]};
       if (sym == "dt_ple_gate_act_q8_1") return {it.bufs[3]};
@@ -4776,6 +4776,19 @@ struct DenseTransformerEngine {
       if (std::string(e) == "1") return true;
     }
     return def_v;
+  }
+  // Decode fused Post-Norm residual + Pre-Norm -> Q8_1. dense_decode_norm.loom is bit-identical to the legacy kernel but
+  // hides its memory round trips; it needs n_embd % 256 == 0 (workgroup size) and n_embd * 4 B of workgroup memory.
+  // STRATA_HRX_FAST_NORM: 0=off / 1=on (default).
+  static bool use_fast_fused_norm(uint32_t n_embd, bool enable) {
+    return enable && n_embd >= 256 && n_embd <= 8192 && (n_embd % 256) == 0;
+  }
+  hrx_hal_kernel_t* fused_post_pre_norm_kernel(const std::string& dc) {
+    if (use_fast_fused_norm(cfg.n_embd, env_flag("STRATA_HRX_FAST_NORM", true))) {
+      std::string nc = "config.def @dn.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @dn.wg = 256 : index\n";
+      return get_kernel("dense_decode_norm.loom", nc, "dn_fused_postnorm_res_prenorm_q8_1");
+    }
+    return get_kernel("dense_transformer_ops.loom", dc, "dt_fused_postnorm_res_prenorm_q8_1");
   }
   // STRATA_HRX_DECODE_KV_SPLIT: 0=off / 2 / 4 / 8 / 16 / 32 (auto scales with max_seq for MALL/Infinity Cache).
   static int decode_kv_split_for(uint32_t n_head, int max_seq) {

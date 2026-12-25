@@ -2692,6 +2692,14 @@ int main() {
     fs::remove_all(d, ec);
     std::printf("[PASS] test_kcache_v2_header_integrity_and_fingerprint\n");
   }
+  {
+    // Fast decode norm only for uniform trip counts that fit workgroup memory; never for a vocab-sized dim.
+    using Eng = strata::dt::DenseTransformerEngine;
+    for (uint32_t d : {256u, 2560u, 5376u, 6656u, 8192u}) assert(Eng::use_fast_fused_norm(d, true));
+    for (uint32_t d : {0u, 128u, 1152u, 6688u, 8448u, 202048u}) assert(!Eng::use_fast_fused_norm(d, true));
+    assert(!Eng::use_fast_fused_norm(6656u, false));
+    std::printf("[PASS] test_fast_fused_norm_selection\n");
+  }
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
