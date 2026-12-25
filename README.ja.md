@@ -76,6 +76,7 @@
 - **`qwen4exp`**: Qwen4-35B-A3B 系（40 層 / `blk.40` MTP 込み 41 層、`n_embd=2048`）、PLE/Engram、HyperConnections、GDN + QSA ハイブリッド Attention。
 - **`muse-glimmer`**: Meta Muse Glimmer 1.5 30B（Gated-GQA、SWA×3+NoPE 周期 + Normal RoPE、`post_norm_eps=1e-8`、無重み Embedding RMSNorm `1e-5`、`logit_scale` + `softcap=20`、`inkling2` GPT-4o 風プリトークナイザ、`eot`/`eos` 停止）。
 - **汎用 Dense Transformer**（[`dense_transformer.hpp`](dense_transformer.hpp)）: `gemma3`, `gemma2`, `gemma`, `llama`, `qwen2`, `qwen3`, `mistral`（SentencePiece / BPE 自動切替、Tied Embedding、SWA+Global 5:1 + Linear RoPE scaling、QK-Norm、Post-Attn/FFN Norm、GeGLU/SwiGLU、QKV Bias、Logit Softcap）。
+- **`v0.3.0` で追加**: `mistral3`, `granite`, `phi3`, `olmo2`, `gemma4`, `gpt-oss`, `qwen3moe`。小さな合成 GGUF（`vocab=256`, `head_dim=64`）を Python の参照実装と比べて検証したもので（[`tools/verify_synth_gguf.py`](tools/verify_synth_gguf.py)）、**実物のモデルの重みでは未検証**です。
 
 ### 量子化マトリクス
 | 区分 | 対応形式 |
@@ -100,7 +101,7 @@
 ### 必要環境
 - Clang / LLVM-MinGW（Windows）または Clang / GCC（Linux）、C17 / C++20
 - CMake 3.20 以上 / Ninja
-- HRX-Loom ランタイム & コンパイラ（`ROCm/hrx-system` ヘッダ、`loomc.dll` / `libloomc.so`、`iree.dll` / `libiree.so`、`loom-compile`）
+- [ROCm/hrx-system](https://github.com/ROCm/hrx-system) の HRX-Loom ランタイム & コンパイラ（**Loom v0.3.0** 固定、他の版は未検証）。同梱していません。`HRX_SYSTEM_DIR` にソースツリー（ヘッダは `loom/binding/c/include` と `runtime/src`）、`HRX_LOOM_BIN_DIR` にビルド済みバイナリ（`loomc.dll` / `libloomc.so`、`iree.dll` / `libiree.so`、`loom-compile`）のフォルダを指定します
 
 ### Windows（PowerShell）
 
@@ -156,7 +157,7 @@ $env:PATH = "<path-to>/hrx-loom-bin;$env:PATH"
 | `--ngram <path\|auto>` | `STRATA_HRX_NGRAM` | PLE/Engram GGUF（`auto` で近傍探索または内蔵 PLE 利用） |
 | `--device <uri>` | `STRATA_HRX_DEVICE` | HAL デバイス URI（未指定時は `amdf-info` 自動検出） |
 | `--prompt <text>` / `--prompt-file <path>` | — | UTF-8 テキスト（Windows `GetCommandLineW` 対応）またはファイル入力 |
-| `--max-seq <N>` | `STRATA_HRX_MAX_SEQ` | コンテキスト上限（`256..32768`、既定 `4096`） |
+| `--max-seq <N>` | `STRATA_HRX_MAX_SEQ` | コンテキスト上限（`256..65536`、既定 `4096`） |
 | `--mtp <0\|3>` | — | `0`=`T=1`、`3`=`SpeculativeGate` + `blk.40` MTP 投機デコード |
 | `--draft-vocab <K>` | — | ドラフト LM Head 疎語彙サイズ（`0`=全語彙、例: `65536`） |
 | `--mtp-hnorm <stream\|pooled>` | — | MTP 隠れ状態 RMSNorm（既定 `stream`） |
@@ -169,7 +170,7 @@ $env:PATH = "<path-to>/hrx-loom-bin;$env:PATH"
 | `--offload <auto\|gtt\|staging\|none>` | `STRATA_HRX_OFFLOAD` | 超過層オフロード方式（既定 `auto`） |
 | `--serve-stdio` | — | 常駐 JSON-lines ワーカーモード |
 | `--json-out <file.json>` | — | 計測結果・`generated_ids`・`oracle_top5` 出力 |
-| `--version` / `--help` | — | バージョン（`0.1.0`）・ヘルプ表示 |
+| `--version` / `--help` | — | バージョン（`0.3.0`）・ヘルプ表示 |
 
 その他の環境変数: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1|0`（既定 `1`）, `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`。
 
@@ -227,10 +228,15 @@ python verify_gate.py --manifest models.json --max-seq 4096 --mtp 3 --draft-voca
 ---
 
 ## 既知の制限事項
-- **非線形 RoPE スケーリング**: `rope.scaling.type == "llama3"`（Llama 3.1/3.2 等）は未実装のため警告付きでスキップ保護しています（Gemma 3 の `linear` は完全対応）。
+- **非線形 RoPE スケーリング**: `rope.scaling.type == "llama3"`と、Llama 3.1 以降の GGUF が持つ `rope_freqs.weight` は未実装です。補正なしの RoPE で動作し、警告を表示します。長い文脈では出力の質が落ちる可能性があります（Gemma 3 の `linear` は完全対応）。
 - **Qwen4 の安全 `T=1` フォールバック**: `blk.40.nextn.eh_proj.weight` が非 `Q4_K` または `blk.0..39.hc_*_down_inject.weight` が非 `Q8_0` のモデルは自動で `T=1` デコードにフォールバックします。
-- **Prefix Cache 分岐巻き戻し**: 同一セッションの逐次マルチターンは自動ヒットしますが、任意位置への分岐巻き戻し（LCP）は今後の拡張候補です。
-- **サンプリング経路**: `temperature > 0` はホスト側 nucleus sampling（`T=1` 経路）、`<= 0` で高速 GPU argmax / MTP=3 経路です。
+- **Prefix Cache 分岐巻き戻し**: Dense モデルは共通の先頭部分を再利用します。SWA 層のリングが一周した後は、再開位置の直前の窓が残っている場合だけ再利用し、残っていなければ全文を処理し直します。
+- **検証環境**: GPU 計測は RX 9070 XT（`gfx1201`）のみです。OS と prefill chunk は各表に記載しています。
+- **実物の Gemma 4**: Gemma 4 の経路は小さな合成 GGUF だけで検証しています。実物は `head_dim=512` で、RDNA4 の F16 / 8 bit KV カーネルが対応していないため、`--kv-type f32` が必要です（実物の重みでは未検証）。
+- **`v0.3.0` で追加したアーキテクチャのチャットテンプレート**: モデルから自動で選びますが、実物の重みでは確認していません。
+- **未知のコマンドラインフラグ**はエラーにならず無視されます。効果がないときは綴りを確認してください。
+- **内蔵 GPU 搭載の Ryzen**: 自動選択が別のデバイスを選ぶことがあります。`--device`（または `STRATA_HRX_DEVICE`）で指定してください。
+- **サンプリング経路**: `temperature > 0` はホスト側サンプリング（`T=1` 経路。Dense モデルで `1 <= top_k <= 128` なら候補選びは GPU）、`<= 0` で高速 GPU argmax / MTP=3 経路です。
 
 ---
 

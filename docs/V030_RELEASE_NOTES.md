@@ -3,7 +3,7 @@
 > **Status**: Feature-complete on `feat/v0.3.0-quant-ext` (local staging; publish after `v0.2.1`).
 
 ## Highlights
-- **Quantization Extensions**: Added native `Q4_0`, `IQ4_NL`, and `Q3_K` dequantization/GEMV kernels alongside existing `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` and `FP8` KV cache support.
+- **Quantization Extensions**: Added native `Q4_0`, `IQ4_NL`, and `Q3_K` dequantization/GEMV kernels alongside existing `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` support.
 - **7 New Model Architectures**: Verified end-to-end on AMD Radeon RX 9070 XT (`gfx1201`, WMMA on & off) against FP32 reference implementations (`Cos >= 0.9993`, Top-1 exact match):
   - **Mistral 3** (YaRN RoPE scaling)
   - **IBM Granite** (embedding/residual/logit scaling)
@@ -12,6 +12,8 @@
   - **Gemma 4** (pRoPE + Per-Layer Embeddings / PLE)
   - **Qwen3-MoE** (Top-K sparse router + expert FFN)
   - **GPT-OSS** (MoE router + OpenAI SwiGLU variant)
+- These architectures are verified with small synthetic GGUF files (vocab=256, head_dim=64), not with real model weights.
+- Real Gemma 4 models (head_dim=512) do not work with the F16 or 8-bit KV cache on RDNA4: use --kv-type f32 (not tested on real weights).
 - **Zero-VRAM-Steal Multimodal Vision (`mmproj`)**:
   - Streams ViT layers on AMD GPU without stealing resident LLM KV/weight VRAM, caching projected embeddings in host RAM (`VisionEmbedCache`).
   - Supports **CLIP**, **SigLIP**, **SigLIP-2** (RMSNorm + input projection), and **Qwen2.5-VL** (2D RoPE + SwiGLU + 2×2 spatial merge).

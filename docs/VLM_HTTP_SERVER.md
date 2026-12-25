@@ -9,7 +9,7 @@ python tools\strata_vlm_server.py `
   --model D:\models\Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf `
   --mmproj D:\models\mmproj-Qwen2.5-VL-7B-f16.gguf `
   --image-max-pixels 589824 `
-  --kv-type fp8 `
+  --kv-type q8_0 `
   --host 127.0.0.1 `
   --port 8080
 ```
@@ -27,7 +27,7 @@ python tools\strata_vlm_server.py `
 | `--image-max-pixels` | `0` | Max pixel budget for aspect-ratio-preserving dynamic resolution (`0` = fixed ViT resolution). |
 | `--api-key` | `""` | Require `Authorization: Bearer <key>` on `/v1/*` endpoints. |
 | `--allow-remote-images` | off | Fetch `http://` / `https://` `image_url` entries (up to 20 MB) into base64 data URIs. |
-| `--kv-type` | `f16` | KV cache precision (`f16` or `fp8`). |
+| `--kv-type` | `f16` | KV cache precision (`f16` or `q8_0`). |
 
 ## Supported Image Inputs
 - Local file paths & `file://` URIs (Windows `file:///C:/...`, POSIX `file:///...`, `%XX` UTF-8 percent-encoding)

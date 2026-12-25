@@ -5967,7 +5967,8 @@ static int run_dense_transformer(GgufFile& model,
           }
         }
         double tg_ms = now_ms() - tg0;
-        double e2e_tps = tg_ms > 0.0 ? (1000.0 * gen_ids.size() / tg_ms) : 0.0;
+        // The first token comes from the prefill: |tg_ms| covers the decode steps behind the other N-1.
+        double e2e_tps = (tg_ms > 0.0 && gen_ids.size() > 1) ? (1000.0 * (double)(gen_ids.size() - 1) / tg_ms) : 0.0;
         double mean_gpu_ms = gpu_steps > 0 ? (gpu_sum_ms / gpu_steps) : 0.0;
         double gpu_only_tps = mean_gpu_ms > 0.0 ? (1000.0 / mean_gpu_ms) : e2e_tps;
         double df_mean_acc = df_rounds > 0 ? ((double)(df_total_acc + df_rounds) / (double)df_rounds) : 0.0;

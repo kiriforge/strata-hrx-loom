@@ -94,6 +94,7 @@ All numbers below were measured on Windows with AMD Radeon RX 9070 XT (`gfx1201`
 - **`qwen4exp`**: Qwen4-35B-A3B family (40 layers, or 41 with `blk.40` MTP, `n_embd=2048`), PLE/Engram tables, HyperConnections, GDN + QSA hybrid attention.
 - **`muse-glimmer`**: Meta Muse Glimmer 1.5 30B (Gated-GQA, SWA×3+NoPE period with Normal RoPE, `post_norm_eps=1e-8`, unweighted Embedding RMSNorm `1e-5`, `logit_scale` + `softcap=20`, `inkling2` GPT-4o-style pre-tokenizer, `eot`/`eos` stop).
 - **Generic Dense Transformers** ([`dense_transformer.hpp`](dense_transformer.hpp)): `gemma3`, `gemma2`, `gemma`, `llama`, `qwen2`, `qwen3`, `mistral` (SentencePiece/BPE auto-switch, Tied Embedding, SWA+Global 5:1 with Linear RoPE scaling, QK-Norm, Post-Attn/FFN Norm, GeGLU/SwiGLU, QKV Bias, Logit Softcap).
+- **Added in `v0.3.0`**: `mistral3`, `granite`, `phi3`, `olmo2`, `gemma4`, `gpt-oss`, `qwen3moe`. These are verified with small synthetic GGUF files (`vocab=256`, `head_dim=64`) against a Python reference ([`tools/verify_synth_gguf.py`](tools/verify_synth_gguf.py)), **not with real model weights**.
 
 ### GGUF Quantization Matrix
 | Category | Supported Types |
@@ -118,7 +119,7 @@ All numbers below were measured on Windows with AMD Radeon RX 9070 XT (`gfx1201`
 ### Prerequisites
 - Clang / LLVM-MinGW (Windows) or Clang / GCC (Linux), C17 / C++20
 - CMake 3.20+ and Ninja
-- External HRX-Loom runtime & compiler (`ROCm/hrx-system` headers, `loomc.dll` / `libloomc.so`, `iree.dll` / `libiree.so`, `loom-compile`)
+- External HRX-Loom runtime & compiler from [ROCm/hrx-system](https://github.com/ROCm/hrx-system), pinned to **Loom v0.3.0** (other versions are untested). It is not bundled: `HRX_SYSTEM_DIR` points at its source tree (headers in `loom/binding/c/include` and `runtime/src`), `HRX_LOOM_BIN_DIR` at the folder with its built binaries (`loomc.dll` / `libloomc.so`, `iree.dll` / `libiree.so`, `loom-compile`)
 
 ### Windows (PowerShell)
 
@@ -174,7 +175,7 @@ $env:PATH = "<path-to>/hrx-loom-bin;$env:PATH"
 | `--ngram <path\|auto>` | `STRATA_HRX_NGRAM` | PLE/Engram GGUF (`auto` searches near model or uses embedded PLE) |
 | `--device <uri>` | `STRATA_HRX_DEVICE` | HAL device URI (auto-detected via `amdf-info` if omitted) |
 | `--prompt <text>` / `--prompt-file <path>` | — | UTF-8 text prompt (Windows `GetCommandLineW` supported) or file |
-| `--max-seq <N>` | `STRATA_HRX_MAX_SEQ` | Context limit (`256..32768`, default `4096`) |
+| `--max-seq <N>` | `STRATA_HRX_MAX_SEQ` | Context limit (`256..65536`, default `4096`) |
 | `--mtp <0\|3>` | — | `0` = `T=1`, `3` = `SpeculativeGate` + `blk.40` MTP speculative decode |
 | `--draft-vocab <K>` | — | Sparse draft LM head vocab size (`0` = full vocab, e.g. `65536`) |
 | `--mtp-hnorm <stream\|pooled>` | — | MTP hidden RMSNorm mode (default `stream`) |
@@ -187,7 +188,7 @@ $env:PATH = "<path-to>/hrx-loom-bin;$env:PATH"
 | `--offload <auto\|gtt\|staging\|none>` | `STRATA_HRX_OFFLOAD` | Overflow offloading policy (default `auto`) |
 | `--serve-stdio` | — | Resident JSON-lines worker mode (`health` / `generate` / `quit`) |
 | `--json-out <file.json>` | — | Output metrics, `generated_ids`, and `oracle_top5` |
-| `--version` / `--help` | — | Print version (`0.1.0`) or help |
+| `--version` / `--help` | — | Print version (`0.3.0`) or help |
 
 Additional tuning/debug env vars: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1|0` (default `1`), `STRATA_HRX_INST_PREFETCH=0..255` (gfx12: instruction prefetch limit in 128-byte units, default `255` = whole kernel), `STRATA_HRX_FAST_NORM=0|1|2` (decode norm: generic / fast / gfx12 version, default `2` on gfx12), `STRATA_HRX_PF_WS_ALIAS=0|1` (prefill scratch buffers with disjoint lifetimes share memory, default on), `STRATA_HRX_PF_CHUNK_AUTO_WS=0|1` (size the prefill chunk from the actual workspace and free VRAM, default on), `STRATA_HRX_PF_WS_MARGIN_MIB=64..2048` (VRAM kept free by that sizing, default 192), `STRATA_HRX_GPU_TOPK=0|1` (`temp > 0` with `1 <= top_k <= 128`: select the candidates on the GPU, default on; same tokens for the same seed), `STRATA_HRX_FAST_ATTN=0|1` (gfx12 decode attention with 4 tokens in flight per wave, default on for layers whose KV cache is in VRAM), `STRATA_HRX_SWA_CAP=N` (rows a sliding-window layer keeps, default window + max(prefill chunk, 512) rounded up to 64), `STRATA_HRX_SWA_KV_Q8=0|1` (8-bit KV cache for sliding-window layers only, default off; changes the output), `STRATA_HRX_READ_AHEAD=KiB` (gfx12: next weights read into L2 behind small decode kernels, default `1024`, `0` = off), `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`, `STRATA_HRX_DF_TREE=1|0` (default `1`), `STRATA_HRX_DF_TREE_TEMP` (default `1.0`), `STRATA_HRX_DF_TREE_MAX_BRANCH` (default `4`), `STRATA_HRX_DF_FUSE_INJ_DRAFT=1|0` (default `1`), `STRATA_HRX_EMBED_CACHE=1|0` (default `1`), `STRATA_HRX_VRAM_MARGIN_MB` (default `768` on `>=12 GiB`), `STRATA_HRX_PF_WMMA_FP8=0|1` (experimental opt-in, default `0`).
 
@@ -245,11 +246,15 @@ python verify_gate.py --manifest models.json --max-seq 4096 --mtp 3 --draft-voca
 ---
 
 ## Known Limitations
-- **Non-linear RoPE scaling**: `rope.scaling.type == "llama3"` (e.g., Llama 3.1/3.2) is not yet implemented and is safely skipped with a warning (Gemma 3 `linear` scaling is fully supported).
+- **Non-linear RoPE scaling**: `rope.scaling.type == "llama3"` and the `rope_freqs.weight` tensor of Llama 3.1+ GGUF files are not implemented. The model still runs with unscaled RoPE and prints a warning; output can degrade on long contexts (Gemma 3 `linear` scaling is fully supported).
 - **Qwen4 automatic `T=1` fallbacks**: Models where `blk.40.nextn.eh_proj.weight` is not `Q4_K` (e.g., `UD-IQ4_XS` with `Q5_K`) or `blk.0..39.hc_*_down_inject.weight` is not `Q8_0` (e.g., `Uncensored-ja-IQ3_XXS`) automatically fall back to `T=1` decode for safety.
 - **Prefix Cache branching**: Persistent multi-slot LRU (`--prefix-slots N`, `--prefix-cache-dir`) supports Longest Common Prefix (LCP) partial restore across RAM and `.hrxkv` disk snapshots on Dense models. Once a sliding-window layer has wrapped, a prefix can only be reused while the window before it is still in the cache; otherwise the prompt is processed from the start.
-- **Platform verification**: CMake supports Linux and Windows, while full GPU benchmarks were executed on Windows + RX 9070 XT (`gfx1201`).
-- **Sampling path**: `temperature > 0` runs host nucleus sampling on the `T=1` path (`temperature <= 0` uses fast GPU argmax / MTP=3).
+- **Platform verification**: CMake supports Linux and Windows. GPU benchmarks ran on an RX 9070 XT (`gfx1201`) only; each table names its OS and prefill chunk.
+- **Real Gemma 4 models**: the Gemma 4 path is only verified with a small synthetic GGUF. Real models use `head_dim=512`, which the F16 and 8-bit KV cache kernels do not support on RDNA4: start them with `--kv-type f32` (not tested on real weights).
+- **Chat templates of the `v0.3.0` architectures**: the template is selected automatically from the model, which has not been checked with real weights.
+- **Unknown command-line flags are ignored** without an error; check the spelling if an option seems to have no effect.
+- **Ryzen systems with an integrated GPU**: automatic selection can pick the wrong device. Pass `--device` (or `STRATA_HRX_DEVICE`) explicitly.
+- **Sampling path**: `temperature > 0` samples on the host on the `T=1` path; dense models with `1 <= top_k <= 128` select the candidates on the GPU first (`temperature <= 0` uses fast GPU argmax / MTP=3).
 
 ---
 

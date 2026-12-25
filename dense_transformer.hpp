@@ -2026,6 +2026,13 @@ struct DenseTransformerEngine {
     return true;
   }
 
+  // A weight that could not be read or uploaded completely must not be used.
+  void upload_or_exit(const DenseTensorDesc& ti, hrx_hal_buffer_t* b, std::vector<uint8_t>& staging_chunk) {
+    if (upload_tensor_to_buf(ti, b, staging_chunk)) return;
+    std::fprintf(stderr, "FATAL [DT] failed reading or uploading %s (%llu bytes); is the GGUF file complete?\n", ti.name.c_str(), (unsigned long long)ti.nbytes);
+    std::exit(1);
+  }
+
   hrx_hal_kernel_t* get_kernel(const std::string& loom_name, const std::string& cfg_txt, const std::string& sym) {
     std::string key = loom_name + "|" + sym + "|" + cfg_txt;
     auto it = kernels.find(key);
@@ -2343,6 +2350,9 @@ struct DenseTransformerEngine {
         std::fprintf(log_fp, "[WARN] [DT] non-linear rope.scaling.type='%s' (factor=%.2f); skipping linear scaling division.\n",
                      cfg.rope_scaling_type.c_str(), cfg.rope_scaling_factor);
       }
+    }
+    if (tmeta.count("rope_freqs.weight") > 0) {
+      std::fprintf(stderr, "WARN [DT] rope_freqs.weight (Llama 3.1+ RoPE scaling) is not applied; output can degrade on long contexts\n");
     }
     if (cfg.rope_scaling_type == "longrope" && rope_factors_ptr == nullptr) {
       std::fprintf(stderr, "WARN [DT] rope.scaling.type=longrope but no rope_factors tensor found; falling back to linear scaling\n");
@@ -2730,14 +2740,14 @@ struct DenseTransformerEngine {
         lw.wd = lw.wu ? alloc_vram((size_t)td.nbytes, false, allow_fail) : nullptr;
         if (lw.wq && k_ok && v_ok && lw.wo && gate_ok && lw.wg && lw.wu && lw.wd) {
           lw.loc = LOC_VRAM;
-          upload_tensor_to_buf(tq, lw.wq, chunk);
-          if (tk) upload_tensor_to_buf(*tk, lw.wk, chunk);
-          if (tv) upload_tensor_to_buf(*tv, lw.wv, chunk);
-          upload_tensor_to_buf(to, lw.wo, chunk);
-          if (tgate) upload_tensor_to_buf(*tgate, lw.wgate, chunk);
-          upload_tensor_to_buf(tg, lw.wg, chunk);
-          upload_tensor_to_buf(tu, lw.wu, chunk);
-          upload_tensor_to_buf(td, lw.wd, chunk);
+          upload_or_exit(tq, lw.wq, chunk);
+          if (tk) upload_or_exit(*tk, lw.wk, chunk);
+          if (tv) upload_or_exit(*tv, lw.wv, chunk);
+          upload_or_exit(to, lw.wo, chunk);
+          if (tgate) upload_or_exit(*tgate, lw.wgate, chunk);
+          upload_or_exit(tg, lw.wg, chunk);
+          upload_or_exit(tu, lw.wu, chunk);
+          upload_or_exit(td, lw.wd, chunk);
           n_layers_vram++;
           n_tensors_vram += 5 + (tk ? 1 : 0) + (tv ? 1 : 0) + (tgate ? 1 : 0);
           continue;
@@ -2802,7 +2812,7 @@ struct DenseTransformerEngine {
         if (all_ok) {
           lw.loc = (l_gtt == 0) ? LOC_VRAM : LOC_GTT;
           for (size_t i = 0; i < slots.size(); ++i) {
-            upload_tensor_to_buf(*slots[i].desc, *(slots[i].dst), chunk);
+            upload_or_exit(*slots[i].desc, *(slots[i].dst), chunk);
           }
           if (l_gtt == 0) {
             n_layers_vram++;
