@@ -74,7 +74,17 @@ func.def inline @dp_kq_sc_from_hdr16(%h: vector<4xi32>, %j: index) -> (f32, f32)
   func.return %dsc, %dmn : f32, f32
 }
 
-func.def inline @q4_k_sub16_dp4a(%w_na: buffer, %lb: index, %sub: index, %qv: vector<16xi8>, %qd: f32) -> (f32) {
+func.def inline @q4_k_qv_sum_f32(%qv: vector<16xi8>) -> (f32) {
+  %ones_v = vector.splati 1 : vector<16xi8>
+  %z_i = scalar.constant 0 : i32
+  %z_v = vector.splati 0 : vector<4xi32>
+  %p_s = vector.dot4i<s8s8> %ones_v, %qv, %z_v : vector<16xi8>, vector<16xi8>, vector<4xi32>
+  %is = vector.reduce<addi> %p_s, %z_i : vector<4xi32>, i32
+  %fs = scalar.sitofp %is : i32 to f32
+  func.return %fs : f32
+}
+
+func.def inline @q4_k_sub16_dp4a_fs(%w_na: buffer, %lb: index, %sub: index, %qv: vector<16xi8>, %qd: f32, %fs: f32) -> (f32) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -83,7 +93,6 @@ func.def inline @q4_k_sub16_dp4a(%w_na: buffer, %lb: index, %sub: index, %qv: ve
   %blk_b = index.constant 144 : offset
   %qs_off = index.constant 16 : offset
   %m_0f = scalar.constant 252645135 : i32   // 0x0F0F0F0F
-  %ones_v = vector.splati 1 : vector<16xi8>
   %z_i = scalar.constant 0 : i32
   %z_v = vector.splati 0 : vector<4xi32>
 
@@ -116,15 +125,18 @@ func.def inline @q4_k_sub16_dp4a(%w_na: buffer, %lb: index, %sub: index, %qv: ve
   }
   %codes = vector.bitcast %words : vector<4xi32> to vector<16xi8>
   %p_q = vector.dot4i<s8s8> %codes, %qv, %z_v : vector<16xi8>, vector<16xi8>, vector<4xi32>
-  %p_s = vector.dot4i<s8s8> %ones_v, %qv, %z_v : vector<16xi8>, vector<16xi8>, vector<4xi32>
   %iq = vector.reduce<addi> %p_q, %z_i : vector<4xi32>, i32
-  %is = vector.reduce<addi> %p_s, %z_i : vector<4xi32>, i32
   %fq = scalar.sitofp %iq : i32 to f32
-  %fs = scalar.sitofp %is : i32 to f32
   %t1 = scalar.mulf<reassoc|contract> %t0, %fq : f32
   %m1 = scalar.mulf<reassoc|contract> %m0, %fs : f32
   %diff = scalar.subf<reassoc|contract> %t1, %m1 : f32
   %res = scalar.mulf<reassoc|contract> %diff, %qd : f32
+  func.return %res : f32
+}
+
+func.def inline @q4_k_sub16_dp4a(%w_na: buffer, %lb: index, %sub: index, %qv: vector<16xi8>, %qd: f32) -> (f32) {
+  %fs = func.call @q4_k_qv_sum_f32(%qv) : (vector<16xi8>) -> (f32)
+  %res = func.call @q4_k_sub16_dp4a_fs(%w_na, %lb, %sub, %qv, %qd, %fs) : (buffer, index, index, vector<16xi8>, f32, f32) -> (f32)
   func.return %res : f32
 }
 
@@ -682,9 +694,10 @@ kernel.def @gemv_q4_k_dp4a_2row() {
       %bi8 = index.mul %bi, %c8 : index
       %q8b = index.add %bi8, %grp : index
       %qv, %qd = func.call @load_q8_1_half(%q_na, %q8b, %half) : (buffer, index, index) -> (vector<16xi8>, f32)
-      %dt0 = func.call @q4_k_sub16_dp4a(%w_na, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %fs = func.call @q4_k_qv_sum_f32(%qv) : (vector<16xi8>) -> (f32)
+      %dt0 = func.call @q4_k_sub16_dp4a_fs(%w_na, %lb, %sub, %qv, %qd, %fs) : (buffer, index, index, vector<16xi8>, f32, f32) -> (f32)
       %lb1 = index.add %lb, %rb1 : index
-      %dt1 = func.call @q4_k_sub16_dp4a(%w_na, %lb1, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %dt1 = func.call @q4_k_sub16_dp4a_fs(%w_na, %lb1, %sub, %qv, %qd, %fs) : (buffer, index, index, vector<16xi8>, f32, f32) -> (f32)
       %n0 = scalar.addf<reassoc|contract> %a0, %dt0 : f32
       %n1 = scalar.addf<reassoc|contract> %a1, %dt1 : f32
       scf.yield %n0, %n1 : f32, f32
