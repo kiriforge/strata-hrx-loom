@@ -134,7 +134,6 @@ export PATH="$HRX_LOOM_BIN_DIR:$PATH"
 
 ```powershell
 $env:PATH = "<path-to>/hrx-loom-bin;$env:PATH"
-$env:STRATA_HRX_BARRIER_SCOPE = "1"
 
 ./build/strata_hrx_mtp.exe `
   --model "<path-to>/model-00001-of-00002.gguf" `
@@ -172,7 +171,7 @@ $env:STRATA_HRX_BARRIER_SCOPE = "1"
 | `--json-out <file.json>` | — | 計測結果・`generated_ids`・`oracle_top5` 出力 |
 | `--version` / `--help` | — | バージョン（`0.1.0`）・ヘルプ表示 |
 
-その他の環境変数: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1`, `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`。
+その他の環境変数: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1|0`（既定 `1`）, `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`。
 
 ---
 

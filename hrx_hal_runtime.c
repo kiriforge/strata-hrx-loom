@@ -1288,18 +1288,19 @@ int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
     free(c);
     return fail_status(st, "reusable_sem_create", err_buf, err_cap);
   }
-  int bscope = 0;
+  // STRATA_HRX_BARRIER_SCOPE: 1 = dispatch-only barriers inside the command buffer (default),
+  // 0 = system-scope barrier (whole L2 writeback + invalidate) between dispatches.
+  int bscope = 1;
   const char* env_bs = getenv("STRATA_HRX_BARRIER_SCOPE");
-  if (env_bs) bscope = atoi(env_bs);
+  if (env_bs && env_bs[0] != '\0') bscope = atoi(env_bs);
+  const iree_hal_memory_barrier_t system_mem_barrier = {
+      IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE | IREE_HAL_ACCESS_SCOPE_MEMORY_WRITE,
+      IREE_HAL_ACCESS_SCOPE_DISPATCH_READ | IREE_HAL_ACCESS_SCOPE_MEMORY_READ};
   const iree_hal_memory_barrier_t mem_barrier =
       (bscope == 1)
           ? (iree_hal_memory_barrier_t){IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE,
                                         IREE_HAL_ACCESS_SCOPE_DISPATCH_READ}
-          : (iree_hal_memory_barrier_t){
-                IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE |
-                    IREE_HAL_ACCESS_SCOPE_MEMORY_WRITE,
-                IREE_HAL_ACCESS_SCOPE_DISPATCH_READ |
-                    IREE_HAL_ACCESS_SCOPE_MEMORY_READ};
+          : system_mem_barrier;
   const iree_hal_barrier_t exec_barrier = {
       .source_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
       .target_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
@@ -1310,8 +1311,15 @@ int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
       .buffer_barrier_count = 0,
       .buffer_barriers = NULL,
   };
+  iree_hal_barrier_t system_barrier = exec_barrier;
+  system_barrier.memory_barriers = &system_mem_barrier;
   double tr0 = now_us();
   st = iree_hal_command_buffer_begin(c->cmd);
+  // Dispatch-only barriers never touch L2, and queue_execute adds no visibility of its own (iree/hal/queue.h),
+  // so bracket the command buffer: drop L2 lines that predate host/transfer uploads, publish results for downloads.
+  if (iree_status_is_ok(st) && bscope == 1) {
+    st = iree_hal_command_buffer_barrier(c->cmd, &system_barrier);
+  }
   for (size_t i = 0; i < count && iree_status_is_ok(st); ++i) {
     const hrx_hal_dispatch_desc_t* d = &dispatches[i];
     iree_hal_buffer_ref_t refs[16];
@@ -1344,6 +1352,9 @@ int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
         (insert_barriers == 1 || (insert_barriers == 2 && d->barrier_after))) {
       st = iree_hal_command_buffer_barrier(c->cmd, &exec_barrier);
     }
+  }
+  if (iree_status_is_ok(st) && bscope == 1) {
+    st = iree_hal_command_buffer_barrier(c->cmd, &system_barrier);
   }
   if (iree_status_is_ok(st)) {
     st = iree_hal_command_buffer_end(c->cmd);

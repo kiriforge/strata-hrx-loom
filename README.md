@@ -152,7 +152,6 @@ export PATH="$HRX_LOOM_BIN_DIR:$PATH"
 
 ```powershell
 $env:PATH = "<path-to>/hrx-loom-bin;$env:PATH"
-$env:STRATA_HRX_BARRIER_SCOPE = "1"
 
 ./build/strata_hrx_mtp.exe `
   --model "<path-to>/model-00001-of-00002.gguf" `
@@ -190,7 +189,7 @@ $env:STRATA_HRX_BARRIER_SCOPE = "1"
 | `--json-out <file.json>` | — | Output metrics, `generated_ids`, and `oracle_top5` |
 | `--version` / `--help` | — | Print version (`0.1.0`) or help |
 
-Additional tuning/debug env vars: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1`, `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`, `STRATA_HRX_DF_TREE=1|0` (default `1`), `STRATA_HRX_DF_TREE_TEMP` (default `1.0`), `STRATA_HRX_DF_TREE_MAX_BRANCH` (default `4`), `STRATA_HRX_DF_FUSE_INJ_DRAFT=1|0` (default `1`), `STRATA_HRX_EMBED_CACHE=1|0` (default `1`), `STRATA_HRX_VRAM_MARGIN_MB` (default `768` on `>=12 GiB`), `STRATA_HRX_PF_WMMA_FP8=0|1` (experimental opt-in, default `0`).
+Additional tuning/debug env vars: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1|0` (default `1`), `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`, `STRATA_HRX_DF_TREE=1|0` (default `1`), `STRATA_HRX_DF_TREE_TEMP` (default `1.0`), `STRATA_HRX_DF_TREE_MAX_BRANCH` (default `4`), `STRATA_HRX_DF_FUSE_INJ_DRAFT=1|0` (default `1`), `STRATA_HRX_EMBED_CACHE=1|0` (default `1`), `STRATA_HRX_VRAM_MARGIN_MB` (default `768` on `>=12 GiB`), `STRATA_HRX_PF_WMMA_FP8=0|1` (experimental opt-in, default `0`).
 
 ---
 
