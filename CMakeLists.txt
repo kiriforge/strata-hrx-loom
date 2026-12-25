@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(strata_hrx_loom VERSION 0.1.0 LANGUAGES C CXX)
+project(strata_hrx_loom VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -65,6 +65,8 @@ function(configure_hrx_target target_name)
         IREE_ALLOCATOR_SYSTEM_CTL=iree_allocator_libc_ctl
         _FILE_OFFSET_BITS=64
         STRATA_HRX_VERSION="${PROJECT_VERSION}"
+        STRATA_HRX_LOOMC_PATH="${HRX_LOOMC_DLL}"
+        STRATA_HRX_IREE_PATH="${HRX_IREE_DLL}"
         STRATA_HRX_HAS_RETAIN_PROFILE_METADATA=${STRATA_HRX_HAS_RETAIN_PROFILE_METADATA}
     )
     if(MSVC)

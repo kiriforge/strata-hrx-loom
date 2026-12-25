@@ -586,7 +586,11 @@ def make_handler(backend, api_key="", allow_remote_images=False, allow_local_dir
             except Exception as exc:
                 self._send_error_json(400, f"Image fetch error: {exc}")
                 return
-            req = self._build_gen_req(body, prompt, images)
+            try:
+                req = self._build_gen_req(body, prompt, images)
+            except (TypeError, ValueError) as exc:
+                self._send_error_json(400, f"Invalid generation parameters: {exc}")
+                return
             req_id = "cmpl-" + uuid.uuid4().hex[:12]
             created = int(time.time())
             model_name = str(body.get("model", backend.model_id))

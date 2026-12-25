@@ -82,11 +82,24 @@ def main():
         resp.read()
         assert resp.status == 400, f"Expected 400 for >MAX_IMAGES_PER_REQUEST, got {resp.status}"
         conn.close()
+
+        # 2e. /v1/completions invalid generation parameter -> 400
+        bad_cmpl_payload = json.dumps({
+            "model": "dummy",
+            "prompt": "hi",
+            "temperature": "not-a-number",
+        }).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/v1/completions", body=bad_cmpl_payload, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 400, f"Expected 400 for invalid /v1/completions temperature, got {resp.status}"
+        conn.close()
     finally:
         srv.shutdown()
         srv.server_close()
 
-    print("VLM SERVER P2 TESTS PASS (5/5)")
+    print("VLM SERVER P2 TESTS PASS (6/6)")
 
 
 if __name__ == "__main__":

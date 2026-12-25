@@ -333,15 +333,22 @@ public:
     uint64_t total_sz = 0;
     size_t removed = 0;
     std::error_code it_ec;
-    for (const auto& de : fs::directory_iterator(dir, it_ec)) {
-      if (it_ec) break;
-      if (!de.is_regular_file(it_ec) || de.path().extension() != ".hrxkv") continue;
-      uint64_t sz = de.file_size(it_ec);
-      if (it_ec) continue;
-      auto mt = de.last_write_time(it_ec);
-      if (it_ec) continue;
-      total_sz += sz;
-      entries.push_back({de.path(), sz, mt});
+    fs::directory_iterator it(dir, it_ec);
+    const fs::directory_iterator end;
+    while (!it_ec && it != end) {
+      const auto& de = *it;
+      std::error_code entry_ec;
+      if (de.is_regular_file(entry_ec) && !entry_ec && de.path().extension() == ".hrxkv") {
+        uint64_t sz = de.file_size(entry_ec);
+        if (!entry_ec) {
+          auto mt = de.last_write_time(entry_ec);
+          if (!entry_ec) {
+            total_sz += sz;
+            entries.push_back({de.path(), sz, mt});
+          }
+        }
+      }
+      it.increment(it_ec);
     }
     if (total_sz > max_bytes && entries.size() > 1) {
       std::sort(entries.begin(), entries.end(),
@@ -423,6 +430,8 @@ public:
     out_slot.tokens_hash = fp.tokens_hash;
     out_slot.fp = fp;
     out_slot.from_disk = true;
+    std::error_code touch_ec;
+    fs::last_write_time(path, fs::file_time_type::clock::now(), touch_ec);
     out_lcp_len = lcp;
     return true;
   }

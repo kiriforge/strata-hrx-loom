@@ -1048,6 +1048,8 @@ struct DenseConfig {
   float rope_freq_base = 10000.0f;
   std::string rope_scaling_type;
   float rope_scaling_factor = 1.0f;
+  float rope_attn_factor = 0.0f;
+  uint32_t model_ctx_len = 0;
   uint32_t rope_orig_ctx_len = 0;
   int swa_window = 0;
   std::vector<uint8_t> swa_pattern; // optional per-layer bool (1 = SWA, 0 = global)
@@ -1248,34 +1250,55 @@ struct DenseConfig {
     return 1.0f / std::sqrt((float)(head_dim > 0 ? head_dim : 1));
   }
 
+  uint32_t layer_rope_stride(int l) const {
+    uint32_t hd = layer_head_dim(l);
+    if (is_gemma4()) return hd / 2;
+    if (rope_dim_count > 0 && rope_dim_count < hd) return rope_dim_count / 2;
+    return hd / 2;
+  }
+
   static void compute_rope_cos_sin(std::vector<float>& out, int max_seq_len, uint32_t head_dim_val,
                                    float base, float scale, const std::string& scaling_type = "",
                                    uint32_t orig_ctx_len = 0, const float* rope_factors = nullptr,
-                                   uint32_t rot_dim = 0, uint32_t rope_factors_len = 0) {
+                                   uint32_t rot_dim = 0, uint32_t rope_factors_len = 0,
+                                   float attn_factor = 0.0f, uint32_t model_ctx_len_val = 0,
+                                   bool proportional_partial_rope = true) {
     uint32_t hd2 = head_dim_val / 2;
-    uint32_t rot_pairs = (rot_dim > 0 && rot_dim < head_dim_val) ? (rot_dim / 2) : hd2;
+    const bool is_partial = (rot_dim > 0 && rot_dim < head_dim_val);
+    uint32_t rot_pairs = is_partial ? (rot_dim / 2) : hd2;
+    const double freq_denom = (is_partial && !proportional_partial_rope && rot_pairs > 0)
+        ? (double)(rot_pairs * 2)
+        : (double)head_dim_val;
     out.resize((size_t)max_seq_len * hd2 * 2);
     const bool is_yarn = (!rope_factors && scaling_type == "yarn" && scale > 1.0f);
-    const bool is_longrope = (scaling_type == "longrope");
+    const bool is_longrope = (scaling_type == "longrope") || (rope_factors != nullptr);
     const double max_pair_idx = (double)(rot_pairs > 0 ? rot_pairs - 1 : 0);
     double yarn_low = 0.0;
     double yarn_high = max_pair_idx;
     double mscale = 1.0;
-    if (is_yarn) {
+    if (attn_factor > 0.0f) {
+      mscale = (double)attn_factor;
+    } else if (is_yarn) {
       constexpr double kTwoPi = 6.28318530717958647692;
       double n_ctx_orig = (orig_ctx_len > 0) ? (double)orig_ctx_len : (double)max_seq_len;
       if (base > 1.0f && n_ctx_orig > 0.0) {
         double log_base = std::log((double)base);
         auto corr_dim = [&](double n_rot) -> double {
-          return (double)head_dim_val * std::log(n_ctx_orig / (n_rot * kTwoPi)) / (2.0 * log_base);
+          return freq_denom * std::log(n_ctx_orig / (n_rot * kTwoPi)) / (2.0 * log_base);
         };
         yarn_low = std::clamp(std::floor(corr_dim(32.0)), 0.0, max_pair_idx);
         yarn_high = std::clamp(std::ceil(corr_dim(1.0)), yarn_low, max_pair_idx);
       }
       mscale = 0.1 * std::log((double)scale) + 1.0;
     } else if (is_longrope && orig_ctx_len > 1) {
-      double lr_scale = (scale > 1.0f) ? (double)scale
-                        : ((max_seq_len > (int)orig_ctx_len) ? ((double)max_seq_len / (double)orig_ctx_len) : 1.0);
+      double lr_scale = 1.0;
+      if (scale > 1.0f) {
+        lr_scale = (double)scale;
+      } else if (model_ctx_len_val > orig_ctx_len) {
+        lr_scale = (double)model_ctx_len_val / (double)orig_ctx_len;
+      } else if (max_seq_len > (int)orig_ctx_len) {
+        lr_scale = (double)max_seq_len / (double)orig_ctx_len;
+      }
       if (lr_scale > 1.0) {
         mscale = std::sqrt(1.0 + std::log(lr_scale) / std::log((double)orig_ctx_len));
       }
@@ -1286,11 +1309,11 @@ struct DenseConfig {
     for (int pos = 0; pos < max_seq_len; ++pos) {
       for (uint32_t i = 0; i < hd2; ++i) {
         if (i >= rot_pairs) {
-          out[((size_t)pos * hd2 + i) * 2 + 0] = (float)mscale;
+          out[((size_t)pos * hd2 + i) * 2 + 0] = 1.0f;
           out[((size_t)pos * hd2 + i) * 2 + 1] = 0.0f;
           continue;
         }
-        double freq = std::pow((double)base, -2.0 * (double)i / (double)head_dim_val);
+        double freq = std::pow((double)base, -2.0 * (double)i / freq_denom);
         double ang = 0.0;
         if (rope_factors != nullptr && i < fac_limit) {
           double fac = (rope_factors[i] > 0.0f) ? (double)rope_factors[i] : 1.0;
@@ -2041,10 +2064,13 @@ struct DenseTransformerEngine {
                         const std::string& scaling_type = "", uint32_t orig_ctx_len = 0,
                         const float* rope_factors = nullptr,
                         uint32_t hd_override = 0, uint32_t rot_dim = 0,
-                        uint32_t rope_factors_len = 0) const {
+                        uint32_t rope_factors_len = 0,
+                        float attn_factor = 0.0f, uint32_t model_ctx_len_val = 0,
+                        bool proportional_partial_rope = true) const {
     uint32_t hd = hd_override ? hd_override : cfg.head_dim;
     DenseConfig::compute_rope_cos_sin(out, cfg.max_seq, hd, base, scale, scaling_type, orig_ctx_len,
-                                      rope_factors, rot_dim, rope_factors_len);
+                                      rope_factors, rot_dim, rope_factors_len,
+                                      attn_factor, model_ctx_len_val, proportional_partial_rope);
   }
 
   void init(hrx_hal_runtime_t* runtime,
@@ -2207,9 +2233,14 @@ struct DenseTransformerEngine {
                      cfg.rope_scaling_type.c_str(), cfg.rope_scaling_factor);
       }
     }
+    if (cfg.rope_scaling_type == "longrope" && rope_factors_ptr == nullptr) {
+      std::fprintf(stderr, "WARN [DT] rope.scaling.type=longrope but no rope_factors tensor found; falling back to linear scaling\n");
+    }
     std::vector<float> cs_g, cs_s;
+    const bool prop_partial_g = cfg.is_gemma4();
     build_rope_table(cs_g, cfg.rope_freq_base, eff_rope_scale, cfg.rope_scaling_type, cfg.rope_orig_ctx_len, rope_factors_ptr,
-                     cfg.head_dim, cfg.rope_dim_count, (uint32_t)rope_factors_buf.size());
+                     cfg.head_dim, cfg.rope_dim_count, (uint32_t)rope_factors_buf.size(),
+                     cfg.rope_attn_factor, cfg.model_ctx_len, prop_partial_g);
     b_cos_sin_global = upload_new_vram(cs_g.data(), cs_g.size() * sizeof(float));
     if (cfg.is_gemma4()) {
       uint32_t swa_hd = cfg.head_dim_swa > 0 ? cfg.head_dim_swa : cfg.head_dim;
@@ -2243,12 +2274,13 @@ struct DenseTransformerEngine {
     b_params_attn_global = make_attn_params(0);
     b_params_attn_swa = make_attn_params(cfg.swa_window);
 
+    const uint32_t global_r_stride = cfg.layer_rope_stride(0);
     auto make_qk_flags = [&](int use_qk, int rope_mode) {
       uint32_t fl[4] = {
           (uint32_t)use_qk,
           (uint32_t)rope_mode,
           f32_to_bits(cfg.rms_eps),
-          cfg.head_dim / 2
+          global_r_stride
       };
       return upload_new_vram(fl, sizeof(fl));
     };
@@ -2563,7 +2595,7 @@ struct DenseTransformerEngine {
           has_qk ? 1 : 0,
           rope_mode,
           (int32_t)f32_to_bits(cfg.rms_eps),
-          (int32_t)(cfg.layer_head_dim((int)l) / 2),
+          (int32_t)cfg.layer_rope_stride((int)l),
           wr_kcap
       };
       layer_qk_flags5[l] = upload_new_vram(fl5, sizeof(fl5));
@@ -3098,7 +3130,7 @@ struct DenseTransformerEngine {
     auto f32_bits = [](float f) noexcept -> uint32_t {
       uint32_t u = 0; std::memcpy(&u, &f, sizeof(u)); return u;
     };
-    mix_u64(2ULL); // fingerprint config-hash generation v2
+    mix_u64(3ULL); // fingerprint config-hash generation v3 (v0.3.0 RoPE/rms_eps/softcap fixes)
     mix_u64((uint64_t)cfg.n_embd);
     mix_u64((uint64_t)cfg.n_ff);
     mix_u64((uint64_t)cfg.n_head);
@@ -3110,6 +3142,7 @@ struct DenseTransformerEngine {
     mix_u64((uint64_t)f32_bits(cfg.rope_freq_base));
     mix_u64((uint64_t)f32_bits(cfg.rope_freq_base_swa));
     mix_u64((uint64_t)f32_bits(cfg.rope_scaling_factor));
+    mix_u64((uint64_t)f32_bits(cfg.rope_attn_factor));
     mix_u64((uint64_t)cfg.rope_orig_ctx_len);
     mix_u64(strata::cache::fnv64_str(cfg.rope_scaling_type));
     mix_u64((uint64_t)(uint32_t)cfg.swa_window);

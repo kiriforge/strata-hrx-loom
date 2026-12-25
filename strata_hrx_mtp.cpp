@@ -47,7 +47,7 @@
 #endif
 
 #ifndef STRATA_HRX_VERSION
-#define STRATA_HRX_VERSION "1.2.0"
+#define STRATA_HRX_VERSION "0.3.0"
 #endif
 
 namespace {
@@ -420,6 +420,7 @@ struct GgufFile {
   float meta_residual_scale = 0.0f;
   float meta_attention_scale = 0.0f;
   uint32_t meta_rope_orig_ctx_len = 0;
+  float meta_rope_attn_factor = 0.0f;
   std::vector<uint8_t> meta_swa_pattern;
   std::string tok_model;
   std::string tok_pre;
@@ -593,7 +594,7 @@ struct GgufFile {
         if (!read_pod(meta_attention_scale)) return false;
       } else if (k.size() > 37 && k.compare(k.size() - 37, 37, ".rope.scaling.original_context_length") == 0 && (vt == 4 || vt == 5)) {
         if (!read_pod(meta_rope_orig_ctx_len)) return false;
-      } else if (k.size() > 35 && k.compare(k.size() - 35, 35, ".attention.layer_norm_rms_epsilon") == 0 && vt == 6) {
+      } else if (k.size() > 33 && k.compare(k.size() - 33, 33, ".attention.layer_norm_rms_epsilon") == 0 && vt == 6) {
         if (!read_pod(meta_rms_eps)) return false;
       } else if (k.size() > 19 && k.compare(k.size() - 19, 19, ".rope.freq_base_swa") == 0 && vt == 6) {
         if (!read_pod(meta_rope_freq_base_swa)) return false;
@@ -609,7 +610,9 @@ struct GgufFile {
         if (!read_str(meta_rope_scaling_type)) return false;
       } else if (k.size() > 20 && k.compare(k.size() - 20, 20, ".rope.scaling.factor") == 0 && vt == 6) {
         if (!read_pod(meta_rope_scaling_factor)) return false;
-      } else if (k.size() > 31 && k.compare(k.size() - 31, 31, ".attn_logit_softcapping") == 0 && vt == 6) {
+      } else if (k.size() > 25 && k.compare(k.size() - 25, 25, ".rope.scaling.attn_factor") == 0 && vt == 6) {
+        if (!read_pod(meta_rope_attn_factor)) return false;
+      } else if (k.size() > 23 && k.compare(k.size() - 23, 23, ".attn_logit_softcapping") == 0 && vt == 6) {
         if (!read_pod(meta_attn_softcap)) return false;
       } else if (k.size() > 24 && k.compare(k.size() - 24, 24, ".final_logit_softcapping") == 0 && vt == 6) {
         if (!read_pod(meta_final_softcap)) return false;
@@ -4734,6 +4737,8 @@ static int run_dense_transformer(GgufFile& model,
   dc.rope_freq_base = model.meta_rope_freq_base > 0.0f ? model.meta_rope_freq_base : 10000.0f;
   dc.rope_scaling_type = model.meta_rope_scaling_type;
   dc.rope_scaling_factor = model.meta_rope_scaling_factor > 0.0f ? model.meta_rope_scaling_factor : 1.0f;
+  dc.rope_attn_factor = model.meta_rope_attn_factor > 0.0f ? model.meta_rope_attn_factor : 0.0f;
+  dc.model_ctx_len = model.meta_ctx_len;
   dc.rope_orig_ctx_len = model.meta_rope_orig_ctx_len > 0 ? model.meta_rope_orig_ctx_len : model.meta_ctx_len;
   dc.swa_window = (int)model.meta_swa_window;
   dc.swa_pattern = model.meta_swa_pattern;

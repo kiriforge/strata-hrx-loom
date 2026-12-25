@@ -406,11 +406,26 @@ int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
     char key_hex[33];
     hrx_hal_runtime_target_key(rt, target_key, sizeof(target_key));
 #ifdef STRATA_HRX_VERSION
-    const char* ver_str = STRATA_HRX_VERSION;
+    const char* base_ver = STRATA_HRX_VERSION;
 #else
-    const char* ver_str = "0.0.0";
+    const char* base_ver = "0.3.0";
 #endif
-    hrx_kcache_make_key(ver_str, target_key, kernel_symbol, config_text,
+#ifdef STRATA_HRX_LOOMC_PATH
+    const char* loomc_lib_path = STRATA_HRX_LOOMC_PATH;
+#else
+    const char* loomc_lib_path = "";
+#endif
+#ifdef STRATA_HRX_IREE_PATH
+    const char* iree_lib_path = STRATA_HRX_IREE_PATH;
+#else
+    const char* iree_lib_path = "";
+#endif
+    char loomc_fp[64], iree_fp[64], ver_buf[256];
+    hrx_kcache_file_fingerprint(loomc_lib_path, loomc_fp, sizeof(loomc_fp));
+    hrx_kcache_file_fingerprint(iree_lib_path, iree_fp, sizeof(iree_fp));
+    snprintf(ver_buf, sizeof(ver_buf), "%s|kcache-v2|prepared-low|loomc=%s|iree=%s",
+             base_ver, loomc_fp, iree_fp);
+    hrx_kcache_make_key(ver_buf, target_key, kernel_symbol, config_text,
                         src_bytes, src_len, key_hex, sizeof(key_hex));
     if (hrx_kcache_build_path(cache_dir, key_hex, cache_path, sizeof(cache_path)) != 0) {
       cache_enabled = 0;

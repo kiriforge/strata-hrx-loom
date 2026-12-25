@@ -2609,19 +2609,88 @@ int main() {
     const double ang0 = 4.0 * (1.0 / 2.0);
     assert(std::abs((double)cs[(4ULL * 48 + 0) * 2 + 0] - std::cos(ang0) * lr_mscale) < 1e-5);
     assert(std::abs((double)cs[(4ULL * 48 + 0) * 2 + 1] - std::sin(ang0) * lr_mscale) < 1e-5);
-    // Unrotated pair i=32..47 must carry uniform mscale on cos and 0 on sin
-    assert(std::abs((double)cs[(4ULL * 48 + 32) * 2 + 0] - lr_mscale) < 1e-5);
+    // Unrotated pair i=32..47 must pass through unchanged as (1, 0) without mscale distortion
+    assert(std::abs((double)cs[(4ULL * 48 + 32) * 2 + 0] - 1.0) < 1e-6);
     assert(std::abs((double)cs[(4ULL * 48 + 32) * 2 + 1]) < 1e-6);
 
     // YaRN with partial rotation (head_dim=128, rot_dim=64) + small orig_ctx clamp guard (no NaN/Inf)
     std::vector<float> cs_y;
     DenseConfig::compute_rope_cos_sin(cs_y, 4, 128, 1000000.0f, 8.0f, "yarn", 32, nullptr, 64);
-    const double y_mscale = 0.1 * std::log(8.0) + 1.0;
     for (float v : cs_y) assert(std::isfinite(v));
-    assert(std::abs((double)cs_y[(2ULL * 64 + 32) * 2 + 0] - y_mscale) < 1e-5);
+    assert(std::abs((double)cs_y[(2ULL * 64 + 32) * 2 + 0] - 1.0) < 1e-6);
     assert(std::abs((double)cs_y[(2ULL * 64 + 32) * 2 + 1]) < 1e-6);
 
+    // p21 (P1-2): LongRoPE without rope.scaling.type (factors-only) + explicit attn_factor override
+    std::vector<float> cs_af;
+    DenseConfig::compute_rope_cos_sin(cs_af, 4, 96, 10000.0f, 1.0f, "", 4096, fac.data(), 64, 32, 1.25f, 131072, false);
+    // Prefix partial RoPE (proportional=false) uses rot_dim=64 in frequency denominator: pair 1 freq = 10000^(-2/64)
+    const double phi_freq1 = std::pow(10000.0, -2.0 / 64.0);
+    const double phi_ang1 = 3.0 * phi_freq1;
+    assert(std::abs((double)cs_af[(3ULL * 48 + 1) * 2 + 0] - std::cos(phi_ang1) * 1.25) < 1e-5);
+    assert(std::abs((double)cs_af[(3ULL * 48 + 1) * 2 + 1] - std::sin(phi_ang1) * 1.25) < 1e-5);
+    assert(std::abs((double)cs_af[(3ULL * 48 + 32) * 2 + 0] - 1.0) < 1e-6);
+
+    // p21 (P1-2): LongRoPE factors-only without attn_factor derives mscale from model_ctx_len / orig_ctx_len
+    std::vector<float> cs_mctx;
+    DenseConfig::compute_rope_cos_sin(cs_mctx, 4, 96, 10000.0f, 1.0f, "", 4096, fac.data(), 96, 32, 0.0f, 131072, false);
+    const double expect_mscale = std::sqrt(1.0 + std::log(131072.0 / 4096.0) / std::log(4096.0));
+    assert(std::abs((double)cs_mctx[(2ULL * 48 + 0) * 2 + 0] - std::cos(2.0 * 0.5) * expect_mscale) < 1e-5);
+
+    // p21 (P1-3): layer_rope_stride separates Gemma 4 proportional (hd/2) from Phi prefix partial (rot_dim/2)
+    DenseConfig phi_cfg;
+    phi_cfg.arch = "phi3";
+    phi_cfg.head_dim = 128;
+    phi_cfg.rope_dim_count = 96;
+    assert(phi_cfg.layer_rope_stride(0) == 48);
+    DenseConfig g4_cfg;
+    g4_cfg.arch = "gemma4";
+    g4_cfg.head_dim = 512;
+    g4_cfg.rope_dim_count = 128;
+    assert(g4_cfg.layer_rope_stride(0) == 256);
+
     std::printf("[PASS] test_longrope_yarn_partial_rope_fixes\n");
+  }
+  {
+    // p21 (P1-1 / P2-1): HRXKC002 header integrity (grid corruption rejected) & file fingerprint
+    namespace fs = std::filesystem;
+    fs::path d = fs::temp_directory_path() / "strata_test_kcache_p21";
+    std::error_code ec;
+    fs::remove_all(d, ec);
+    fs::create_directories(d, ec);
+    assert(!ec);
+
+    char key[33] = {};
+    const uint8_t src[] = "kernel @demo {}";
+    hrx_kcache_make_key("0.3.0|kcache-v2|loomc=100:1", "gfx1201", "@demo", "cfg", src, sizeof(src) - 1, key, sizeof(key));
+    char kpath[1088] = {};
+    assert(hrx_kcache_build_path(d.string().c_str(), key, kpath, sizeof(kpath)) == 0);
+    const uint8_t payload[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    assert(hrx_kcache_write_atomic(d.string().c_str(), kpath, 64, 1, 1, payload, sizeof(payload)) == 0);
+
+    // Zero grid rejected on write
+    assert(hrx_kcache_write_atomic(d.string().c_str(), kpath, 0, 1, 1, payload, sizeof(payload)) != 0);
+
+    // Corrupting gx byte in header (offset 8) must fail checksum validation
+    {
+      std::fstream f(kpath, std::ios::in | std::ios::out | std::ios::binary);
+      assert(f.is_open());
+      f.seekp(8);
+      char bad = 12;
+      f.write(&bad, 1);
+      f.close();
+    }
+    uint32_t gx = 0, gy = 0, gz = 0;
+    uint8_t* out_buf = nullptr;
+    size_t out_sz = 0;
+    assert(hrx_kcache_read(kpath, &gx, &gy, &gz, &out_buf, &out_sz) != 0);
+    assert(out_buf == nullptr);
+
+    char fp[64] = {};
+    hrx_kcache_file_fingerprint(kpath, fp, sizeof(fp));
+    assert(std::string(fp).find(':') != std::string::npos);
+
+    fs::remove_all(d, ec);
+    std::printf("[PASS] test_kcache_v2_header_integrity_and_fingerprint\n");
   }
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;

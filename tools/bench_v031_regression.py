@@ -56,14 +56,25 @@ def select_target_and_dflash(
     dflash: Path | None = Path(explicit_dflash).expanduser() if explicit_dflash else None
 
     if target is None and explicit_model_name:
-        by_name = {m.name: m for m in models}
+        eligible = [
+            m for m in models
+            if "dflash" not in m.name.lower()
+            and "mmproj" not in m.name.lower()
+            and "draft" not in m.name.lower()
+        ]
+        by_name = {m.name: m for m in eligible}
         if explicit_model_name in by_name:
             target = by_name[explicit_model_name]
         else:
-            for m in models:
-                if explicit_model_name.lower() in m.name.lower():
-                    target = m
-                    break
+            matches = [m for m in eligible if explicit_model_name.lower() in m.name.lower()]
+            if len(matches) == 1:
+                target = matches[0]
+            elif len(matches) > 1:
+                names = ", ".join(m.name for m in matches)
+                raise ValueError(f"Ambiguous --model-name '{explicit_model_name}'; matches: {names}")
+            else:
+                avail = ", ".join(m.name for m in eligible) or "(none)"
+                raise ValueError(f"No model matching --model-name '{explicit_model_name}'; available: {avail}")
 
     if target is None:
         by_name = {m.name: m for m in models}
@@ -179,19 +190,25 @@ def run_single(
     cmd = build_cmd(exe, model, extra_args, json_path)
     t0 = time.perf_counter()
     try:
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            wall_s = time.perf_counter() - t0
+            return 124, {"wall_s": round(wall_s, 3)}, "", f"Timed out after {timeout_s}s", wall_s
         wall_s = time.perf_counter() - t0
         data: dict[str, Any] = {}
         if json_path.is_file() and json_path.stat().st_size > 0:
             try:
-                data = json.loads(json_path.read_text(encoding="utf-8"))
+                data = json.loads(json_path.read_text(encoding="utf-8", errors="replace"))
             except json.JSONDecodeError:
                 data = {}
         data["wall_s"] = round(wall_s, 3)
@@ -327,6 +344,16 @@ def run_self_test() -> int:
         "Q4_K_XL",
     )
     assert sel_t == Path("/m/B-Q4_K_XL.gguf"), sel_t
+    try:
+        select_target_and_dflash([Path("/m/A-IQ3_XXS.gguf")], None, None, "NONEXISTENT")
+        raise AssertionError("Expected ValueError for unmatched --model-name")
+    except ValueError as exc:
+        assert "No model matching" in str(exc), exc
+    try:
+        select_target_and_dflash([Path("/m/A-Q4.gguf"), Path("/m/B-Q4.gguf")], None, None, "Q4")
+        raise AssertionError("Expected ValueError for ambiguous --model-name")
+    except ValueError as exc:
+        assert "Ambiguous" in str(exc), exc
     print("BENCH_V031_REGRESSION SELF-TEST PASS")
     return 0
 
@@ -370,7 +397,11 @@ def main() -> int:
 
     models_dir = Path(args.models_dir).expanduser()
     discovered = discover_gguf_models(models_dir)
-    target, dflash = select_target_and_dflash(discovered, args.model, args.dflash, args.model_name)
+    try:
+        target, dflash = select_target_and_dflash(discovered, args.model, args.dflash, args.model_name)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     if target is None or not target.is_file():
         print(f"ERROR: no target GGUF model found under {models_dir}", file=sys.stderr)
         return 2
