@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -29,6 +30,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace strata::dt {
 
@@ -175,6 +180,23 @@ inline int dt_fseek64(FILE* fp, int64_t off, int origin) {
   return _fseeki64(fp, off, origin);
 #else
   return fseeko(fp, (off_t)off, origin);
+#endif
+}
+
+// Positioned read of n bytes: one pread instead of lseek + buffered reads. The FILE position is unspecified afterwards.
+inline bool dt_read_at(FILE* fp, uint64_t off, void* dst, size_t n) {
+#ifdef _WIN32
+  return dt_fseek64(fp, (int64_t)off, SEEK_SET) == 0 && std::fread(dst, 1, n, fp) == n;
+#else
+  const int fd = fileno(fp);
+  size_t done = 0;
+  while (done < n) {
+    const ssize_t r = ::pread(fd, (char*)dst + done, n - done, (off_t)(off + done));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    done += (size_t)r;
+  }
+  return true;
 #endif
 }
 
@@ -1547,6 +1569,16 @@ struct DenseTransformerEngine {
   hrx_hal_buffer_t* b_output_norm = nullptr;
   hrx_hal_buffer_t* b_lm_head = nullptr;
   std::vector<uint8_t> h_embed_row_buf;
+  // Decode step in flight between forward_token_begin and forward_token_finish. The GPU borrows this host memory
+  // (and the embed cache slot of the token) until the wait.
+  std::vector<float> io_emb;
+  std::vector<float> io_ple;
+  int32_t io_pos = 0;
+  int32_t io_out_id = 0;
+  bool io_in_flight = false;
+  bool io_submit_failed = false;
+  uint64_t embed_ra_off = 0;  // token_embd bytes already covered by embed_readahead_step
+  char io_err[512] = {};
 
   // Reusable 1-layer staging buffers (only allocated if n_layers_staging > 0)
   hrx_hal_buffer_t* stg_q = nullptr;
@@ -3245,8 +3277,8 @@ struct DenseTransformerEngine {
     return import_kv_prefix_partial(in, valid_tokens, valid_tokens);
   }
 
-  void read_embed_row_raw(int32_t tok, std::vector<float>& out, bool apply_unit_norm_and_scale) {
-    out.resize(cfg.n_embd);
+  // Decoded token_embd row. Points into the embed cache, or into |scratch| when the cache is off; valid until the next call.
+  const float* embed_row_ptr(int32_t tok, std::vector<float>& scratch, bool apply_unit_norm_and_scale) {
     const auto& ti = tmeta.at("token_embd.weight");
     if (tok < 0 || (ti.dims.size() >= 2 && (uint64_t)tok >= ti.dims[1])) {
       std::fprintf(stderr, "FATAL [DT] token id %d out of embedding bounds\n", tok);
@@ -3270,9 +3302,16 @@ struct DenseTransformerEngine {
       cache_slot = (size_t)(h & (EMBED_CACHE_SLOTS - 1));
       const auto& ce = embed_cache_meta[cache_slot];
       if (ce.valid && ce.tok == tok && ce.norm_flag == nf) {
-        std::memcpy(out.data(), embed_cache_data.data() + cache_slot * (size_t)cfg.n_embd, (size_t)cfg.n_embd * sizeof(float));
-        return;
+        return embed_cache_data.data() + cache_slot * (size_t)cfg.n_embd;
       }
+    }
+    float* row = nullptr;
+    if (embed_cache_env > 0 && cfg.n_embd > 0) {
+      row = embed_cache_data.data() + cache_slot * (size_t)cfg.n_embd;
+      embed_cache_meta[cache_slot].valid = false;
+    } else {
+      scratch.resize(cfg.n_embd);
+      row = scratch.data();
     }
     uint64_t row_bytes = 0;
     if (!dt_row_bytes(ti.type, cfg.n_embd, row_bytes) ||
@@ -3289,32 +3328,52 @@ struct DenseTransformerEngine {
       std::exit(1);
     }
     uint64_t fpos = base_off + row_off;
-    if (dt_fseek64(model_fp, (int64_t)fpos, SEEK_SET) != 0 ||
-        std::fread(h_embed_row_buf.data(), 1, (size_t)row_bytes, model_fp) != (size_t)row_bytes) {
+    if (!dt_read_at(model_fp, fpos, h_embed_row_buf.data(), (size_t)row_bytes)) {
       std::fprintf(stderr, "FATAL [DT] token_embd fread failed for tok=%d\n", tok);
       std::exit(1);
     }
-    if (!decode_quant_row_f32(ti.type, h_embed_row_buf.data(), h_embed_row_buf.size(), cfg.n_embd, out.data())) {
+    if (!decode_quant_row_f32(ti.type, h_embed_row_buf.data(), h_embed_row_buf.size(), cfg.n_embd, row)) {
       std::fprintf(stderr, "FATAL [DT] unsupported token_embd type %u\n", ti.type);
       std::exit(1);
     }
 
     if (apply_unit_norm_and_scale) {
       if (cfg.use_unit_embed_norm()) {
+        // Kept serial: the accumulation order decides the last bits of the sum.
         double ss = 0.0;
-        for (float v : out) ss += (double)v * (double)v;
+        for (uint32_t i = 0; i < cfg.n_embd; ++i) ss += (double)row[i] * (double)row[i];
         float inv = (float)(1.0 / std::sqrt(ss / (double)cfg.n_embd + (double)cfg.rms_eps));
-        for (float& v : out) v *= inv;
+        for (uint32_t i = 0; i < cfg.n_embd; ++i) row[i] *= inv;
       }
       float es = cfg.embed_scale();
       if (es != 1.0f) {
-        for (float& v : out) v *= es;
+        for (uint32_t i = 0; i < cfg.n_embd; ++i) row[i] *= es;
       }
     }
-    if (embed_cache_env > 0 && embed_cache_data.size() == EMBED_CACHE_SLOTS * (size_t)cfg.n_embd) {
-      std::memcpy(embed_cache_data.data() + cache_slot * (size_t)cfg.n_embd, out.data(), (size_t)cfg.n_embd * sizeof(float));
-      embed_cache_meta[cache_slot] = {tok, nf, true};
+    if (embed_cache_env > 0 && cfg.n_embd > 0) embed_cache_meta[cache_slot] = {tok, nf, true};
+    return row;
+  }
+
+  void read_embed_row_raw(int32_t tok, std::vector<float>& out, bool apply_unit_norm_and_scale) {
+    const float* row = embed_row_ptr(tok, out, apply_unit_norm_and_scale);
+    if (row != out.data()) out.assign(row, row + cfg.n_embd);
+  }
+
+  // Nothing reads token_embd at load time when the model has its own output.weight, so the first use of a token would
+  // wait for the disk. Called while the GPU works: asks the OS to cache the next 8 MiB of the table (one pass, hint only).
+  // STRATA_HRX_EMBED_READAHEAD: 1 = on (default) / 0 = off.
+  void embed_readahead_step() {
+#ifdef POSIX_FADV_WILLNEED
+    static const bool on = env_flag("STRATA_HRX_EMBED_READAHEAD", true);
+    const auto& ti = tmeta.at("token_embd.weight");
+    if (!on || embed_ra_off >= ti.nbytes) return;
+    const uint64_t end = std::min<uint64_t>(embed_ra_off + (8ULL << 20), ti.nbytes);
+    // Linux reads at most one readahead window (128 KiB by default) per call.
+    for (; embed_ra_off < end; embed_ra_off += 128ULL << 10) {
+      (void)::posix_fadvise(fileno(model_fp), (off_t)(data_offset + ti.offset + embed_ra_off),
+                            (off_t)std::min<uint64_t>(128ULL << 10, end - embed_ra_off), POSIX_FADV_WILLNEED);
     }
+#endif
   }
 
   void read_embed_row(int32_t tok, std::vector<float>& out) {
@@ -3358,10 +3417,10 @@ struct DenseTransformerEngine {
       std::fprintf(stderr, "FATAL [DT-PLE] unsupported per_layer_token_embd type %u\n", ti.type);
       std::exit(1);
     }
-    std::vector<uint8_t> raw((size_t)rb);
+    std::vector<uint8_t>& raw = h_embed_row_buf;
+    raw.resize((size_t)rb);
     uint64_t off = data_offset + ti.offset + (uint64_t)tok * rb;
-    if (dt_fseek64(model_fp, (int64_t)off, SEEK_SET) != 0 ||
-        std::fread(raw.data(), 1, (size_t)rb, model_fp) != (size_t)rb ||
+    if (!dt_read_at(model_fp, off, raw.data(), raw.size()) ||
         !decode_quant_row_f32(ti.type, raw.data(), raw.size(), ple_tot, out.data())) {
       std::fprintf(stderr, "FATAL [DT-PLE] failed decoding per_layer_token_embd row %d\n", tok);
       std::exit(1);
@@ -4108,31 +4167,52 @@ struct DenseTransformerEngine {
     return cand[keep - 1].second;
   }
 
+  // Queue the decode step of |tok| at |pos| without waiting. Returns false, with nothing queued, when the step cannot be
+  // chained; the caller then uses forward_token. After true, the next engine call must be forward_token_finish.
+  // A failed submission is reported by forward_token_finish so that the caller's output for |tok| still comes first.
+  bool forward_token_begin(int32_t tok, int32_t pos) {
+    if (!full_cmd || !use_chain_io()) return false;
+    const auto& ti = tmeta.at("token_embd.weight");
+    if (tok < 0 || (ti.dims.size() >= 2 && (uint64_t)tok >= ti.dims[1])) return false;
+    hrx_hal_host_write_t writes[HRX_HAL_MAX_HOST_WRITES];
+    size_t n_writes = 0;
+    writes[n_writes++] = {b_x, embed_row_ptr(tok, io_emb, true), (size_t)cfg.n_embd * sizeof(float)};
+    if (has_ple) {
+      read_ple_embed_row(tok, io_ple);
+      writes[n_writes++] = {b_ple_tok, io_ple.data(), io_ple.size() * sizeof(float)};
+    }
+    io_pos = pos;
+    writes[n_writes++] = {b_pos, &io_pos, sizeof(io_pos)};
+    io_submit_failed = hrx_hal_cmdbuf_submit_io(rt, full_cmd, writes, n_writes, b_out_id, &io_out_id, sizeof(io_out_id),
+                                                io_err, sizeof(io_err)) != 0;
+    io_in_flight = true;
+    return true;
+  }
+
+  // Wait for the step queued by forward_token_begin and return its token id.
+  // *out_gpu_us covers submit to end of wait, including the small transfers.
+  int32_t forward_token_finish(double* out_gpu_us = nullptr) {
+    io_in_flight = false;
+    if (!io_submit_failed) embed_readahead_step();
+    double io_us = 0.0;
+    if (io_submit_failed || hrx_hal_cmdbuf_wait_io(rt, full_cmd, &io_us, io_err, sizeof(io_err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT] forward_token execute_io: %s\n", io_err);
+      std::exit(1);
+    }
+    if (out_gpu_us) *out_gpu_us = io_us;
+    return io_out_id;
+  }
+
+  // Error paths only: wait for a queued step, if any, and drop its result.
+  void forward_token_abandon() {
+    if (io_in_flight) (void)forward_token_finish();
+  }
+
   int32_t forward_token(int32_t tok, int32_t pos, double* out_gpu_us = nullptr) {
+    if (forward_token_begin(tok, pos)) return forward_token_finish(out_gpu_us);
     char err[512] = {};
     std::vector<float> emb;
     read_embed_row(tok, emb);
-    if (full_cmd && use_chain_io()) {
-      // One submission, one host wait. *out_gpu_us then includes the two small transfers.
-      std::vector<float> ple_io;
-      hrx_hal_host_write_t writes[HRX_HAL_MAX_HOST_WRITES];
-      size_t n_writes = 0;
-      writes[n_writes++] = {b_x, emb.data(), emb.size() * sizeof(float)};
-      if (has_ple) {
-        read_ple_embed_row(tok, ple_io);
-        writes[n_writes++] = {b_ple_tok, ple_io.data(), ple_io.size() * sizeof(float)};
-      }
-      writes[n_writes++] = {b_pos, &pos, sizeof(pos)};
-      int32_t io_out_id = 0;
-      double io_us = 0.0;
-      if (hrx_hal_cmdbuf_execute_io(rt, full_cmd, writes, n_writes, b_out_id, &io_out_id, sizeof(io_out_id),
-                                    &io_us, err, sizeof(err)) != 0) {
-        std::fprintf(stderr, "FATAL [DT] forward_token execute_io: %s\n", err);
-        std::exit(1);
-      }
-      if (out_gpu_us) *out_gpu_us = io_us;
-      return io_out_id;
-    }
     if (hrx_hal_buffer_upload(rt, b_x, emb.data(), emb.size() * sizeof(float), err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DT] forward_token upload b_x: %s\n", err);
       std::exit(1);

@@ -5491,14 +5491,19 @@ static int run_dense_transformer(GgufFile& model,
               hit_stop = true; hit_custom_stop = true; break;
             }
             emitted++;
+            // Every stop condition (stop token, custom stop string, token limit) is settled here, so the next step
+            // can be queued first and the event is formatted and written while the GPU works.
+            const int32_t fed = ct;
+            const bool last = (s + 1 == avail_max);
+            const bool queued = !last && eng.forward_token_begin(fed, cp);
             if (!safe_out.empty()) {
               std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
-                           ct, json_escape(safe_out).c_str());
+                           fed, json_escape(safe_out).c_str());
               std::fflush(json_fp);
             }
-            if (s + 1 == avail_max) break;
-            int32_t fed = ct;
-            ct = eng.forward_token(fed, cp++, nullptr);
+            if (last) break;
+            ct = queued ? eng.forward_token_finish(nullptr) : eng.forward_token(fed, cp, nullptr);
+            cp++;
             cache_tokens.push_back(fed);
             cache_text += piece;
             if (req_temp > 0.0f) ct = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
@@ -5527,6 +5532,7 @@ static int run_dense_transformer(GgufFile& model,
                      hit_stop ? "stop" : "length", stop_reason);
         std::fflush(json_fp);
         } catch (const std::exception& ex) {
+          eng.forward_token_abandon();
           cache_valid = false;
           cache_tokens.clear();
           cache_text.clear();
@@ -5920,13 +5926,17 @@ static int run_dense_transformer(GgufFile& model,
         } else {
           for (int s = 0; s < lim; ++s) {
             gen_ids.push_back(ct);
+            // Queue the next step first: the text is decoded and written while the GPU works.
+            const bool last = model.is_stop_token(ct) || s + 1 == lim;
+            const bool queued = !last && eng.forward_token_begin(ct, cp);
             std::string piece = decode_piece(ct);
             gen_text += piece;
             std::printf("%s", piece.c_str());
             std::fflush(stdout);
-            if (model.is_stop_token(ct) || s + 1 == lim) break;
+            if (last) break;
             double gu = 0.0;
-            ct = eng.forward_token(ct, cp++, &gu);
+            ct = queued ? eng.forward_token_finish(&gu) : eng.forward_token(ct, cp, &gu);
+            cp++;
             capture_dump_logits();
             gpu_sum_ms += gu / 1000.0;
             gpu_steps++;

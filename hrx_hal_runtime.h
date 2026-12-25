@@ -104,14 +104,25 @@ int hrx_hal_cmdbuf_execute(hrx_hal_runtime_t* rt,
                            hrx_hal_cmdbuf_t* cmd,
                            double* out_exec_us,
                            char* err_buf, size_t err_cap);
-// Upload |writes|, execute |cmd| and download |read_size| bytes of |read_buffer| as one semaphore-chained submission
-// with a single host wait. Host ranges are borrowed until this call returns. |out_total_us| covers the whole chain.
+// Upload |writes|, execute |cmd| and download |read_size| bytes of |read_buffer| as one semaphore-chained submission.
+// submit_io returns as soon as the chain is queued; wait_io blocks until it retired. In between, the host ranges
+// (sources and |read_dst|) are borrowed and |cmd| must not be submitted again. After a failed submit_io nothing is in
+// flight and wait_io must not be called. |out_total_us| covers submit to end of wait. execute_io = submit_io + wait_io.
 typedef struct hrx_hal_host_write_t {
   hrx_hal_buffer_t* buffer;
   const void* src;
   size_t byte_size;
 } hrx_hal_host_write_t;
 #define HRX_HAL_MAX_HOST_WRITES 4
+int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt,
+                             hrx_hal_cmdbuf_t* cmd,
+                             const hrx_hal_host_write_t* writes, size_t write_count,
+                             hrx_hal_buffer_t* read_buffer, void* read_dst, size_t read_size,
+                             char* err_buf, size_t err_cap);
+int hrx_hal_cmdbuf_wait_io(hrx_hal_runtime_t* rt,
+                           hrx_hal_cmdbuf_t* cmd,
+                           double* out_total_us,
+                           char* err_buf, size_t err_cap);
 int hrx_hal_cmdbuf_execute_io(hrx_hal_runtime_t* rt,
                               hrx_hal_cmdbuf_t* cmd,
                               const hrx_hal_host_write_t* writes, size_t write_count,

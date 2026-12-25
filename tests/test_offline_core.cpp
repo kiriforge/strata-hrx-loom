@@ -14,6 +14,8 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <iterator>
 #include <limits>
 #include <string>
@@ -28,6 +30,52 @@ extern "C" int hrx_hal_query_vram_info(hrx_hal_runtime_t* /*rt*/,
   if (out_avail) *out_avail = 0;
   return -1;
 }
+
+// Scripted device for the queued decode step: the borrowed host ranges are only read when the caller waits.
+struct hrx_hal_cmdbuf_t { int unused; };
+namespace {
+struct FakeIo {
+  std::vector<hrx_hal_host_write_t> writes;
+  void* dst = nullptr;
+  bool in_flight = false, fail_submit = false;
+  int submits = 0, waits = 0;
+  std::vector<float> x;
+  int32_t pos = -1;
+} g_io;
+}  // namespace
+extern "C" int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t*, hrx_hal_cmdbuf_t*, const hrx_hal_host_write_t* writes,
+                                        size_t write_count, hrx_hal_buffer_t*, void* read_dst, size_t read_size,
+                                        char* err_buf, size_t err_cap) {
+  assert(!g_io.in_flight && read_size == sizeof(int32_t));
+  ++g_io.submits;
+  if (g_io.fail_submit) {
+    std::snprintf(err_buf, err_cap, "scripted failure");
+    return -1;
+  }
+  g_io.writes.assign(writes, writes + write_count);
+  g_io.dst = read_dst;
+  g_io.in_flight = true;
+  return 0;
+}
+extern "C" int hrx_hal_cmdbuf_wait_io(hrx_hal_runtime_t*, hrx_hal_cmdbuf_t*, double* out_total_us, char*, size_t) {
+  assert(g_io.in_flight);
+  g_io.in_flight = false;
+  ++g_io.waits;
+  g_io.x.resize(g_io.writes.front().byte_size / sizeof(float));
+  std::memcpy(g_io.x.data(), g_io.writes.front().src, g_io.writes.front().byte_size);
+  std::memcpy(&g_io.pos, g_io.writes.back().src, sizeof(g_io.pos));
+  const int32_t id = g_io.pos + 1000;
+  std::memcpy(g_io.dst, &id, sizeof(id));
+  if (out_total_us) *out_total_us = 42.0;
+  return 0;
+}
+// Referenced by the engine's one-by-one path and destructor; the tests never get there with a live object.
+extern "C" int hrx_hal_buffer_upload(hrx_hal_runtime_t*, hrx_hal_buffer_t*, const void*, size_t, char*, size_t) { return -1; }
+extern "C" int hrx_hal_buffer_download(hrx_hal_runtime_t*, hrx_hal_buffer_t*, void*, size_t, char*, size_t) { return -1; }
+extern "C" int hrx_hal_cmdbuf_execute(hrx_hal_runtime_t*, hrx_hal_cmdbuf_t*, double*, char*, size_t) { return -1; }
+extern "C" void hrx_hal_cmdbuf_destroy(hrx_hal_cmdbuf_t*) {}
+extern "C" void hrx_hal_buffer_destroy(hrx_hal_buffer_t*) {}
+extern "C" void hrx_hal_kernel_destroy(hrx_hal_kernel_t*) {}
 
 namespace {
 
@@ -2699,6 +2747,96 @@ int main() {
     for (uint32_t d : {0u, 128u, 1152u, 6688u, 8448u, 202048u}) assert(!Eng::use_fast_fused_norm(d, true));
     assert(!Eng::use_fast_fused_norm(6656u, false));
     std::printf("[PASS] test_fast_fused_norm_selection\n");
+  }
+  {
+    // Embedding rows (cache hit / miss / off) equal a plain fseek + fread + decode + norm of the same file, and the
+    // queued step hands exactly those bytes and the position to the device while the caller does other work.
+    using namespace strata::dt;
+    namespace fs = std::filesystem;
+    const uint32_t E = 6656, rows = 2100, pad = 96;
+    for (uint32_t type : {12u, 14u}) {
+      uint64_t rb = 0;
+      assert(dt_row_bytes(type, E, rb));
+      std::vector<uint8_t> file((size_t)(pad + rb * rows));
+      uint32_t s = 12345u + type;
+      for (auto& b : file) { s = s * 1664525u + 1013904223u; b = (uint8_t)(s >> 24); }
+      const size_t bb = dt_type_block_bytes(type), dpos = (type == 14u) ? 208 : 0;
+      for (size_t o = pad; o < file.size(); o += bb) {  // finite scales
+        file[o + dpos + 1] = 0x14;
+        if (type == 12u) file[o + 3] = 0x15;
+      }
+      fs::path p = fs::temp_directory_path() / ("strata_test_embed_p27_" + std::to_string(type));
+      FILE* w = std::fopen(p.string().c_str(), "wb");
+      assert(w && std::fwrite(file.data(), 1, file.size(), w) == file.size());
+      std::fclose(w);
+      FILE* fp = std::fopen(p.string().c_str(), "rb");
+      assert(fp);
+      for (int cache : {1, 0}) {
+        DenseTransformerEngine eng;
+        eng.cfg.arch = "muse-glimmer";
+        eng.cfg.n_embd = E;
+        eng.cfg.rms_eps = 1e-5f;
+        eng.model_fp = fp;
+        eng.model_file_size = file.size();
+        eng.data_offset = 32;
+        eng.embed_cache_env = cache;
+        DenseTensorDesc td;
+        td.dims = {E, rows};
+        td.type = type;
+        td.offset = pad - 32;
+        td.nbytes = rb * rows;
+        eng.tmeta["token_embd.weight"] = td;
+        auto ref = [&](int32_t tok, bool norm) {
+          std::vector<float> r(E);
+          assert(decode_quant_row_f32(type, file.data() + pad + (size_t)tok * rb, (size_t)rb, E, r.data()));
+          if (norm) {
+            double ss = 0.0;
+            for (float v : r) ss += (double)v * (double)v;
+            float inv = (float)(1.0 / std::sqrt(ss / (double)E + (double)eng.cfg.rms_eps));
+            for (float& v : r) v *= inv;
+          }
+          return r;
+        };
+        auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+          return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        };
+        std::vector<float> row;
+        // 1029 collides with 5 in the direct-mapped cache; the repeats are hits.
+        for (int32_t tok : {5, 5, 1029, 5, 0, 2099, 2099}) {
+          for (bool norm : {true, false, true}) {
+            eng.read_embed_row_raw(tok, row, norm);
+            assert(same(row, ref(tok, norm)));
+          }
+        }
+
+        assert(!eng.forward_token_begin(5, 0));  // no recorded graph: caller falls back to forward_token
+        hrx_hal_cmdbuf_t cmd{};
+        eng.full_cmd = &cmd;
+        assert(!eng.forward_token_begin(-1, 0) && !eng.forward_token_begin((int32_t)rows, 0));
+        g_io = FakeIo{};
+        int32_t pos = 7;
+        for (int32_t tok : {5, 1029, 1029, 2099}) {
+          assert(eng.forward_token_begin(tok, pos) && g_io.in_flight);
+          double us = 0.0;
+          assert(eng.forward_token_finish(&us) == pos + 1000 && us == 42.0);
+          assert(!g_io.in_flight && g_io.pos == pos && same(g_io.x, ref(tok, true)));
+          ++pos;
+        }
+        assert(eng.forward_token(3, 20) == 1020 && same(g_io.x, ref(3, true)));
+        assert(g_io.submits == 5 && g_io.waits == 5);
+        eng.forward_token_abandon();  // nothing queued: no-op
+        assert(g_io.waits == 5 && eng.forward_token_begin(4, 21));
+        eng.forward_token_abandon();
+        assert(!g_io.in_flight && g_io.waits == 6);
+        g_io.fail_submit = true;  // reported by forward_token_finish, not here
+        assert(eng.forward_token_begin(4, 22) && eng.io_submit_failed && !g_io.in_flight);
+        eng.full_cmd = nullptr;
+      }
+      std::fclose(fp);
+      std::error_code ec;
+      fs::remove(p, ec);
+    }
+    std::printf("[PASS] test_embed_row_and_queued_decode_step\n");
   }
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
