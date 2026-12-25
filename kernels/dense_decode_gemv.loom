@@ -1191,3 +1191,73 @@ kernel.def @gemv_gu_act_iq3_xxs_q8_1_pipe() {
   func.call @gu_store_q8_1_from_lds32(%q_out_na, %lds_out, %bx, %subg, %lane) : (buffer, buffer, index, index, index) -> ()
   kernel.return
 }
+
+// IQ3_S, bpr = 78: next 2 iterations read ahead; 39 iterations = 1 + 2 x 19, so there is no remainder loop.
+kernel.def @gemv_iq3_s_dp4a_pipe2() {
+  %u = index.constant 1 : index
+  %rows = config.get @fg.rows : index
+  %wg = config.get @fg.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %rpw = index.constant 1 : index
+  %rpg = index.mul %spw, %rpw : index
+  %rpg_m1 = index.sub %rpg, %u : index
+  %rp = index.add %rows, %rpg_m1 : index
+  %gx = index.div %rp, %rpg : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%w_w: buffer, %grid: buffer, %x_q8: buffer, %out: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %blk_b = index.constant 110 : offset
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @fg.rows : index
+  %bpr = config.get @fg.bpr : index
+  %wg = config.get @fg.wg : index
+  %sg = target.subgroup.size : index
+  %nw = index.div %wg, %sg : index
+  %bpi = index.div %sg, %c16 : index
+  %bx0 = kernel.workgroup.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %sub = index.rem %lane, %c16 : index
+  %grp = index.div %sub, %c2 : index
+  %half = index.rem %sub, %c2 : index
+  %lblk = index.div %lane, %c16 : index
+  %is0 = index.cmp eq, %lane, %c0 : index
+  %depth = index.constant 2 : index
+  %factor = index.constant 2 : index
+  %w_w_na, %grid_na, %x_q8_na, %out_na = buffer.assume.noalias %w_w, %grid, %x_q8, %out : buffer, buffer, buffer, buffer
+  %rpw = index.constant 1 : index
+  %bx = index.add %bx0, %c0 : index
+  %gb = index.mul %bx, %nw : index
+  %wv = index.add %gb, %subg : index
+  %wrow = index.mul %wv, %rpw : index
+  %tid = kernel.workitem.id<x> : index
+  %g_lds_b = index.constant 2048 : offset
+  %g_lds = buffer.alloca<workgroup> align(16) %g_lds_b : buffer
+  %gv = func.call @diq_load_grid512_lds(%grid_na, %g_lds, %tid, %wg) : (buffer, buffer, index, index) -> (view<512xi32>)
+  %ov = buffer.view %out_na[%base] : buffer -> view<[%rows]xf32>
+  %rblk = index.mul %wrow, %bpr : index
+  %sum_w0 = scf.for %bi = [%lblk to %bpr step %bpi](%a_w0 = %zero : f32) -> (f32) pipeline(%depth) unroll(%factor) schedule(recurrence) {
+    %lb0 = index.add %rblk, %bi : index
+    %bi8 = index.mul %bi, %c8 : index
+    %q8b = index.add %bi8, %grp : index
+    %qv, %qd = func.call @diq_load_q8_1_chunk16(%x_q8_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+    %boff0 = index.scale %lb0, %blk_b : index, offset -> offset
+    %cc_w0, %sc_w0 = func.call @diq_iq3_s_chunk16(%w_w_na, %boff0, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
+    %dt_w0 = func.call @diq_dot4i_s8_scaled(%cc_w0, %qv, %sc_w0, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+    %n_w0 = scalar.addf<reassoc|contract> %a_w0, %dt_w0 : f32
+    scf.yield %n_w0 : f32
+  }
+  %dot_w0 = kernel.subgroup.reduce<addf> %sum_w0 : f32
+  scf.if %is0 {
+    %or0 = index.constant 0 : index
+    %o0 = index.add %wrow, %or0 : index
+    view.store %dot_w0, %ov[%o0] : f32, view<[%rows]xf32>
+  }
+  kernel.return
+}
+

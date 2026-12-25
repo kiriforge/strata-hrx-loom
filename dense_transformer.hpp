@@ -1702,6 +1702,7 @@ struct DenseTransformerEngine {
     hrx_hal_kernel_t* kernel = nullptr;
     std::vector<hrx_hal_buffer_t*> bufs;
     uint32_t grid_z = 0;
+    bool force_bar = false;  // extra barrier behind this dispatch (STRATA_HRX_DECODE_ORDER)
   };
   hrx_hal_cmdbuf_t* full_cmd = nullptr;
   std::vector<DispatchItem> full_items;
@@ -2015,7 +2016,7 @@ struct DenseTransformerEngine {
     uint64_t cols = ti.dims[0];
     uint64_t rows = ti.dims[1];
     std::ostringstream c;
-    const char* fast_sym = select_fast_gemv_sym(ti.type, cols, rows, /*gu=*/false, allow_fast && !is_rp && fast_gemv_enabled());
+    const FastGemv* fast = select_fast_gemv(ti.type, cols, rows, /*gu=*/false, allow_fast && !is_rp && fast_gemv_enabled(), fast_gemv_skip());
     if (ti.type == 0) { // F32
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.cols = " << cols << " : index\n";
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_f32_vec4"), {wb, x_f32, y});
@@ -2049,7 +2050,7 @@ struct DenseTransformerEngine {
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q8_0_dp4a"), {wb, x_q8, y});
     } else if (ti.type == 12) { // Q4_K
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
-      if (fast_sym) push(list, get_kernel("dense_decode_gemv.loom", fast_gemv_cfg(rows, cols), fast_sym), {wb, x_q8, y});
+      if (fast) push(list, get_kernel("dense_decode_gemv.loom", fast_gemv_cfg(rows, cols), fast->sym), {wb, x_q8, y});
       else push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q4_k_dp4a"), {wb, x_q8, y});
     } else if (ti.type == 13) { // Q5_K
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
@@ -2087,7 +2088,7 @@ struct DenseTransformerEngine {
         grid = b_iq2s_grid; sym = "gemv_iq2_s_dp4a";
       }
       c << "config.def @diq.rows = " << rows << " : index\nconfig.def @diq.bpr = " << (cols / 256) << " : index\n";
-      if (fast_sym) push(list, get_kernel("dense_decode_gemv.loom", fast_gemv_cfg(rows, cols), fast_sym), {wb, grid, x_q8, y});
+      if (fast) push(list, get_kernel("dense_decode_gemv.loom", fast_gemv_cfg(rows, cols), fast->sym), {wb, grid, x_q8, y});
       else push(list, get_kernel("dense_gemvs_iq.loom", c.str(), sym), {wb, grid, x_q8, y});
     } else {
       std::fprintf(stderr, "FATAL [DT] unsupported dense tensor type %u for %s\n", ti.type, ti.name.c_str());
@@ -2227,9 +2228,11 @@ struct DenseTransformerEngine {
       b_kv_part = alloc_vram((size_t)cfg.n_head * (size_t)dec_kv_split * ((size_t)m_hd + 2ULL) * 4ULL, false);
     }
     if (log_fp) {
-      std::fprintf(log_fp, "[DT] decode opt: kv_split=%d ffn_gu_fused=%d gqa_q8=%d gu_q8=%d fast_gemv=%d\n",
+      std::fprintf(log_fp, "[DT] decode opt: kv_split=%d ffn_gu_fused=%d gqa_q8=%d gu_q8=%d fast_gemv=%d skip=[%s]\n",
                    dec_kv_split, use_ffn_gu_fused() ? 1 : 0,
-                   use_gqa_combine_q8() ? 1 : 0, use_ffn_gu_q8() ? 1 : 0, fast_gemv_enabled() ? 1 : 0);
+                   use_gqa_combine_q8() ? 1 : 0, use_ffn_gu_q8() ? 1 : 0, fast_gemv_enabled() ? 1 : 0, fast_gemv_skip().c_str());
+      const std::string unknown = fast_gemv_unknown_skip(fast_gemv_skip());
+      if (!unknown.empty()) std::fprintf(log_fp, "[DT] WARNING: STRATA_HRX_FAST_GEMV_SKIP has unknown kernel names: %s\n", unknown.c_str());
     }
 
     // Precompute RoPE tables (Global + SWA if Gemma 2/3, plus optional LongRoPE factors for Phi-3/Phi-4)
@@ -3847,10 +3850,10 @@ struct DenseTransformerEngine {
                                  : ((!rp_g && (tgd.type == 2 || tgd.type == 20 || tgd.type == 11))
                                         ? "dense_perf_ext.loom"
                                         : "dense_ffn_fused.loom");
-        const char* fast_gu = select_fast_gemv_sym(tgd.type, tgd.dims[0], tgd.dims[1], /*gu=*/true,
-                                                   gu_q8_sym && !rp_g && fast_gemv_enabled());
+        const FastGemv* fast_gu = select_fast_gemv(tgd.type, tgd.dims[0], tgd.dims[1], /*gu=*/true,
+                                                   gu_q8_sym && !rp_g && fast_gemv_enabled(), fast_gemv_skip());
         auto* k_gu = fast_gu ? get_kernel("dense_decode_gemv.loom",
-                                          fast_gemv_cfg(tgd.dims[1], tgd.dims[0], cfg.is_geglu() ? 1 : 0), fast_gu)
+                                          fast_gemv_cfg(tgd.dims[1], tgd.dims[0], cfg.is_geglu() ? 1 : 0), fast_gu->sym)
                              : get_kernel(gu_mod, gc.str(), gu_sym);
         hrx_hal_buffer_t* gu_out = gu_q8_sym ? b_q8_ff : b_ff_gate;
         if (grid) push(list, k_gu, {wg, wu, grid, b_q8_embd, gu_out});
@@ -3952,11 +3955,71 @@ struct DenseTransformerEngine {
     push(list, get_kernel("dense_transformer_ops.loom", dc, "dt_argmax_stage2_f32"), {b_arg_val, b_arg_idx, b_out_id});
   }
 
-  hrx_hal_cmdbuf_t* compile_decode_minbar(std::vector<DispatchItem>& items, std::vector<hrx_hal_dispatch_desc_t>& descs, const char* label, FILE* log_fp) {
-    descs.resize(items.size());
-    for (size_t i = 0; i < items.size(); ++i) {
-      descs[i] = {items[i].kernel, items[i].bufs.data(), items[i].bufs.size(), 0, 0, items[i].grid_z, 0};
+  // STRATA_HRX_DECODE_ORDER="K V Q | qkn | gate attn": order of the six dispatches in front of the attention combine in
+  // every layer ('|' = extra barrier). Only the order changes: a layer is left alone unless it has exactly these six and
+  // the new order keeps every pair that shares a written buffer in sequence; needed barriers are still added afterwards.
+  // Default: with the KV cache in system memory, attention waits on PCIe while VRAM idles, so the gate weights are read next
+  // to it (-0.1 ms/token on a 30B Q4_K; an IQ3 with its KV cache in VRAM lost 0.6 ms). "off" keeps the built order.
+  const char* decode_order_spec() const {
+    if (const char* e = std::getenv("STRATA_HRX_DECODE_ORDER"); e && *e) return std::strcmp(e, "off") == 0 ? nullptr : e;
+    return kv_layers_gtt > kv_layers_vram ? "K V Q | qkn | attn gate" : nullptr;
+  }
+  template <class WriteSet>
+  int apply_decode_order(std::vector<DispatchItem>& items, const char* spec, WriteSet&& get_ws) {
+    static const char* const kRole[6] = {"Q", "K", "V", "qkn", "gate", "attn"};
+    std::vector<std::pair<int, bool>> want;  // role, barrier behind it
+    std::istringstream is(spec);
+    std::string tok;
+    while (is >> tok) {
+      if (tok == "|") { if (!want.empty()) want.back().second = true; continue; }
+      int r = (int)(std::find(kRole, kRole + 6, tok) - kRole);
+      for (const auto& w : want) if (w.first == r) r = 6;
+      if (r == 6) return -1;
+      want.push_back({r, false});
     }
+    if (want.size() != 6) return -1;
+    auto role = [&](const DispatchItem& it) -> int {
+      const std::string& sym = kernel_sym[it.kernel];
+      if (sym.rfind("dt_qknorm_rope_kv_write_", 0) == 0) return 3;
+      if (sym.rfind("dt_gqa_attn_", 0) == 0) return 5;
+      if (sym.rfind("gemv_", 0) != 0 || it.bufs.empty()) return -1;
+      hrx_hal_buffer_t* y = it.bufs.back();
+      return y == b_q ? 0 : y == b_k ? 1 : y == b_v ? 2 : (b_attn_gate && y == b_attn_gate) ? 4 : -1;
+    };
+    auto conflict = [&](const DispatchItem& a, const DispatchItem& b) {
+      for (auto* w : get_ws(a)) if (std::find(b.bufs.begin(), b.bufs.end(), w) != b.bufs.end()) return true;
+      for (auto* w : get_ws(b)) if (std::find(a.bufs.begin(), a.bufs.end(), w) != a.bufs.end()) return true;
+      return false;
+    };
+    int n_done = 0;
+    for (size_t i = 0; i + 6 <= items.size(); ++i) {
+      int at[6] = {-1, -1, -1, -1, -1, -1};
+      bool ok = true;
+      for (int j = 0; j < 6 && ok; ++j) {
+        int r = role(items[i + j]);
+        ok = r >= 0 && at[r] < 0;
+        if (ok) at[r] = j;
+      }
+      for (int a = 0; a < 6 && ok; ++a) {
+        for (int b = a + 1; b < 6 && ok; ++b) {
+          int x = at[want[a].first], y = at[want[b].first];
+          ok = x < y || !conflict(items[i + x], items[i + y]);
+        }
+      }
+      if (!ok) continue;
+      std::vector<DispatchItem> seg;
+      for (const auto& w : want) {
+        seg.push_back(items[i + at[w.first]]);
+        seg.back().force_bar = w.second;
+      }
+      std::move(seg.begin(), seg.end(), items.begin() + (std::ptrdiff_t)i);
+      n_done++;
+      i += 5;
+    }
+    return n_done;
+  }
+
+  hrx_hal_cmdbuf_t* compile_decode_minbar(std::vector<DispatchItem>& items, std::vector<hrx_hal_dispatch_desc_t>& descs, const char* label, FILE* log_fp) {
     std::unordered_set<hrx_hal_buffer_t*> mut_bufs;
     auto add_mut = [&](hrx_hal_buffer_t* b) { if (b) mut_bufs.insert(b); };
     add_mut(b_x); add_mut(b_xn); add_mut(b_q8_embd); add_mut(b_q8_qdim); add_mut(b_q8_ff);
@@ -4009,6 +4072,14 @@ struct DenseTransformerEngine {
       for (auto* b : it.bufs) if (is_mut(b)) fb.push_back(b);
       return fb;
     };
+    if (const char* eo = decode_order_spec()) {
+      int n_ord = apply_decode_order(items, eo, get_ws);
+      if (log_fp) std::fprintf(log_fp, "[DT GRAPH %s] decode order '%s': %s (%d layers)\n", label, eo, n_ord < 0 ? "not understood, ignored" : "applied", std::max(0, n_ord));
+    }
+    descs.resize(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+      descs[i] = {items[i].kernel, items[i].bufs.data(), items[i].bufs.size(), 0, 0, items[i].grid_z, 0};
+    }
     std::vector<hrx_hal_buffer_t*> dirty, read_since_bar;
     size_t n_bar = 0;
     for (size_t i = 0; i < items.size(); ++i) {
@@ -4027,6 +4098,7 @@ struct DenseTransformerEngine {
       if (hz && i > 0) { descs[i - 1].barrier_after = 1; n_bar++; dirty.clear(); read_since_bar.clear(); }
       for (auto* b : items[i].bufs) { if (is_mut(b)) read_since_bar.push_back(b); }
       for (auto* w : ws) { if (is_mut(w)) dirty.push_back(w); }
+      if (items[i].force_bar && i + 1 < items.size()) { descs[i].barrier_after = 1; n_bar++; dirty.clear(); read_since_bar.clear(); }
     }
     int bmode = 2;
     if (const char* eb = std::getenv("STRATA_HRX_BARRIER_MODE")) bmode = std::atoi(eb);
@@ -4919,6 +4991,11 @@ struct DenseTransformerEngine {
   static bool use_ffn_gu_q8() { return env_flag("STRATA_HRX_FFN_GU_Q8", true); }
   // STRATA_HRX_FAST_GEMV: 1 = dense_decode_gemv.loom where it applies (default, gfx12 only), 0 = previous kernels.
   bool fast_gemv_enabled() const { return env_flag("STRATA_HRX_FAST_GEMV", true) && hrx_hal_runtime_is_gfx12(rt) != 0; }
+  // STRATA_HRX_FAST_GEMV_SKIP: comma-separated kernel names (exact match) to leave out, for one-by-one A/B runs (default empty).
+  static std::string fast_gemv_skip() {
+    const char* e = std::getenv("STRATA_HRX_FAST_GEMV_SKIP");
+    return e ? e : "";
+  }
   static bool use_wmma_16x64() { return env_flag("STRATA_HRX_WMMA_16X64", false); }
   static int vf_gu_fused_env() {
     if (const char* e = std::getenv("STRATA_HRX_VF_GU_FUSED")) {
@@ -4998,24 +5075,46 @@ struct DenseTransformerEngine {
 
   // Decode T=1 GEMVs with more weight reads in flight (dense_decode_gemv.loom, bit-identical outputs).
   // Only shapes measured to be faster on gfx1201 are listed; nullptr => existing kernel.
-  static const char* select_fast_gemv_sym(uint32_t type, uint64_t cols, uint64_t rows, bool gu, bool enable) {
-    struct Row { bool gu; uint32_t type; uint64_t bpr, min_rows, max_rows; const char* sym; };
-    static constexpr Row kRows[] = {
-        {false, 12, 26, 256, 4096, "gemv_q4_k_dp4a_pipe"},
-        {false, 12, 16, 6656, 6656, "gemv_q4_k_dp4a_2row"},
-        {false, 12, 78, 6656, 6656, "gemv_q4_k_dp4a_2row"},
-        {false, 21, 26, 4096, 4096, "gemv_iq3_s_dp4a_2row_pipe"},
-        {false, 21, 16, 6656, 6656, "gemv_iq3_s_dp4a_2row_x2"},
-        {false, 18, 26, 4096, 4096, "gemv_iq3_xxs_dp4a_2row_x2"},
-        {true, 21, 26, 19968, 19968, "gemv_gu_act_iq3_s_q8_1_pipe"},
-        {true, 22, 26, 19968, 19968, "gemv_gu_act_iq2_s_q8_1_2row_x2"},
-        {true, 18, 26, 19968, 19968, "gemv_gu_act_iq3_xxs_q8_1_pipe"},
-    };
+  // The first matching row that is not skipped wins, so skipping a kernel falls back to the next row of the same shape, if any.
+  struct FastGemv { bool gu; uint32_t type; uint64_t bpr, min_rows, max_rows; const char* sym; };
+  static constexpr FastGemv kFastGemvs[] = {
+      {false, 12, 26, 256, 4096, "gemv_q4_k_dp4a_pipe"},
+      {false, 12, 16, 6656, 6656, "gemv_q4_k_dp4a_2row"},
+      {false, 12, 78, 6656, 6656, "gemv_q4_k_dp4a_2row"},
+      {false, 21, 26, 4096, 4096, "gemv_iq3_s_dp4a_2row_pipe"},
+      {false, 21, 16, 6656, 6656, "gemv_iq3_s_dp4a_2row_x2"},
+      {false, 21, 78, 6656, 6656, "gemv_iq3_s_dp4a_pipe2"},
+      {false, 18, 26, 4096, 4096, "gemv_iq3_xxs_dp4a_2row_x2"},
+      {true, 21, 26, 19968, 19968, "gemv_gu_act_iq3_s_q8_1_pipe"},
+      {true, 22, 26, 19968, 19968, "gemv_gu_act_iq2_s_q8_1_2row_x2"},
+      {true, 18, 26, 19968, 19968, "gemv_gu_act_iq3_xxs_q8_1_pipe"},
+  };
+  static std::vector<std::string> split_kernel_names(const std::string& list) {
+    std::vector<std::string> out;
+    std::istringstream is(list);
+    for (std::string t; std::getline(is, t, ',');) {
+      t.erase(0, t.find_first_not_of(" \t"));
+      t.erase(t.find_last_not_of(" \t") + 1);
+      if (!t.empty()) out.push_back(t);
+    }
+    return out;
+  }
+  static const FastGemv* select_fast_gemv(uint32_t type, uint64_t cols, uint64_t rows, bool gu, bool enable,
+                                          const std::string& skip = "") {
     if (!enable || (cols % 256) != 0 || (rows % (gu ? 32 : 2)) != 0) return nullptr;
-    for (const Row& r : kRows) {
-      if (r.gu == gu && r.type == type && cols / 256 == r.bpr && rows >= r.min_rows && rows <= r.max_rows) return r.sym;
+    const std::vector<std::string> skipped = split_kernel_names(skip);
+    for (const FastGemv& r : kFastGemvs) {
+      if (r.gu == gu && r.type == type && cols / 256 == r.bpr && rows >= r.min_rows && rows <= r.max_rows &&
+          std::find(skipped.begin(), skipped.end(), r.sym) == skipped.end()) return &r;
     }
     return nullptr;
+  }
+  static std::string fast_gemv_unknown_skip(const std::string& skip) {
+    std::string bad;
+    for (const std::string& n : split_kernel_names(skip)) {
+      if (std::none_of(std::begin(kFastGemvs), std::end(kFastGemvs), [&](const FastGemv& r) { return n == r.sym; })) bad += (bad.empty() ? "" : ",") + n;
+    }
+    return bad;
   }
   static std::string fast_gemv_cfg(uint64_t rows, uint64_t cols, int act = 0) {
     std::ostringstream os;

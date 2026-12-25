@@ -1,6 +1,7 @@
 // Offline unit test for SpeculativeGate, SuffixDrafter, JSON unescaping,
 // and overflow-safe bounds arithmetic. Requires NO GPU, NO GGUF, NO HAL runtime.
 
+#include "../hrx_inst_prefetch.h"
 #include "../speculative_gate.hpp"
 #include "../dense_transformer.hpp"
 #include "../vision_mmproj.hpp"
@@ -2368,11 +2369,55 @@ static void test_quant_kv_q4_0_foundation() {
               cos_sim, kv_row_bytes(KV_Q4_0, 1024));
 }
 
+static void test_inst_prefetch_descriptor() {
+  // Minimal ELF64: null, .dynsym, .dynstr, .rodata (three 64-byte descriptors), .text; kernels of 4708, 128 and 100000 bytes.
+  auto put = [](std::vector<uint8_t>& b, size_t at, uint64_t v, int n) {
+    if (b.size() < at + (size_t)n) b.resize(at + (size_t)n);
+    for (int i = 0; i < n; ++i) b[at + (size_t)i] = (uint8_t)(v >> (8 * i));
+  };
+  const std::string str = std::string("\0big\0big.kd\0one\0one.kd\0huge\0huge.kd\0", 36);
+  const size_t kStr = 64, kSym = 128, kRo = 320, kSh = 576;
+  std::vector<uint8_t> e(kSh + 5 * 64, 0);
+  const uint8_t id[6] = {0x7f, 'E', 'L', 'F', 2, 1};
+  std::memcpy(e.data(), id, 6);
+  put(e, 40, kSh, 8); put(e, 58, 64, 2); put(e, 60, 5, 2);
+  std::memcpy(e.data() + kStr, str.data(), str.size());
+  auto sym = [&](int i, size_t name, int type, int sec, uint64_t value, uint64_t size) {
+    const size_t o = kSym + (size_t)i * 24;
+    put(e, o, name, 4); e[o + 4] = (uint8_t)(16 | type); put(e, o + 6, (uint64_t)sec, 2); put(e, o + 8, value, 8); put(e, o + 16, size, 8);
+  };
+  sym(1, 1, 2, 4, 0x1000, 4708);   sym(2, 5, 1, 3, 0x640, 64);
+  sym(3, 12, 2, 4, 0x3000, 128);   sym(4, 16, 1, 3, 0x680, 64);
+  sym(5, 23, 2, 4, 0x4000, 100000); sym(6, 28, 1, 3, 0x6c0, 64);
+  auto sec = [&](int i, uint64_t type, uint64_t addr, uint64_t off, uint64_t size, uint64_t link) {
+    const size_t o = kSh + (size_t)i * 64;
+    put(e, o + 4, type, 4); put(e, o + 16, addr, 8); put(e, o + 24, off, 8); put(e, o + 32, size, 8); put(e, o + 40, link, 4);
+  };
+  sec(1, 11, 0, kSym, 7 * 24, 2); sec(2, 3, 0, kStr, str.size(), 0); sec(3, 1, 0x640, kRo, 192, 0); sec(4, 1, 0x1000, 0, 0, 0);
+  auto r3 = [&](const std::vector<uint8_t>& b, int k) { return (uint32_t)hrx_ip_rd(b.data() + kRo + (size_t)k * 64 + 44, 4); };
+  put(e, kRo + 44, 0x20002u, 4);  // unrelated RSRC3 bits must survive
+  std::vector<uint8_t> a = e;
+  assert(hrx_hsaco_set_inst_prefetch(a.data(), a.size(), 255) == 3);
+  assert(r3(a, 0) == (0x20002u | (37u << 4)) && r3(a, 1) == (1u << 4) && r3(a, 2) == (255u << 4));
+  std::vector<uint8_t> d = a;
+  for (int k = 0; k < 3; ++k) put(d, kRo + (size_t)k * 64 + 44, r3(e, k), 4);
+  assert(d == e);  // nothing else changed
+  assert(hrx_hsaco_set_inst_prefetch(a.data(), a.size(), 255) == 0);  // existing values are kept
+  a = e;
+  assert(hrx_hsaco_set_inst_prefetch(a.data(), a.size(), 8) == 3 && r3(a, 0) == (0x20002u | (8u << 4)));
+  a = e;
+  assert(hrx_hsaco_set_inst_prefetch(a.data(), a.size(), 0) == 0 && a == e);
+  // Damaged input: never out of bounds, whatever the length or the byte that is wrong.
+  for (size_t n = 0; n < e.size(); ++n) { std::vector<uint8_t> t(e.begin(), e.begin() + (std::ptrdiff_t)n); hrx_hsaco_set_inst_prefetch(t.data(), t.size(), 255); }
+  for (size_t i = 0; i < e.size(); ++i) for (int v : {0xff, 0x80, 0x01}) { a = e; a[i] = (uint8_t)(a[i] ^ v); hrx_hsaco_set_inst_prefetch(a.data(), a.size(), 255); }
+  std::printf("[PASS] test_inst_prefetch_descriptor\n");
+}
+
 static void test_fast_gemv_selection() {
   using E = strata::dt::DenseTransformerEngine;
-  auto pick = [](uint32_t type, uint64_t cols, uint64_t rows, bool gu, bool enable = true) {
-    const char* s = E::select_fast_gemv_sym(type, cols, rows, gu, enable);
-    return std::string(s ? s : "");
+  auto pick = [](uint32_t type, uint64_t cols, uint64_t rows, bool gu, bool enable = true, const char* skip = "") {
+    const auto* f = E::select_fast_gemv(type, cols, rows, gu, enable, skip);
+    return std::string(f ? f->sym : "");
   };
   // Shapes measured to be faster
   assert(pick(12, 6656, 256, false) == "gemv_q4_k_dp4a_pipe");
@@ -2381,21 +2426,26 @@ static void test_fast_gemv_selection() {
   assert(pick(12, 19968, 6656, false) == "gemv_q4_k_dp4a_2row");
   assert(pick(21, 6656, 4096, false) == "gemv_iq3_s_dp4a_2row_pipe");
   assert(pick(21, 4096, 6656, false) == "gemv_iq3_s_dp4a_2row_x2");
+  assert(pick(21, 19968, 6656, false) == "gemv_iq3_s_dp4a_pipe2");
   assert(pick(18, 6656, 4096, false) == "gemv_iq3_xxs_dp4a_2row_x2");
   assert(pick(21, 6656, 19968, true) == "gemv_gu_act_iq3_s_q8_1_pipe");
   assert(pick(22, 6656, 19968, true) == "gemv_gu_act_iq2_s_q8_1_2row_x2");
   assert(pick(18, 6656, 19968, true) == "gemv_gu_act_iq3_xxs_q8_1_pipe");
   // Everything else keeps the existing kernel
   assert(pick(12, 6656, 4096, false, false).empty());  // disabled / not gfx12 / repacked
-  assert(pick(12, 6656, 19968, true).empty());         // Q4_K gate+up: no measured gain
-  assert(pick(21, 19968, 6656, false).empty());        // IQ3_S ffn_down: no measured gain
   assert(pick(12, 6656, 202048, false).empty());       // lm_head: no measured gain
   assert(pick(12, 6656, 257, false).empty());          // odd row count
   assert(pick(12, 6656, 128, false).empty());          // below the measured range
   assert(pick(12, 6600, 4096, false).empty());         // cols % 256 != 0
   assert(pick(12, 4096, 4096, false).empty());         // other models
   assert(pick(21, 2560, 10240, true).empty());
+  assert(pick(12, 6656, 19968, true).empty());         // gate+up Q4_K: every variant tried was slower in the engine
   assert(pick(14, 6656, 4096, false).empty());         // Q6_K
+  // STRATA_HRX_FAST_GEMV_SKIP: exact names only, a skipped shape falls back to the existing kernel
+  assert(pick(21, 19968, 6656, false, true, "gemv_iq3_s_dp4a_pipe2").empty());
+  assert(pick(21, 4096, 6656, false, true, "gemv_iq3_s_dp4a_pipe2, gemv_iq3_s_dp4a_2row_x2").empty());
+  assert(pick(12, 6656, 4096, false, true, "gemv_q4_k_dp4a") == "gemv_q4_k_dp4a_pipe");  // no substring match
+  assert(E::fast_gemv_unknown_skip("gemv_q4_k_dp4a_pipe,, gemv_typo ,") == "gemv_typo");
   // The output must stay the last binding of a "gemv_*" kernel (barrier planner) and the config must name every @fg.* value
   const std::string c = E::fast_gemv_cfg(19968, 6656, 1);
   assert(c.find("@fg.rows = 19968 ") != std::string::npos && c.find("@fg.bpr = 26 ") != std::string::npos &&
@@ -2443,6 +2493,7 @@ int main() {
   test_q4_1_q5_0_q5_1_swar_dp4a_equivalence();
   test_quant_kv_q4_0_foundation();
   test_fast_gemv_selection();
+  test_inst_prefetch_descriptor();
   {
     assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q4_0, 64));
     assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q4_0, 128));

@@ -1,4 +1,5 @@
 #include "hrx_hal_runtime.h"
+#include "hrx_inst_prefetch.h"
 #include "hrx_kernel_cache.h"
 
 #include <ctype.h>
@@ -375,6 +376,15 @@ int hrx_hal_runtime_is_gfx12(const hrx_hal_runtime_t* rt) {
   return (strstr(key, "gfx12") != NULL) ? 1 : 0;
 }
 
+// STRATA_HRX_INST_PREFETCH: upper limit in 128-byte units (default 255 = whole kernel up to 32 KiB, 0 = off). gfx12 only.
+static unsigned inst_prefetch_limit(const hrx_hal_runtime_t* rt) {
+  if (!hrx_hal_runtime_is_gfx12(rt)) return 0;
+  const char* e = getenv("STRATA_HRX_INST_PREFETCH");
+  if (!e || !*e) return 255;
+  int v = atoi(e);
+  return v < 0 ? 0 : (v > 255 ? 255 : (unsigned)v);
+}
+
 int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
                        const char* config_text, const char* kernel_symbol,
                        hrx_hal_kernel_t** out_kernel, double* out_parse_ms,
@@ -441,6 +451,7 @@ int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
       iree_hal_executable_t* cexec = NULL;
       iree_hal_executable_load_params_t clp;
       iree_hal_executable_load_params_initialize(&clp);
+      (void)hrx_hsaco_set_inst_prefetch(cached_hsaco, cached_len, inst_prefetch_limit(rt));
       clp.executable_data = iree_make_const_byte_span(cached_hsaco, cached_len);
       iree_status_t cst = iree_hal_executable_load(
           iree_hal_queue_family(rt->dispatch_queue), rt->executable_target, &clp, &cexec);
@@ -730,12 +741,20 @@ int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
   }
   if (out_hsaco_bytes) *out_hsaco_bytes = contents.data_length;
 
+  // Loaded from a copy: the kernel cache below keeps the compiler's own output.
+  uint8_t* image = (uint8_t*)malloc(contents.data_length);
+  if (image) {
+    memcpy(image, contents.data, contents.data_length);
+    (void)hrx_hsaco_set_inst_prefetch(image, contents.data_length, inst_prefetch_limit(rt));
+  }
+
   iree_hal_executable_load_params_t load_params;
   iree_hal_executable_load_params_initialize(&load_params);
   load_params.executable_data =
-      iree_make_const_byte_span(contents.data, contents.data_length);
+      iree_make_const_byte_span(image ? image : contents.data, contents.data_length);
   st = iree_hal_executable_load(iree_hal_queue_family(rt->dispatch_queue),
                                 rt->executable_target, &load_params, &exec);
+  free(image);
   if (!iree_status_is_ok(st)) {
     loomc_allocator_free(lalloc, (void*)contents.data);
     rc = fail_status(st, "hal_executable_load", err_buf, err_cap);
