@@ -4112,6 +4112,27 @@ struct DenseTransformerEngine {
     char err[512] = {};
     std::vector<float> emb;
     read_embed_row(tok, emb);
+    if (full_cmd && use_chain_io()) {
+      // One submission, one host wait. *out_gpu_us then includes the two small transfers.
+      std::vector<float> ple_io;
+      hrx_hal_host_write_t writes[HRX_HAL_MAX_HOST_WRITES];
+      size_t n_writes = 0;
+      writes[n_writes++] = {b_x, emb.data(), emb.size() * sizeof(float)};
+      if (has_ple) {
+        read_ple_embed_row(tok, ple_io);
+        writes[n_writes++] = {b_ple_tok, ple_io.data(), ple_io.size() * sizeof(float)};
+      }
+      writes[n_writes++] = {b_pos, &pos, sizeof(pos)};
+      int32_t io_out_id = 0;
+      double io_us = 0.0;
+      if (hrx_hal_cmdbuf_execute_io(rt, full_cmd, writes, n_writes, b_out_id, &io_out_id, sizeof(io_out_id),
+                                    &io_us, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DT] forward_token execute_io: %s\n", err);
+        std::exit(1);
+      }
+      if (out_gpu_us) *out_gpu_us = io_us;
+      return io_out_id;
+    }
     if (hrx_hal_buffer_upload(rt, b_x, emb.data(), emb.size() * sizeof(float), err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DT] forward_token upload b_x: %s\n", err);
       std::exit(1);
@@ -4776,6 +4797,11 @@ struct DenseTransformerEngine {
       if (std::string(e) == "1") return true;
     }
     return def_v;
+  }
+  // STRATA_HRX_CHAIN_IO: 1 = submit token upload, decode step and result download as one chain (default) / 0 = one by one.
+  static bool use_chain_io() {
+    static const bool on = env_flag("STRATA_HRX_CHAIN_IO", true);
+    return on;
   }
   // Decode fused Post-Norm residual + Pre-Norm -> Q8_1. dense_decode_norm.loom is bit-identical to the legacy kernel but
   // hides its memory round trips; it needs n_embd % 256 == 0 (workgroup size) and n_embd * 4 B of workgroup memory.

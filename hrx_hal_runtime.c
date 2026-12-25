@@ -1391,6 +1391,70 @@ int hrx_hal_cmdbuf_execute(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
   return 0;
 }
 
+int hrx_hal_cmdbuf_execute_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
+                              const hrx_hal_host_write_t* writes, size_t write_count,
+                              hrx_hal_buffer_t* read_buffer, void* read_dst, size_t read_size,
+                              double* out_total_us, char* err_buf, size_t err_cap) {
+  if (!rt || !c || !writes || !write_count || write_count > HRX_HAL_MAX_HOST_WRITES || !read_dst || !read_size) {
+    write_err(err_buf, err_cap, "hrx_hal_cmdbuf_execute_io: invalid argument");
+    return -1;
+  }
+  iree_hal_transfer_region_t regions[HRX_HAL_MAX_HOST_WRITES];
+  iree_hal_transfer_operation_t ops[HRX_HAL_MAX_HOST_WRITES];
+  memset(regions, 0, sizeof(regions));
+  memset(ops, 0, sizeof(ops));
+  for (size_t i = 0; i < write_count; ++i) {
+    if (!writes[i].src || !writes[i].byte_size ||
+        validate_buf_range(writes[i].buffer, 0, writes[i].byte_size, "hrx_hal_cmdbuf_execute_io(write)", err_buf, err_cap) != 0) {
+      if (!writes[i].src || !writes[i].byte_size) write_err(err_buf, err_cap, "hrx_hal_cmdbuf_execute_io: empty write");
+      return -1;
+    }
+    regions[i].row_length = writes[i].byte_size;
+    regions[i].row_count = 1;
+    regions[i].slice_count = 1;
+    ops[i].type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPLOAD;
+    ops[i].upload.source = writes[i].src;
+    ops[i].upload.target_buffer = writes[i].buffer->handle;
+    ops[i].upload.target_offset = 0;
+    ops[i].upload.region = &regions[i];
+  }
+  if (validate_buf_range(read_buffer, 0, read_size, "hrx_hal_cmdbuf_execute_io(read)", err_buf, err_cap) != 0) return -1;
+
+  // upload (v1) -> execute (v2) -> download (v3); default (NULL) transfer barriers keep system visibility on both ends.
+  uint64_t v1 = c->timeline + 1, v2 = c->timeline + 2, v3 = c->timeline + 3;
+  iree_hal_semaphore_list_t s1 = {1, &c->sem, &v1}, s2 = {1, &c->sem, &v2}, s3 = {1, &c->sem, &v3};
+  uint64_t accepted = c->timeline;
+  const char* stage = "io_upload";
+  double te0 = now_us();
+  iree_status_t st = iree_hal_queue_transfer(rt->transfer_queue, iree_hal_semaphore_list_empty(), s1, write_count, ops, NULL);
+  if (iree_status_is_ok(st)) {
+    accepted = v1;
+    stage = "io_exec";
+    st = iree_hal_queue_execute(rt->dispatch_queue, s1, s2, c->cmd,
+                                iree_hal_buffer_binding_table_empty(), IREE_HAL_QUEUE_EXECUTE_FLAG_NONE);
+  }
+  if (iree_status_is_ok(st)) {
+    accepted = v2;
+    stage = "io_download";
+    st = iree_hal_queue_download_linear(rt->transfer_queue, s2, s3, read_buffer->handle, 0, read_dst, read_size, NULL);
+  }
+  if (iree_status_is_ok(st)) accepted = v3;
+  // Also after a failed enqueue: the caller's host ranges stay borrowed until the last accepted operation retires.
+  if (accepted > c->timeline) {
+    iree_status_t wait_st = iree_hal_semaphore_wait(c->sem, accepted, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE);
+    if (iree_status_is_ok(st)) {
+      st = wait_st;
+      stage = "io_wait";
+    } else {
+      iree_status_ignore(wait_st);
+    }
+  }
+  c->timeline = accepted;
+  if (out_total_us) *out_total_us = now_us() - te0;
+  if (!iree_status_is_ok(st)) return fail_status(st, stage, err_buf, err_cap);
+  return 0;
+}
+
 void hrx_hal_cmdbuf_destroy(hrx_hal_cmdbuf_t* c) {
   if (!c) return;
   iree_hal_semaphore_release(c->sem);

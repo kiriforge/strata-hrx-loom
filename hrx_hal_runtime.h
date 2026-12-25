@@ -104,6 +104,20 @@ int hrx_hal_cmdbuf_execute(hrx_hal_runtime_t* rt,
                            hrx_hal_cmdbuf_t* cmd,
                            double* out_exec_us,
                            char* err_buf, size_t err_cap);
+// Upload |writes|, execute |cmd| and download |read_size| bytes of |read_buffer| as one semaphore-chained submission
+// with a single host wait. Host ranges are borrowed until this call returns. |out_total_us| covers the whole chain.
+typedef struct hrx_hal_host_write_t {
+  hrx_hal_buffer_t* buffer;
+  const void* src;
+  size_t byte_size;
+} hrx_hal_host_write_t;
+#define HRX_HAL_MAX_HOST_WRITES 4
+int hrx_hal_cmdbuf_execute_io(hrx_hal_runtime_t* rt,
+                              hrx_hal_cmdbuf_t* cmd,
+                              const hrx_hal_host_write_t* writes, size_t write_count,
+                              hrx_hal_buffer_t* read_buffer, void* read_dst, size_t read_size,
+                              double* out_total_us,
+                              char* err_buf, size_t err_cap);
 void hrx_hal_cmdbuf_destroy(hrx_hal_cmdbuf_t* cmd);
 
 #ifdef __cplusplus
