@@ -5050,14 +5050,21 @@ struct DenseTransformerEngine {
   }
   // Decode fused Post-Norm residual + Pre-Norm -> Q8_1. dense_decode_norm.loom is bit-identical to the legacy kernel but
   // hides its memory round trips; it needs n_embd % 256 == 0 (workgroup size) and n_embd * 4 B of workgroup memory.
-  // STRATA_HRX_FAST_NORM: 0=off / 1=on (default).
   static bool use_fast_fused_norm(uint32_t n_embd, bool enable) {
     return enable && n_embd >= 256 && n_embd <= 8192 && (n_embd % 256) == 0;
+  }
+  // STRATA_HRX_FAST_NORM: 0 = generic kernel, 1 = dense_decode_norm.loom, unset / 2 = the gfx12 version where it pays off
+  // (it needs instruction prefetch). All three give the same bits.
+  static const char* fast_norm_module(bool gfx12, const char* fast_norm, const char* inst_prefetch) {
+    const bool no_prefetch = inst_prefetch && *inst_prefetch && std::atoi(inst_prefetch) <= 0;
+    const bool plain = !gfx12 || (fast_norm && *fast_norm ? std::string(fast_norm) != "2" : no_prefetch);
+    return plain ? "dense_decode_norm.loom" : "dense_decode_norm_gfx12.loom";
   }
   hrx_hal_kernel_t* fused_post_pre_norm_kernel(const std::string& dc) {
     if (use_fast_fused_norm(cfg.n_embd, env_flag("STRATA_HRX_FAST_NORM", true))) {
       std::string nc = "config.def @dn.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @dn.wg = 256 : index\n";
-      return get_kernel("dense_decode_norm.loom", nc, "dn_fused_postnorm_res_prenorm_q8_1");
+      const char* mod = fast_norm_module(hrx_hal_runtime_is_gfx12(rt) != 0, std::getenv("STRATA_HRX_FAST_NORM"), std::getenv("STRATA_HRX_INST_PREFETCH"));
+      return get_kernel(mod, nc, "dn_fused_postnorm_res_prenorm_q8_1");
     }
     return get_kernel("dense_transformer_ops.loom", dc, "dt_fused_postnorm_res_prenorm_q8_1");
   }

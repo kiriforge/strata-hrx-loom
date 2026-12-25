@@ -2852,6 +2852,12 @@ int main() {
     for (uint32_t d : {256u, 2560u, 5376u, 6656u, 8192u}) assert(Eng::use_fast_fused_norm(d, true));
     for (uint32_t d : {0u, 128u, 1152u, 6688u, 8448u, 202048u}) assert(!Eng::use_fast_fused_norm(d, true));
     assert(!Eng::use_fast_fused_norm(6656u, false));
+    using std::string;
+    const string plain = "dense_decode_norm.loom", g12 = "dense_decode_norm_gfx12.loom";
+    assert(Eng::fast_norm_module(true, nullptr, nullptr) == g12 && Eng::fast_norm_module(true, "", "") == g12);
+    assert(Eng::fast_norm_module(false, nullptr, nullptr) == plain && Eng::fast_norm_module(false, "2", nullptr) == plain);
+    assert(Eng::fast_norm_module(true, nullptr, "0") == plain && Eng::fast_norm_module(true, nullptr, "32") == g12);
+    assert(Eng::fast_norm_module(true, "1", nullptr) == plain && Eng::fast_norm_module(true, "2", "0") == g12);
     std::printf("[PASS] test_fast_fused_norm_selection\n");
   }
   {
