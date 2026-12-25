@@ -525,6 +525,7 @@ static void test_prefill_chunk_policy() {
   assert(resolve_prefill_chunk(nullptr, 0, 128, true) == 64);     // offloaded Dense auto-clamp
   assert(resolve_prefill_chunk(nullptr, 128, 256, false) == 128);  // explicit override
   assert(resolve_prefill_chunk(nullptr, 2048, 256, false) == 2048); // explicit 2048 allowed when VRAM query unavailable
+  assert(resolve_prefill_chunk(nullptr, 0, 512, false, 230000) == 512 && resolve_prefill_chunk(nullptr, 64, 512, false, 230000) == 64);  // workspace size alone changes nothing
   assert(resolve_prefill_chunk(nullptr, 4096, 256, false) == 2048); // upper bound clamp
   std::printf("[PASS] test_prefill_chunk_policy\n");
 }

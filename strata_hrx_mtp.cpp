@@ -4865,7 +4865,8 @@ static int run_dense_transformer(GgufFile& model,
     bool is_dt_offloaded = dt_offloaded > 0;
     eng.use_pf_wmma = resolve_use_pf_wmma(rt, prefill_wmma_mode, log_fp);
     int def_dt_chunk = (eng.use_pf_wmma && !is_dt_offloaded) ? 512 : 128;
-    eng.prefill_chunk = strata::dt::resolve_prefill_chunk(rt, prefill_chunk_req, def_dt_chunk, is_dt_offloaded);
+    const uint64_t pf_ws_per_tok = eng.calc_pf_workspace_bytes_per_tok(/*with_dflash=*/want_dflash && bench_pp == 0, 5);
+    eng.prefill_chunk = strata::dt::resolve_prefill_chunk(rt, prefill_chunk_req, def_dt_chunk, is_dt_offloaded, pf_ws_per_tok);
     bool keep_wmma_for_dflash = (want_dflash && bench_pp == 0 && hrx_hal_runtime_is_gfx12(rt) != 0);
     if (!keep_wmma_for_dflash &&
         prefill_wmma_mode == "auto" && eng.use_pf_wmma && dt_offloaded >= 8 && eng.prefill_chunk <= 64) {

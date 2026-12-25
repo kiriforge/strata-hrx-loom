@@ -746,7 +746,8 @@ inline bool decode_quant_row_f32(uint32_t type, const uint8_t* src, size_t src_l
   return false;
 }
 
-inline int resolve_prefill_chunk(hrx_hal_runtime_t* rt, int requested, int default_chunk, bool is_offloaded) {
+inline int resolve_prefill_chunk(hrx_hal_runtime_t* rt, int requested, int default_chunk, bool is_offloaded,
+                                 uint64_t per_tok_ws_bytes = 0) {
   if (requested == 1) return 1; // Explicit T=1 sequential fallback for A/B parity
   int c = (requested > 0) ? requested : default_chunk;
   if (c < 1) c = 1;
@@ -757,6 +758,37 @@ inline int resolve_prefill_chunk(hrx_hal_runtime_t* rt, int requested, int defau
     uint64_t tot = 0, avail = 0;
     char err[256] = {};
     if (hrx_hal_query_vram_info(rt, &tot, &avail, err, sizeof(err)) == 0 && avail > 0) {
+      bool use_ws_calc = (per_tok_ws_bytes > 0);
+      if (const char* ew = std::getenv("STRATA_HRX_PF_CHUNK_AUTO_WS")) {
+        if (std::string(ew) == "0") use_ws_calc = false;
+      }
+      if (use_ws_calc) {
+        // Actual workspace sizing with configurable safety margin (default 192 MiB; 128 MiB when user sets --prefill-chunk).
+        uint64_t margin_mib = (requested > 0) ? 128ULL : 192ULL;
+        if (const char* em = std::getenv("STRATA_HRX_PF_WS_MARGIN_MIB")) {
+          int m = std::atoi(em);
+          if (m >= 64 && m <= 2048) margin_mib = (uint64_t)m;
+        }
+        const uint64_t margin = margin_mib * 1024ULL * 1024ULL;
+        const uint64_t usable = (avail > margin) ? (avail - margin) : 0ULL;
+        if (requested > 0) {
+          // Respect explicit --prefill-chunk unless workspace exceeds live headroom.
+          if ((uint64_t)c * per_tok_ws_bytes > usable) {
+            int fit = 16;
+            for (int cand : {2048, 1024, 512, 256, 128, 64, 32, 16}) {
+              if (cand <= c && (uint64_t)cand * per_tok_ws_bytes <= usable) { fit = cand; break; }
+            }
+            c = std::min(c, fit);
+          }
+        } else {
+          int fit = 16;
+          for (int cand : {2048, 1024, 512, 256, 128, 64, 32, 16}) {
+            if (cand <= c && (uint64_t)cand * per_tok_ws_bytes <= usable) { fit = cand; break; }
+          }
+          c = fit;
+        }
+        return c;
+      }
       constexpr uint64_t k384MiB = 384ULL * 1024ULL * 1024ULL;
       constexpr uint64_t k512MiB = 512ULL * 1024ULL * 1024ULL;
       constexpr uint64_t k768MiB = 768ULL * 1024ULL * 1024ULL;
@@ -6754,6 +6786,71 @@ struct DenseTransformerEngine {
     }
   }
 
+  static bool use_pf_ws_alias() { return env_flag("STRATA_HRX_PF_WS_ALIAS", true); }
+
+  // Exact per-token VRAM workspace bytes allocated by ensure_prefill_init() for current model & prefill mode.
+  uint64_t calc_pf_workspace_bytes_per_tok(bool with_dflash = false, uint32_t df_n_taps = 0) const {
+    bool pf_all_wmma = use_pf_wmma;
+    if (pf_all_wmma) {
+      for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+        if (!is_wmma_pf_layer(l)) { pf_all_wmma = false; break; }
+      }
+    }
+    const bool i8 = (use_pf_wmma && use_pf_wmma_i8() && hrx_hal_runtime_is_gfx12(rt) != 0);
+    const bool fp8 = (!i8 && use_pf_wmma && use_pf_wmma_fp8() && hrx_hal_runtime_is_gfx12(rt) != 0);
+    const bool alias = use_pf_ws_alias();
+    const uint64_t embd = cfg.n_embd;
+    const uint64_t qdim = cfg.max_q_dim();
+    const uint64_t kvdim = cfg.max_kv_dim();
+    const uint64_t nff = cfg.n_ff;
+    const uint64_t ff_q_dim = std::max<uint64_t>(nff, qdim);
+    const uint64_t ff_qe_dim = std::max<uint64_t>({nff, qdim, embd});
+    uint64_t b = 0;
+    b += embd * 4ULL;       // pf_x
+    b += kvdim * 4ULL * 2ULL; // pf_k + pf_v
+    if (!pf_all_wmma || i8 || has_ple || has_moe || has_attn_sinks) {
+      b += embd * 4ULL;                      // pf_xn
+      b += (embd / 32ULL) * 36ULL;           // pf_q8_embd
+      b += qdim * 4ULL;                      // pf_attn_out (kept distinct: overlaps pf_q in GQA & pf_attn_gate in gate-apply)
+      if (alias) {
+        b += (ff_q_dim / 32ULL) * 36ULL;     // pf_q8_ff (aliases pf_q8_qdim)
+      } else {
+        b += (qdim / 32ULL) * 36ULL;         // pf_q8_qdim
+        b += (nff / 32ULL) * 36ULL;          // pf_q8_ff
+      }
+    }
+    if (alias) {
+      b += ff_q_dim * 4ULL;                  // pf_ff_gate (aliases pf_q)
+      b += ff_qe_dim * 4ULL;                 // pf_ff_up   (aliases pf_attn_gate & pf_proj_out)
+    } else {
+      b += qdim * 4ULL;                      // pf_q
+      if (has_attn_gate) b += qdim * 4ULL;   // pf_attn_gate
+      b += embd * 4ULL;                      // pf_proj_out
+      b += nff * 4ULL * 2ULL;                // pf_ff_gate + pf_ff_up
+    }
+    if (use_pf_wmma) {
+      b += embd * 2ULL;                      // pf_x_f16
+      b += (alias ? ff_q_dim : (qdim + nff)) * 2ULL; // pf_ff_f16 (+ pf_qdim_f16 if unaliased)
+      if (fp8) {
+        b += embd;                           // pf_x_f8
+        b += alias ? ff_q_dim : (qdim + nff); // pf_ff_f8 (+ pf_qdim_f8 if unaliased)
+        b += 4ULL;                           // pf_x_scale
+        b += std::max<uint64_t>({embd / 32ULL, qdim / 32ULL, nff / 32ULL, 1ULL}) * 4ULL; // pf_x_sum32
+      }
+    }
+    if (has_ple) {
+      uint64_t ple_tot = (uint64_t)cfg.n_layer * (uint64_t)cfg.ple_dim;
+      b += ple_tot * 4ULL * 3ULL + (uint64_t)cfg.ple_dim * 4ULL + ((uint64_t)cfg.ple_dim / 32ULL) * 36ULL;
+    }
+    if (has_moe) {
+      uint64_t k_used = std::max<uint64_t>(1ULL, (uint64_t)cfg.n_expert_used);
+      uint64_t m_ff = (uint64_t)cfg.eff_moe_ff();
+      b += k_used * (8ULL + m_ff * 12ULL + (m_ff / 32ULL) * 36ULL);
+    }
+    if (with_dflash && df_n_taps > 0) b += (uint64_t)df_n_taps * embd * 2ULL; // df_pf_feats_f16
+    return b;
+  }
+
   void ensure_prefill_init(FILE* log_fp) {
     if (pf_initialized) return;
     pf_max_m = prefill_chunk;
@@ -6778,33 +6875,76 @@ struct DenseTransformerEngine {
     } else if (pf_use_fp8 && log_fp) {
       std::fprintf(log_fp, "[DT-PF] prefill mode=WMMA-FP8-E4M3 (M=%d)\n", pf_max_m);
     }
+    const bool pf_alias = use_pf_ws_alias();
+    const size_t ff_q_dim = std::max<size_t>((size_t)cfg.n_ff, (size_t)cfg.max_q_dim());
+    const size_t ff_qe_dim = std::max<size_t>({(size_t)cfg.n_ff, (size_t)cfg.max_q_dim(), (size_t)cfg.n_embd});
     pf_x = alloc_vram(M * (size_t)cfg.n_embd * 4, false);
     if (!pf_all_wmma || pf_use_i8 || has_ple || has_moe || has_attn_sinks) {
       pf_xn = alloc_vram(M * (size_t)cfg.n_embd * 4, false);
       pf_q8_embd = alloc_vram(M * ((size_t)cfg.n_embd / 32) * 36, false);
-      pf_q8_qdim = alloc_vram(M * ((size_t)cfg.max_q_dim() / 32) * 36, false);
-      pf_q8_ff = alloc_vram(M * ((size_t)cfg.n_ff / 32) * 36, false);
+      if (pf_alias) {
+        // Lifetime safety: pf_q8_qdim is dead after attn_output GEMM (before post-attn residual/FFN norm);
+        // pf_q8_ff is written by FFN activation and dead after ffn_down GEMM. compile_pf_minbar tracks hazards by ptr.
+        pf_q8_ff = alloc_vram(M * (ff_q_dim / 32) * 36, false);
+        pf_q8_qdim = pf_q8_ff;
+      } else {
+        pf_q8_qdim = alloc_vram(M * ((size_t)cfg.max_q_dim() / 32) * 36, false);
+        pf_q8_ff = alloc_vram(M * ((size_t)cfg.n_ff / 32) * 36, false);
+      }
       pf_attn_out = alloc_vram(M * (size_t)cfg.max_q_dim() * 4, false);
     }
-    pf_q = alloc_vram(M * (size_t)cfg.max_q_dim() * 4, false);
     pf_k = alloc_vram(M * (size_t)cfg.max_kv_dim() * 4, false);
     pf_v = alloc_vram(M * (size_t)cfg.max_kv_dim() * 4, false);
-    if (has_attn_gate) pf_attn_gate = alloc_vram(M * (size_t)cfg.max_q_dim() * 4, false);
-    pf_proj_out = alloc_vram(M * (size_t)cfg.n_embd * 4, false);
-    pf_ff_gate = alloc_vram(M * (size_t)cfg.n_ff * 4, false);
-    pf_ff_up = alloc_vram(M * (size_t)cfg.n_ff * 4, false);
+    if (pf_alias) {
+      // Disjoint scratch lifetimes within each layer (verified across WMMA/I8/FP8/DP4A/MoE/PLE):
+      //  1) pf_q        : Q-proj -> bias/qknorm/rope -> FA2/GQA (dead before O-proj)
+      //     pf_ff_gate  : FFN gate-proj -> act (-> DP4A ffn_down x_f32) (dead after ffn_down)
+      //     => pf_q and pf_ff_gate never overlap; owned_buffers holds only the single alloc (no double-free).
+      //  2) pf_attn_gate: gate-proj -> pd_apply_attn_gate_* (dead before O-proj)
+      //     pf_proj_out : O-proj -> post-attn residual/norm, then ffn_down -> post-ffn residual/norm, then ple_proj
+      //     pf_ff_up    : FFN up-proj -> act (dead before ffn_down; unused by MoE/PLE)
+      //     => {pf_attn_gate, pf_proj_out, pf_ff_up} are strictly pairwise disjoint; compile_pf_minbar inserts
+      //        WAR/WAW barriers by hrx_hal_buffer_t* identity automatically (no extra barriers vs existing RAW edges).
+      //  3) pf_k, pf_v, pf_attn_out, pf_x, pf_x_f16 stay unaliased because they overlap Q/gate/O/FFN inputs.
+      pf_ff_gate = alloc_vram(M * ff_q_dim * 4, false);
+      pf_ff_up = alloc_vram(M * ff_qe_dim * 4, false);
+      pf_q = pf_ff_gate;
+      if (has_attn_gate) pf_attn_gate = pf_ff_up;
+      pf_proj_out = pf_ff_up;
+    } else {
+      pf_q = alloc_vram(M * (size_t)cfg.max_q_dim() * 4, false);
+      if (has_attn_gate) pf_attn_gate = alloc_vram(M * (size_t)cfg.max_q_dim() * 4, false);
+      pf_proj_out = alloc_vram(M * (size_t)cfg.n_embd * 4, false);
+      pf_ff_gate = alloc_vram(M * (size_t)cfg.n_ff * 4, false);
+      pf_ff_up = alloc_vram(M * (size_t)cfg.n_ff * 4, false);
+    }
     if (use_pf_wmma) {
       pf_x_f16 = alloc_vram(M * (size_t)cfg.n_embd * 2, false);
-      pf_qdim_f16 = alloc_vram(M * (size_t)cfg.max_q_dim() * 2, false);
-      pf_ff_f16 = alloc_vram(M * (size_t)cfg.n_ff * 2, false);
+      if (pf_alias) {
+        // Lifetime safety: pf_qdim_f16 (FA2 -> attn_gate -> O-proj) is dead before FFN; pf_ff_f16 is FFN-only.
+        pf_ff_f16 = alloc_vram(M * ff_q_dim * 2, false);
+        pf_qdim_f16 = pf_ff_f16;
+      } else {
+        pf_qdim_f16 = alloc_vram(M * (size_t)cfg.max_q_dim() * 2, false);
+        pf_ff_f16 = alloc_vram(M * (size_t)cfg.n_ff * 2, false);
+      }
       if (pf_use_fp8) {
         pf_x_f8 = alloc_vram(M * (size_t)cfg.n_embd, false);
-        pf_qdim_f8 = alloc_vram(M * (size_t)cfg.max_q_dim(), false);
-        pf_ff_f8 = alloc_vram(M * (size_t)cfg.n_ff, false);
+        if (pf_alias) {
+          pf_ff_f8 = alloc_vram(M * ff_q_dim, false);
+          pf_qdim_f8 = pf_ff_f8;
+        } else {
+          pf_qdim_f8 = alloc_vram(M * (size_t)cfg.max_q_dim(), false);
+          pf_ff_f8 = alloc_vram(M * (size_t)cfg.n_ff, false);
+        }
         pf_x_scale = alloc_vram(M * 4, false);
         size_t max_bpr32 = std::max<size_t>({(size_t)cfg.n_embd / 32, (size_t)cfg.max_q_dim() / 32, (size_t)cfg.n_ff / 32, 1ULL});
         pf_x_sum32 = alloc_vram(M * max_bpr32 * 4, false);
       }
+    }
+    if (log_fp) {
+      std::fprintf(log_fp, "[DT-PF] workspace alias=%d M=%d est=%.1f MiB\n",
+                   pf_alias ? 1 : 0, pf_max_m, (double)(M * calc_pf_workspace_bytes_per_tok()) / (1024.0 * 1024.0));
     }
     if (has_ple) {
       size_t ple_tot = (size_t)cfg.n_layer * (size_t)cfg.ple_dim;
