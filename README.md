@@ -22,9 +22,26 @@ It executes **Qwen4-35B-A3B** (MoE + PLE + MTP), **Meta Muse Glimmer 1.5 30B** (
 
 ## Verified Benchmark Highlights (AMD Radeon RX 9070 XT, 16 GB VRAM)
 
-All numbers below were measured on Windows with AMD Radeon RX 9070 XT (`gfx1201`, 64 CU, 16 GB VRAM). Numbers from other engines are listed alongside as same-GPU performance reference baselines.
+Unless a table says Linux, the numbers below were measured on Windows with AMD Radeon RX 9070 XT (`gfx1201`, 64 CU, 16 GB VRAM). Numbers from other engines are listed alongside as same-GPU performance reference baselines.
 
 > **Metrics**: **`E2E`** (End-to-End) = full throughput including host/tokenization overhead, **`GPU-only`** = GPU execution time only, **`ppN`** = N-token prompt prefill, **`tgN`** = N-token generation (decode).
+
+### `v0.3.0` Muse Glimmer 1.5 30B on Linux (plain decode, no speculation)
+
+`--max-seq 4096`, `--dp4a-ultra`, F16 KV cache, prefill `chunk=512`, all weights and the KV cache in VRAM, 128 generated tokens, median of 5 runs.
+
+| Model | Prompt | Prefill | **Decode E2E / GPU-only** |
+| :--- | :--- | ---: | ---: |
+| `UD-Q4_K_XL` | 34-token prompt | `258.8 tok/s` | **`39.64 / 39.66 tok/s`** |
+| `UD-Q4_K_XL` | 2131-token prompt | `1,223.5 tok/s` | **`38.61 / 38.63 tok/s`** |
+| `UD-Q4_K_XL` | 34-token prompt, `--temp 0.7 --top-k 40 --top-p 0.95` | `257.9 tok/s` | **`39.23 / 39.46 tok/s`** |
+| `UD-IQ3_XXS` | 34-token prompt | `224.1 tok/s` | **`45.42 / 45.44 tok/s`** |
+| `UD-IQ3_XXS` | 2131-token prompt | `1,216.2 tok/s` | **`44.04 / 44.06 tok/s`** |
+| `UD-IQ3_XXS` | 34-token prompt, `--temp 0.7 --top-k 40 --top-p 0.95` | `222.5 tok/s` | **`44.84 / 45.01 tok/s`** |
+
+If other programs use so much VRAM that the KV cache has to move to system memory (GTT), decoding after the long prompt drops to about 28.3 ms/token (`UD-Q4_K_XL`) and 25.6 ms/token (`UD-IQ3_XXS`), i.e. 35 and 39 tok/s.
+
+> **Older tables**: before `v0.3.0`, `E2E` decode numbers of dense models included the first token, which comes from the prefill. They are too high by `N/(N-1)`: 1.6 % for `tg64`, 0.8 % for 128 tokens.
 
 ### 0. `v0.2.0` Muse Glimmer 1.5 30B vs Upstream `Strata v0.2.38` (`--kv-type q8_0 --temp 0`)
 
@@ -249,7 +266,7 @@ python verify_gate.py --manifest models.json --max-seq 4096 --mtp 3 --draft-voca
 - **Non-linear RoPE scaling**: `rope.scaling.type == "llama3"` and the `rope_freqs.weight` tensor of Llama 3.1+ GGUF files are not implemented. The model still runs with unscaled RoPE and prints a warning; output can degrade on long contexts (Gemma 3 `linear` scaling is fully supported).
 - **Qwen4 automatic `T=1` fallbacks**: Models where `blk.40.nextn.eh_proj.weight` is not `Q4_K` (e.g., `UD-IQ4_XS` with `Q5_K`) or `blk.0..39.hc_*_down_inject.weight` is not `Q8_0` (e.g., `Uncensored-ja-IQ3_XXS`) automatically fall back to `T=1` decode for safety.
 - **Prefix Cache branching**: Persistent multi-slot LRU (`--prefix-slots N`, `--prefix-cache-dir`) supports Longest Common Prefix (LCP) partial restore across RAM and `.hrxkv` disk snapshots on Dense models. Once a sliding-window layer has wrapped, a prefix can only be reused while the window before it is still in the cache; otherwise the prompt is processed from the start.
-- **Platform verification**: CMake supports Linux and Windows. GPU benchmarks ran on an RX 9070 XT (`gfx1201`) only; each table names its OS and prefill chunk.
+- **Platform verification**: CMake supports Linux and Windows. GPU benchmarks ran on an RX 9070 XT (`gfx1201`) only: on Windows, except for the table marked Linux.
 - **Real Gemma 4 models**: the Gemma 4 path is only verified with a small synthetic GGUF. Real models use `head_dim=512`, which the F16 and 8-bit KV cache kernels do not support on RDNA4: start them with `--kv-type f32` (not tested on real weights).
 - **Chat templates of the `v0.3.0` architectures**: the template is selected automatically from the model, which has not been checked with real weights.
 - **Unknown command-line flags are ignored** without an error; check the spelling if an option seems to have no effect.

@@ -4,7 +4,7 @@
 
 ## Highlights
 - **Quantization Extensions**: Added native `Q4_0`, `IQ4_NL`, and `Q3_K` dequantization/GEMV kernels alongside existing `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` support.
-- **7 New Model Architectures**: Verified end-to-end on AMD Radeon RX 9070 XT (`gfx1201`, WMMA on & off) against FP32 reference implementations (`Cos >= 0.9993`, Top-1 exact match):
+- **7 New Model Architectures**: Verified with synthetic GGUF files on AMD Radeon RX 9070 XT (`gfx1201`, WMMA on & off) against FP32 reference implementations (`Cos >= 0.9993`, Top-1 exact match):
   - **Mistral 3** (YaRN RoPE scaling)
   - **IBM Granite** (embedding/residual/logit scaling)
   - **Phi-3** (LongRoPE + fused QKV/gate-up)
@@ -24,5 +24,5 @@
   - Auto-detects native chat templates & stop sequences (`chatml`, `gemma`, `mistral`, `llama3`, `generic`), with optional Bearer auth (`--api-key`) and remote `http(s)://` image fetching (`--allow-remote-images`).
 
 ## Verification Matrix (RX 9070 XT `gfx1201`)
-- **Offline Core Unit Suite (`test_offline_core`)**: **35/35 PASS** (0 build warnings).
-- **GPU Verification Suite (`tools/verify_synth_gguf.py --wmma-modes on,off --prefill-chunk 64`)**: **32/32 PASS** across 14 synthetic GGUF models (WMMA on/off) + dynamic resolution (`48×32` Qwen2.5-VL & SigLIP-2), `--serve-stdio` multi-image cache, and live OpenAI HTTP multimodal server checks.
+- **Offline Core Unit Suite (`test_offline_core`)**: **52/52 PASS** (0 build warnings).
+- **GPU Verification Suite (`tools/verify_synth_gguf.py --wmma-modes on,off --prefill-chunk 64`)**: **40/40 PASS** across the synthetic GGUF models (WMMA on/off) + dynamic resolution (`48×32` Qwen2.5-VL & SigLIP-2), `--serve-stdio` multi-image cache, and live OpenAI HTTP multimodal server checks.
