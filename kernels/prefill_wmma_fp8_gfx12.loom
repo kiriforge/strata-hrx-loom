@@ -49,7 +49,7 @@ func.def inline @wf_q4k_nib4_to_f8(%raw: i32, %sh: i32) -> (vector<4xf8E4M3>) {
 func.def inline @wf_iq3s_grid_to_f8(%gw: i32) -> (i32) {
   %m7 = scalar.constant 117901063 : i32    // 0x07070707
   %c1 = scalar.constant 1 : i32
-  %lo = scalar.constant 1313490008 : i32   // 0x4E4A4438: [1, 3, 5, 7]
+  %lo = scalar.constant 1313489976 : i32   // 0x4E4A4438: [1, 3, 5, 7]
   %hi = scalar.constant 1465209681 : i32   // 0x57555351: [9, 11, 13, 15]
   %_r10h_0 = scalar.shrui %gw, %c1 : i32
   %sel = scalar.andi %_r10h_0, %m7 : i32

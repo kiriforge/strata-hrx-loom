@@ -41,7 +41,7 @@ low.func.def target<amdgpu.gfx12.generic.core>(@rdna4_w32) @vp_perm3(%hi: reg<am
 
 // 1-op LUT decode: 4x 3-bit codes (0..5) -> 4x signed i8 {-43,-25,-8,+8,+25,+43}
 func.def inline @vp_iq2s_lut4(%c4: i32) -> (i32) {
-  %t0 = scalar.constant 150464469 : i32  // 0x08F8E7D5: bytes 0..3 = {-43,-25,-8,+8}
+  %t0 = scalar.constant 150530005 : i32  // 0x08F8E7D5: bytes 0..3 = {-43,-25,-8,+8}
   %t1 = scalar.constant 11033 : i32      // 0x00002B19: bytes 4..7 = {+25,+43,0,0}
   %r = low.invoke @vp_perm3(%t1, %t0, %c4) : (i32, i32, i32) -> (i32)
   func.return %r : i32
@@ -49,7 +49,7 @@ func.def inline @vp_iq2s_lut4(%c4: i32) -> (i32) {
 
 // 3-op LUT decode: 4x 4-bit codes (0..15) -> 4x signed i8 {-31..-2,+2..+31}
 func.def inline @vp_iq3xxs_lut4(%c4: i32) -> (i32) {
-  %t0 = scalar.constant -286644511 : i32 // 0xEEEAE6E1: {-31,-26,-22,-18}
+  %t0 = scalar.constant -286595359 : i32 // 0xEEEAE6E1: {-31,-26,-22,-18}
   %t1 = scalar.constant -17107214 : i32  // 0xFEFAF6F2: {-14,-10,-6,-2}
   %t2 = scalar.constant 235537922 : i32  // 0x0E0A0602: {+2,+6,+10,+14}
   %t3 = scalar.constant 521803282 : i32  // 0x1F1A1612: {+18,+22,+26,+31}

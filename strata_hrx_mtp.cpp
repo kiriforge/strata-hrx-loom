@@ -4922,7 +4922,10 @@ static int run_dense_transformer(GgufFile& model,
     // Round 13b: Repack IQ tensors in-place using post-DFlash spare VRAM strictly BEFORE
     // drafter->ensure_graphs() and eng.build_graphs() so PF-DENSE-FULL, VF-DFLASH-T16, and
     // FULL-DENSE all record against the repacked buffers and RP_Q4 kernels (and before pf_ws alloc).
-    eng.repack_iq_to_r4(iq_repack_mode, model.fp, model.data_offset, log_fp);
+    // auto: only with DFlash. The wider RP layout pays off in batched verify; for T=1 decode the raw IQ kernels are faster
+    // because they read ~6% fewer bytes per token (IQ3_XXS 30B: 39.6 -> 43.0 tok/s on RX 9070 XT). 1 forces it.
+    const bool repack_wanted = iq_repack_mode != "auto" || dflash_active;
+    eng.repack_iq_to_r4(repack_wanted ? iq_repack_mode : std::string("off"), model.fp, model.data_offset, log_fp);
     if (dflash_active) {
       drafter->ensure_graphs(eng, log_fp);
     }
