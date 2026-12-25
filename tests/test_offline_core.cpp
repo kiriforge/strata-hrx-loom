@@ -2858,6 +2858,12 @@ int main() {
     assert(Eng::fast_norm_module(false, nullptr, nullptr) == plain && Eng::fast_norm_module(false, "2", nullptr) == plain);
     assert(Eng::fast_norm_module(true, nullptr, "0") == plain && Eng::fast_norm_module(true, nullptr, "32") == g12);
     assert(Eng::fast_norm_module(true, "1", nullptr) == plain && Eng::fast_norm_module(true, "2", "0") == g12);
+    // Fast split attention: gfx12, F16 KV, 128-wide heads, at least 16 slots; by default only with the KV cache in VRAM.
+    assert(Eng::use_fast_split_attn(true, true, 128, 4096, true, nullptr) && Eng::use_fast_split_attn(true, true, 128, 16, true, ""));
+    assert(!Eng::use_fast_split_attn(true, true, 128, 4096, false, nullptr) && Eng::use_fast_split_attn(true, true, 128, 4096, false, "1"));
+    assert(!Eng::use_fast_split_attn(true, true, 128, 4096, true, "0") && !Eng::use_fast_split_attn(false, true, 128, 4096, true, "1"));
+    assert(!Eng::use_fast_split_attn(true, false, 128, 4096, true, "1") && !Eng::use_fast_split_attn(true, true, 64, 4096, true, "1"));
+    assert(!Eng::use_fast_split_attn(true, true, 128, 15, true, "1"));
     std::printf("[PASS] test_fast_fused_norm_selection\n");
   }
   {

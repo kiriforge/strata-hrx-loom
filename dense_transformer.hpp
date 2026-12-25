@@ -3754,7 +3754,12 @@ struct DenseTransformerEngine {
       const char* sp_sym = (kv_type == KV_F16) ? "dt_gqa_attn_f16kv_split"
                          : (kv_type == KV_Q8_0) ? "dt_gqa_attn_q8kv_split"
                          : "dt_gqa_attn_q4kv_split";
-      push(list, get_kernel("dense_transformer_ops.loom", dcs, sp_sym),
+      const bool fast_attn = use_fast_split_attn(hrx_hal_runtime_is_gfx12(rt) != 0, kv_type == KV_F16, l_hd, (uint32_t)layer_kv_cap[l],
+                                                 kv_layers_gtt <= kv_layers_vram, std::getenv("STRATA_HRX_FAST_ATTN"));
+      std::string ac = "config.def @dt.n_head = " + std::to_string(cfg.n_head) + " : index\nconfig.def @dt.n_kv = " + std::to_string(l_nkv) +
+                       " : index\nconfig.def @dt.head_dim = " + std::to_string(l_hd) + " : index\nconfig.def @dt.max_seq = " + std::to_string(cfg.max_seq) +
+                       " : index\nconfig.def @dt.kv_split = " + std::to_string(dec_kv_split) + " : index\n";
+      push(list, fast_attn ? get_kernel("dense_decode_attn_gfx12.loom", ac, sp_sym) : get_kernel("dense_transformer_ops.loom", dcs, sp_sym),
            {b_q, lw.kcache, lw.vcache, b_kv_part, b_pos, layer_attn_params4[l]});
       if (use_gqa_combine_q8() && (l_hd % 32) == 0 &&
           is_quant_type(tmeta.at(pfx + "attn_output.weight").type)) {
@@ -5067,6 +5072,13 @@ struct DenseTransformerEngine {
       return get_kernel(mod, nc, "dn_fused_postnorm_res_prenorm_q8_1");
     }
     return get_kernel("dense_transformer_ops.loom", dc, "dt_fused_postnorm_res_prenorm_q8_1");
+  }
+  // STRATA_HRX_FAST_ATTN: 0 = generic split attention, 1 = dense_decode_attn_gfx12.loom wherever it applies, unset = only with
+  // the KV cache in VRAM (with it in system memory PCIe is the limit and nothing is gained). Same bits either way.
+  // The kernel is written for 128-wide heads and reloads a slot within the first 16 for masked-out tokens.
+  static bool use_fast_split_attn(bool gfx12, bool f16_kv, uint32_t head_dim, uint32_t kv_capacity, bool kv_in_vram, const char* fast_attn) {
+    if (!gfx12 || !f16_kv || head_dim != 128 || kv_capacity < 16) return false;
+    return fast_attn && *fast_attn ? std::atoi(fast_attn) != 0 : kv_in_vram;
   }
   // STRATA_HRX_DECODE_KV_SPLIT: 0=off / 2 / 4 / 8 / 16 / 32 (auto scales with max_seq for MALL/Infinity Cache).
   static int decode_kv_split_for(uint32_t n_head, int max_seq) {
