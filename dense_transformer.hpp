@@ -5129,7 +5129,7 @@ struct DenseTransformerEngine {
   static bool use_ffn_gu_q8() { return env_flag("STRATA_HRX_FFN_GU_Q8", true); }
   // STRATA_HRX_FAST_GEMV: 1 = dense_decode_gemv.loom where it applies (default, gfx12 only), 0 = previous kernels.
   bool fast_gemv_enabled() const { return env_flag("STRATA_HRX_FAST_GEMV", true) && hrx_hal_runtime_is_gfx12(rt) != 0; }
-  // STRATA_HRX_FAST_Q4K_GU: 1 = dense_decode_q4k_gu_lm_gfx12.loom @gemv_gu_act_q4_k_q8_1_pipe (default), 0 = legacy.
+  // STRATA_HRX_FAST_Q4K_GU: 1 = dense_decode_q4k_gu_gfx12.loom @gemv_gu_act_q4_k_q8_1_pipe (default), 0 = legacy.
   static bool use_fast_q4k_gu() { return env_flag("STRATA_HRX_FAST_Q4K_GU", true); }
   // STRATA_HRX_FAST_LM_HEAD: 1 = allow fast GEMV on output.weight LM head (default), 0 = legacy allow_fast=false.
   static bool use_fast_lm_head() { return env_flag("STRATA_HRX_FAST_LM_HEAD", true); }
@@ -5221,7 +5221,6 @@ struct DenseTransformerEngine {
   struct FastGemv { bool gu; uint32_t type; uint64_t bpr, min_rows, max_rows; const char* sym; const char* mod; };
   static constexpr FastGemv kFastGemvs[] = {
       {false, 12, 26, 256, 4096, "gemv_q4_k_dp4a_pipe", "dense_decode_gemv.loom"},
-      {false, 12, 26, 8192, 1000000, "gemv_q4_k_dp4a_2row_pipe", "dense_decode_q4k_gu_lm_gfx12.loom"},
       {false, 12, 26, 8192, 1000000, "gemv_q4_k_dp4a_pipe", "dense_decode_gemv.loom"},
       {false, 12, 16, 6656, 6656, "gemv_q4_k_dp4a_2row", "dense_decode_gemv.loom"},
       {false, 12, 78, 6656, 6656, "gemv_q4_k_dp4a_2row", "dense_decode_gemv.loom"},
@@ -5229,7 +5228,7 @@ struct DenseTransformerEngine {
       {false, 21, 16, 6656, 6656, "gemv_iq3_s_dp4a_2row_x2", "dense_decode_gemv.loom"},
       {false, 21, 78, 6656, 6656, "gemv_iq3_s_dp4a_pipe2", "dense_decode_gemv.loom"},
       {false, 18, 26, 4096, 4096, "gemv_iq3_xxs_dp4a_2row_x2", "dense_decode_gemv.loom"},
-      {true, 12, 26, 19968, 19968, "gemv_gu_act_q4_k_q8_1_pipe", "dense_decode_q4k_gu_lm_gfx12.loom"},
+      {true, 12, 26, 19968, 19968, "gemv_gu_act_q4_k_q8_1_pipe", "dense_decode_q4k_gu_gfx12.loom"},
       {true, 21, 26, 19968, 19968, "gemv_gu_act_iq3_s_q8_1_pipe", "dense_decode_gemv.loom"},
       {true, 22, 26, 19968, 19968, "gemv_gu_act_iq2_s_q8_1_2row_x2", "dense_decode_gemv.loom"},
       {true, 18, 26, 19968, 19968, "gemv_gu_act_iq3_xxs_q8_1_pipe", "dense_decode_gemv.loom"},

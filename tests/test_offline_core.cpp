@@ -2452,10 +2452,9 @@ static void test_fast_gemv_selection() {
   assert(pick(22, 6656, 19968, true) == "gemv_gu_act_iq2_s_q8_1_2row_x2");
   assert(pick(18, 6656, 19968, true) == "gemv_gu_act_iq3_xxs_q8_1_pipe");
   assert(pick(12, 6656, 19968, true) == "gemv_gu_act_q4_k_q8_1_pipe");
-  // LM head: 2 rows per wave (even row counts only), then 1 row, then the existing kernel
-  assert(pick(12, 6656, 202048, false) == "gemv_q4_k_dp4a_2row_pipe" && pick(12, 6656, 202047, false).empty());
-  assert(pick(12, 6656, 202048, false, true, "gemv_q4_k_dp4a_2row_pipe") == "gemv_q4_k_dp4a_pipe");
-  assert(std::string(E::select_fast_gemv(12, 6656, 202048, false, true)->mod) == "dense_decode_q4k_gu_lm_gfx12.loom");
+  // LM head: even row counts only
+  assert(pick(12, 6656, 202048, false) == "gemv_q4_k_dp4a_pipe" && pick(12, 6656, 202047, false).empty());
+  assert(std::string(E::select_fast_gemv(12, 6656, 19968, true, true)->mod) == "dense_decode_q4k_gu_gfx12.loom");
   // Everything else keeps the existing kernel
   assert(pick(12, 6656, 4096, false, false).empty());  // disabled / not gfx12 / repacked
   assert(pick(12, 6656, 257, false).empty());          // odd row count
