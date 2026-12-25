@@ -2368,6 +2368,40 @@ static void test_quant_kv_q4_0_foundation() {
               cos_sim, kv_row_bytes(KV_Q4_0, 1024));
 }
 
+static void test_fast_gemv_selection() {
+  using E = strata::dt::DenseTransformerEngine;
+  auto pick = [](uint32_t type, uint64_t cols, uint64_t rows, bool gu, bool enable = true) {
+    const char* s = E::select_fast_gemv_sym(type, cols, rows, gu, enable);
+    return std::string(s ? s : "");
+  };
+  // Shapes measured to be faster
+  assert(pick(12, 6656, 256, false) == "gemv_q4_k_dp4a_pipe");
+  assert(pick(12, 6656, 4096, false) == "gemv_q4_k_dp4a_pipe");
+  assert(pick(12, 4096, 6656, false) == "gemv_q4_k_dp4a_2row");
+  assert(pick(12, 19968, 6656, false) == "gemv_q4_k_dp4a_2row");
+  assert(pick(21, 6656, 4096, false) == "gemv_iq3_s_dp4a_2row_pipe");
+  assert(pick(21, 4096, 6656, false) == "gemv_iq3_s_dp4a_2row_x2");
+  assert(pick(18, 6656, 4096, false) == "gemv_iq3_xxs_dp4a_2row_x2");
+  assert(pick(21, 6656, 19968, true) == "gemv_gu_act_iq3_s_q8_1_pipe");
+  assert(pick(22, 6656, 19968, true) == "gemv_gu_act_iq2_s_q8_1_2row_x2");
+  assert(pick(18, 6656, 19968, true) == "gemv_gu_act_iq3_xxs_q8_1_pipe");
+  // Everything else keeps the existing kernel
+  assert(pick(12, 6656, 4096, false, false).empty());  // disabled / not gfx12 / repacked
+  assert(pick(12, 6656, 19968, true).empty());         // Q4_K gate+up: no measured gain
+  assert(pick(21, 19968, 6656, false).empty());        // IQ3_S ffn_down: no measured gain
+  assert(pick(12, 6656, 202048, false).empty());       // lm_head: no measured gain
+  assert(pick(12, 6656, 257, false).empty());          // odd row count
+  assert(pick(12, 6656, 128, false).empty());          // below the measured range
+  assert(pick(12, 6600, 4096, false).empty());         // cols % 256 != 0
+  assert(pick(12, 4096, 4096, false).empty());         // other models
+  assert(pick(21, 2560, 10240, true).empty());
+  assert(pick(14, 6656, 4096, false).empty());         // Q6_K
+  // The output must stay the last binding of a "gemv_*" kernel (barrier planner) and the config must name every @fg.* value
+  const std::string c = E::fast_gemv_cfg(19968, 6656, 1);
+  assert(c.find("@fg.rows = 19968 ") != std::string::npos && c.find("@fg.bpr = 26 ") != std::string::npos &&
+         c.find("@fg.wg = 256 ") != std::string::npos && c.find("@fg.act = 1 ") != std::string::npos);
+}
+
 int main() {
   test_gate_eos_truncation_mid_batch();
   test_gate_eos_first_pred();
@@ -2408,6 +2442,7 @@ int main() {
   test_quant_ext_q4_1_q5_0_q5_1();
   test_q4_1_q5_0_q5_1_swar_dp4a_equivalence();
   test_quant_kv_q4_0_foundation();
+  test_fast_gemv_selection();
   {
     assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q4_0, 64));
     assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q4_0, 128));

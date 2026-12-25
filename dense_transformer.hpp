@@ -2011,10 +2011,11 @@ struct DenseTransformerEngine {
 
   void emit_gemv_q8(std::vector<DispatchItem>& list, const DenseTensorDesc& ti,
                     hrx_hal_buffer_t* wb, hrx_hal_buffer_t* x_q8, hrx_hal_buffer_t* y,
-                    hrx_hal_buffer_t* x_f32, bool is_rp = false) {
+                    hrx_hal_buffer_t* x_f32, bool is_rp = false, bool allow_fast = true) {
     uint64_t cols = ti.dims[0];
     uint64_t rows = ti.dims[1];
     std::ostringstream c;
+    const char* fast_sym = select_fast_gemv_sym(ti.type, cols, rows, /*gu=*/false, allow_fast && !is_rp && fast_gemv_enabled());
     if (ti.type == 0) { // F32
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.cols = " << cols << " : index\n";
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_f32_vec4"), {wb, x_f32, y});
@@ -2048,7 +2049,8 @@ struct DenseTransformerEngine {
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q8_0_dp4a"), {wb, x_q8, y});
     } else if (ti.type == 12) { // Q4_K
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
-      push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q4_k_dp4a"), {wb, x_q8, y});
+      if (fast_sym) push(list, get_kernel("dense_decode_gemv.loom", fast_gemv_cfg(rows, cols), fast_sym), {wb, x_q8, y});
+      else push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q4_k_dp4a"), {wb, x_q8, y});
     } else if (ti.type == 13) { // Q5_K
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q5_k_dp4a"), {wb, x_q8, y});
@@ -2085,7 +2087,8 @@ struct DenseTransformerEngine {
         grid = b_iq2s_grid; sym = "gemv_iq2_s_dp4a";
       }
       c << "config.def @diq.rows = " << rows << " : index\nconfig.def @diq.bpr = " << (cols / 256) << " : index\n";
-      push(list, get_kernel("dense_gemvs_iq.loom", c.str(), sym), {wb, grid, x_q8, y});
+      if (fast_sym) push(list, get_kernel("dense_decode_gemv.loom", fast_gemv_cfg(rows, cols), fast_sym), {wb, grid, x_q8, y});
+      else push(list, get_kernel("dense_gemvs_iq.loom", c.str(), sym), {wb, grid, x_q8, y});
     } else {
       std::fprintf(stderr, "FATAL [DT] unsupported dense tensor type %u for %s\n", ti.type, ti.name.c_str());
       std::exit(1);
@@ -2224,9 +2227,9 @@ struct DenseTransformerEngine {
       b_kv_part = alloc_vram((size_t)cfg.n_head * (size_t)dec_kv_split * ((size_t)m_hd + 2ULL) * 4ULL, false);
     }
     if (log_fp) {
-      std::fprintf(log_fp, "[DT] decode opt: kv_split=%d ffn_gu_fused=%d gqa_q8=%d gu_q8=%d\n",
+      std::fprintf(log_fp, "[DT] decode opt: kv_split=%d ffn_gu_fused=%d gqa_q8=%d gu_q8=%d fast_gemv=%d\n",
                    dec_kv_split, use_ffn_gu_fused() ? 1 : 0,
-                   use_gqa_combine_q8() ? 1 : 0, use_ffn_gu_q8() ? 1 : 0);
+                   use_gqa_combine_q8() ? 1 : 0, use_ffn_gu_q8() ? 1 : 0, fast_gemv_enabled() ? 1 : 0);
     }
 
     // Precompute RoPE tables (Global + SWA if Gemma 2/3, plus optional LongRoPE factors for Phi-3/Phi-4)
@@ -3844,7 +3847,11 @@ struct DenseTransformerEngine {
                                  : ((!rp_g && (tgd.type == 2 || tgd.type == 20 || tgd.type == 11))
                                         ? "dense_perf_ext.loom"
                                         : "dense_ffn_fused.loom");
-        auto* k_gu = get_kernel(gu_mod, gc.str(), gu_sym);
+        const char* fast_gu = select_fast_gemv_sym(tgd.type, tgd.dims[0], tgd.dims[1], /*gu=*/true,
+                                                   gu_q8_sym && !rp_g && fast_gemv_enabled());
+        auto* k_gu = fast_gu ? get_kernel("dense_decode_gemv.loom",
+                                          fast_gemv_cfg(tgd.dims[1], tgd.dims[0], cfg.is_geglu() ? 1 : 0), fast_gu)
+                             : get_kernel(gu_mod, gc.str(), gu_sym);
         hrx_hal_buffer_t* gu_out = gu_q8_sym ? b_q8_ff : b_ff_gate;
         if (grid) push(list, k_gu, {wg, wu, grid, b_q8_embd, gu_out});
         else push(list, k_gu, {wg, wu, b_q8_embd, gu_out});
@@ -3933,7 +3940,7 @@ struct DenseTransformerEngine {
     std::string dc = base_dt_cfg();
     auto* k_norm_q8 = get_kernel("dense_transformer_ops.loom", dc, "dt_rmsnorm_q8_1");
     push(list, k_norm_q8, {b_x, b_output_norm, b_xn, b_q8_embd, b_params_norm});
-    emit_gemv_q8(list, tmeta.at(lm_head_name), b_lm_head, b_q8_embd, b_logits, b_xn);
+    emit_gemv_q8(list, tmeta.at(lm_head_name), b_lm_head, b_q8_embd, b_logits, b_xn, false, /*allow_fast=*/false);  // also used by prefill
     if (cfg.logit_scale != 1.0f) {
       std::string vc = base_dt_cfg(cfg.vocab_size, cfg.n_ff);
       push(list, get_kernel("dense_transformer_ops.loom", vc, "dt_logit_scale_softcap"), {b_logits, b_params_logit_scale_softcap});
@@ -4910,6 +4917,8 @@ struct DenseTransformerEngine {
   static bool use_ffn_gu_fused() { return env_flag("STRATA_HRX_FFN_GU_FUSED", true); }
   static bool use_gqa_combine_q8() { return env_flag("STRATA_HRX_GQA_COMBINE_Q8", true); }
   static bool use_ffn_gu_q8() { return env_flag("STRATA_HRX_FFN_GU_Q8", true); }
+  // STRATA_HRX_FAST_GEMV: 1 = dense_decode_gemv.loom where it applies (default, gfx12 only), 0 = previous kernels.
+  bool fast_gemv_enabled() const { return env_flag("STRATA_HRX_FAST_GEMV", true) && hrx_hal_runtime_is_gfx12(rt) != 0; }
   static bool use_wmma_16x64() { return env_flag("STRATA_HRX_WMMA_16X64", false); }
   static int vf_gu_fused_env() {
     if (const char* e = std::getenv("STRATA_HRX_VF_GU_FUSED")) {
@@ -4985,6 +4994,36 @@ struct DenseTransformerEngine {
     if (tg == 18) return "gemv_gu_act_iq3_xxs_q8_1";
     if (tg == 22) return "gemv_gu_act_iq2_s_q8_1";
     return nullptr;
+  }
+
+  // Decode T=1 GEMVs with more weight reads in flight (dense_decode_gemv.loom, bit-identical outputs).
+  // Only shapes measured to be faster on gfx1201 are listed; nullptr => existing kernel.
+  static const char* select_fast_gemv_sym(uint32_t type, uint64_t cols, uint64_t rows, bool gu, bool enable) {
+    struct Row { bool gu; uint32_t type; uint64_t bpr, min_rows, max_rows; const char* sym; };
+    static constexpr Row kRows[] = {
+        {false, 12, 26, 256, 4096, "gemv_q4_k_dp4a_pipe"},
+        {false, 12, 16, 6656, 6656, "gemv_q4_k_dp4a_2row"},
+        {false, 12, 78, 6656, 6656, "gemv_q4_k_dp4a_2row"},
+        {false, 21, 26, 4096, 4096, "gemv_iq3_s_dp4a_2row_pipe"},
+        {false, 21, 16, 6656, 6656, "gemv_iq3_s_dp4a_2row_x2"},
+        {false, 18, 26, 4096, 4096, "gemv_iq3_xxs_dp4a_2row_x2"},
+        {true, 21, 26, 19968, 19968, "gemv_gu_act_iq3_s_q8_1_pipe"},
+        {true, 22, 26, 19968, 19968, "gemv_gu_act_iq2_s_q8_1_2row_x2"},
+        {true, 18, 26, 19968, 19968, "gemv_gu_act_iq3_xxs_q8_1_pipe"},
+    };
+    if (!enable || (cols % 256) != 0 || (rows % (gu ? 32 : 2)) != 0) return nullptr;
+    for (const Row& r : kRows) {
+      if (r.gu == gu && r.type == type && cols / 256 == r.bpr && rows >= r.min_rows && rows <= r.max_rows) return r.sym;
+    }
+    return nullptr;
+  }
+  static std::string fast_gemv_cfg(uint64_t rows, uint64_t cols, int act = 0) {
+    std::ostringstream os;
+    os << "config.def @fg.rows = " << rows << " : index\n"
+       << "config.def @fg.bpr = " << (cols / 256) << " : index\n"
+       << "config.def @fg.wg = 256 : index\n"
+       << "config.def @fg.act = " << act << " : index\n";
+    return os.str();
   }
 
   // Verify (M=16) fused gate+up+act WMMA symbol writing f16 directly to ff_f16. nullptr => unfused.
