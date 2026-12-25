@@ -1607,7 +1607,15 @@ struct DenseTransformerEngine {
   std::vector<float> io_ple;
   int32_t io_pos = 0;
   int32_t io_out_id = 0;
+  static constexpr int kGpuTopkGroups = 64;
+  static constexpr int kGpuTopkMaxK = 128;
+  struct TopKPair { float val; int32_t id; };
+  static_assert(sizeof(TopKPair) == 8, "TopKPair must be 8 bytes");
+  std::array<TopKPair, kGpuTopkMaxK> io_topk_out{};
+  int32_t io_topk_k = 0;
+  int32_t uploaded_topk_k = 0;
   bool io_in_flight = false;
+  bool io_in_flight_topk = false;
   bool io_submit_failed = false;
   uint64_t embed_ra_off = 0;  // token_embd bytes already covered by embed_readahead_step
   char io_err[512] = {};
@@ -1642,6 +1650,16 @@ struct DenseTransformerEngine {
   hrx_hal_buffer_t* b_arg_idx = nullptr;    // [256] i32
   hrx_hal_buffer_t* b_out_id = nullptr;     // [1] i32
   hrx_hal_buffer_t* b_pos = nullptr;        // [1] i32
+  // Lazy GPU Top-K buffers (allocated only on first temp>0, 0<top_k<=128 step)
+  hrx_hal_buffer_t* b_topk_s1_val = nullptr; // [64 * 128] f32
+  hrx_hal_buffer_t* b_topk_s1_idx = nullptr; // [64 * 128] i32
+  hrx_hal_buffer_t* b_topk_out = nullptr;    // [128 * 2] i32 (packed TopKPair)
+  hrx_hal_buffer_t* b_topk_k = nullptr;      // [1] i32 (runtime k_eff)
+  // Reusable host buffers for CPU sampling fallback (eliminates 1.6 MB/tok heap churn when top_k==0 or fallback)
+  std::vector<float> sample_logits_buf;
+  std::vector<int32_t> sample_idx_buf;
+  std::vector<std::pair<float, int32_t>> sample_cand_buf;
+  std::vector<double> sample_w_buf;
   hrx_hal_buffer_t* b_cos_sin_global = nullptr;
   hrx_hal_buffer_t* b_cos_sin_swa = nullptr;
   hrx_hal_buffer_t* b_params_norm = nullptr;
@@ -1739,6 +1757,9 @@ struct DenseTransformerEngine {
   hrx_hal_cmdbuf_t* full_cmd = nullptr;
   std::vector<DispatchItem> full_items;
   std::vector<hrx_hal_dispatch_desc_t> full_descs;
+  hrx_hal_cmdbuf_t* full_topk_cmd = nullptr;
+  std::vector<DispatchItem> full_topk_items;
+  std::vector<hrx_hal_dispatch_desc_t> full_topk_descs;
 
   // Per-layer fallback cmdbufs when staging is active
   hrx_hal_cmdbuf_t* resident_prefix_cmd = nullptr;
@@ -1874,6 +1895,7 @@ struct DenseTransformerEngine {
 
   ~DenseTransformerEngine() {
     if (full_cmd) hrx_hal_cmdbuf_destroy(full_cmd);
+    if (full_topk_cmd) hrx_hal_cmdbuf_destroy(full_topk_cmd);
     if (resident_prefix_cmd) hrx_hal_cmdbuf_destroy(resident_prefix_cmd);
     for (auto* c : staging_layer_cmds) if (c) hrx_hal_cmdbuf_destroy(c);
     if (head_cmd) hrx_hal_cmdbuf_destroy(head_cmd);
@@ -3994,6 +4016,54 @@ struct DenseTransformerEngine {
     push(list, get_kernel("dense_transformer_ops.loom", dc, "dt_argmax_stage2_f32"), {b_arg_val, b_arg_idx, b_out_id});
   }
 
+  static bool use_gpu_topk() { return env_flag("STRATA_HRX_GPU_TOPK", true); }
+
+  bool can_use_gpu_topk(int top_k) const {
+    return use_gpu_topk() && full_cmd && use_chain_io() && n_layers_staging == 0 &&
+           top_k > 0 && top_k <= kGpuTopkMaxK && (uint32_t)top_k < cfg.vocab_size;
+  }
+
+  void emit_head_topk(std::vector<DispatchItem>& list) {
+    std::string dc = base_dt_cfg();
+    auto* k_norm_q8 = get_kernel("dense_transformer_ops.loom", dc, "dt_rmsnorm_q8_1");
+    push(list, k_norm_q8, {b_x, b_output_norm, b_xn, b_q8_embd, b_params_norm});
+    emit_gemv_q8(list, tmeta.at(lm_head_name), b_lm_head, b_q8_embd, b_logits, b_xn, false, /*allow_fast=*/use_fast_lm_head());
+    if (cfg.logit_scale != 1.0f) {
+      std::string vc = base_dt_cfg(cfg.vocab_size, cfg.n_ff);
+      push(list, get_kernel("dense_transformer_ops.loom", vc, "dt_logit_scale_softcap"), {b_logits, b_params_logit_scale_softcap});
+    } else if (cfg.final_softcap > 0.0f) {
+      std::string vc = base_dt_cfg(cfg.vocab_size, cfg.n_ff);
+      push(list, get_kernel("dense_transformer_ops.loom", vc, "dt_softcap_f32"), {b_logits, b_params_softcap_final});
+    }
+    std::ostringstream tkc;
+    tkc << "config.def @dk.vocab = " << cfg.vocab_size << " : index\n"
+        << "config.def @dk.groups = " << kGpuTopkGroups << " : index\n"
+        << "config.def @dk.max_k = " << kGpuTopkMaxK << " : index\n";
+    push(list, get_kernel("dense_decode_topk_gfx12.loom", tkc.str(), "dk_topk_stage1_f32"),
+         {b_logits, b_topk_s1_val, b_topk_s1_idx, b_topk_k});
+    push(list, get_kernel("dense_decode_topk_gfx12.loom", tkc.str(), "dk_topk_stage2_f32"),
+         {b_topk_s1_val, b_topk_s1_idx, b_topk_out, b_topk_k});
+  }
+
+  void ensure_full_topk_cmd(FILE* log_fp = nullptr) {
+    if (full_topk_cmd || !full_cmd || n_layers_staging != 0) return;
+    if (!b_topk_s1_val) {
+      b_topk_s1_val = alloc_vram((size_t)kGpuTopkGroups * (size_t)kGpuTopkMaxK * 4ULL, false);
+      b_topk_s1_idx = alloc_vram((size_t)kGpuTopkGroups * (size_t)kGpuTopkMaxK * 4ULL, false);
+      b_topk_out = alloc_vram((size_t)kGpuTopkMaxK * sizeof(TopKPair), false);
+      b_topk_k = alloc_vram(4, true);
+      uploaded_topk_k = 0;
+    }
+    full_topk_items.clear();
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      auto& lw = layers[l];
+      emit_layer(full_topk_items, l, lw.wq, lw.wk, lw.wv, lw.wo, lw.wg, lw.wu, lw.wd,
+                 has_attn_gate ? lw.wgate : nullptr);
+    }
+    emit_head_topk(full_topk_items);
+    full_topk_cmd = compile_decode_minbar(full_topk_items, full_topk_descs, "FULL-DENSE-TOPK", log_fp);
+  }
+
   // STRATA_HRX_DECODE_ORDER="K V Q | qkn | gate attn": order of the six dispatches in front of the attention combine in
   // every layer ('|' = extra barrier). Only the order changes: a layer is left alone unless it has exactly these six and
   // the new order keeps every pair that shares a written buffer in sequence; needed barriers are still added afterwards.
@@ -4149,6 +4219,7 @@ struct DenseTransformerEngine {
     add_mut(b_moe_inter); add_mut(b_moe_q8);
     add_mut(b_proj_out); add_mut(b_ff_gate); add_mut(b_ff_up); add_mut(b_logits);
     add_mut(b_arg_val); add_mut(b_arg_idx); add_mut(b_out_id);
+    add_mut(b_topk_s1_val); add_mut(b_topk_s1_idx); add_mut(b_topk_out);
     add_mut(b_kv_part);
     for (const auto& lw : layers) { add_mut(lw.kcache); add_mut(lw.vcache); }
     auto is_mut = [&](hrx_hal_buffer_t* b) { return mut_bufs.find(b) != mut_bufs.end(); };
@@ -4187,6 +4258,8 @@ struct DenseTransformerEngine {
       if (sym == "dt_softcap_f32" || sym == "dt_logit_scale_softcap") return {it.bufs[0]};
       if (sym == "dt_argmax_stage1_f32") return {it.bufs[1], it.bufs[2]};
       if (sym == "dt_argmax_stage2_f32") return {it.bufs[2]};
+      if (sym == "dk_topk_stage1_f32") return {it.bufs[1], it.bufs[2]};
+      if (sym == "dk_topk_stage2_f32") return {it.bufs[2]};
       if (sym.rfind("gemv_", 0) == 0 && !it.bufs.empty()) return {it.bufs.back()};
       std::vector<hrx_hal_buffer_t*> fb;
       for (auto* b : it.bufs) if (is_mut(b)) fb.push_back(b);
@@ -4302,10 +4375,42 @@ struct DenseTransformerEngine {
     head_cmd = compile_list(head_items, head_descs, "HEAD", log_fp);
   }
 
+  int32_t sample_from_sorted_cand(const std::vector<std::pair<float, int32_t>>& cand, int32_t fallback_id,
+                                  float temperature, float top_p, std::mt19937_64& rng) {
+    if (cand.empty()) return fallback_id;
+    double inv_t = 1.0 / (double)temperature;
+    double top_l = (double)cand[0].first;
+    sample_w_buf.resize(cand.size());
+    double sum_w = 0.0;
+    for (size_t i = 0; i < cand.size(); ++i) {
+      sample_w_buf[i] = std::exp(((double)cand[i].first - top_l) * inv_t);
+      sum_w += sample_w_buf[i];
+    }
+    if (!(sum_w > 0.0) || !std::isfinite(sum_w)) return fallback_id;
+    size_t keep = cand.size();
+    if (top_p > 0.0f && top_p < 1.0f) {
+      double cum = 0.0;
+      for (size_t i = 0; i < cand.size(); ++i) {
+        cum += sample_w_buf[i] / sum_w;
+        if (cum >= (double)top_p) { keep = i + 1; break; }
+      }
+    }
+    double ksum = 0.0;
+    for (size_t i = 0; i < keep; ++i) ksum += sample_w_buf[i];
+    std::uniform_real_distribution<double> dist(0.0, ksum);
+    double r = dist(rng), acc = 0.0;
+    for (size_t i = 0; i < keep; ++i) {
+      acc += sample_w_buf[i];
+      if (r <= acc) return cand[i].second;
+    }
+    return cand[keep - 1].second;
+  }
+
   int32_t sample_last_logits(float temperature, float top_p, int top_k, std::mt19937_64& rng) {
     char err[512] = {};
     int v = (int)cfg.vocab_size;
-    std::vector<float> logits((size_t)v);
+    sample_logits_buf.resize((size_t)v);
+    std::vector<float>& logits = sample_logits_buf;
     if (hrx_hal_buffer_download(rt, b_logits, logits.data(), logits.size() * sizeof(float), err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DT] sample download: %s\n", err);
       std::exit(1);
@@ -4320,14 +4425,16 @@ struct DenseTransformerEngine {
     }
     if (temperature <= 0.0f) return argmax_id;
 
-    std::vector<std::pair<float, int32_t>> cand;
+    auto& cand = sample_cand_buf;
+    cand.clear();
     if (top_k > 0 && top_k < v) {
-      std::vector<int32_t> idx((size_t)v);
+      sample_idx_buf.resize((size_t)v);
+      auto& idx = sample_idx_buf;
       for (int i = 0; i < v; ++i) idx[(size_t)i] = i;
       std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(), [&](int32_t a, int32_t b) {
         float la = std::isfinite(logits[a]) ? logits[a] : -1e38f;
         float lb = std::isfinite(logits[b]) ? logits[b] : -1e38f;
-        return la > lb;
+        return (la != lb) ? (la > lb) : (a < b);
       });
       for (int i = 0; i < top_k; ++i) {
         int32_t id = idx[(size_t)i];
@@ -4338,36 +4445,65 @@ struct DenseTransformerEngine {
       for (int i = 0; i < v; ++i) {
         if (std::isfinite(logits[i]) && logits[i] >= cutoff) cand.emplace_back(logits[i], i);
       }
-      std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+      std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+      });
     }
-    if (cand.empty()) return argmax_id;
+    return sample_from_sorted_cand(cand, argmax_id, temperature, top_p, rng);
+  }
 
-    double inv_t = 1.0 / (double)temperature;
-    double top_l = (double)cand[0].first;
-    std::vector<double> w(cand.size());
-    double sum_w = 0.0;
-    for (size_t i = 0; i < cand.size(); ++i) {
-      w[i] = std::exp(((double)cand[i].first - top_l) * inv_t);
-      sum_w += w[i];
+  // Queue a temp>0 decode step ending in 2-stage GPU Top-K, chaining only k_eff * 8 bytes back via submit_io.
+  bool forward_token_topk_begin(int32_t tok, int32_t pos, int top_k) {
+    if (!can_use_gpu_topk(top_k)) return false;
+    const auto& ti = tmeta.at("token_embd.weight");
+    if (tok < 0 || (ti.dims.size() >= 2 && (uint64_t)tok >= ti.dims[1])) return false;
+    ensure_full_topk_cmd(nullptr);
+    if (!full_topk_cmd) return false;
+    if (uploaded_topk_k != top_k) {
+      int32_t kv = top_k;
+      char err[256] = {};
+      if (hrx_hal_buffer_upload(rt, b_topk_k, &kv, sizeof(kv), err, sizeof(err)) != 0) return false;
+      uploaded_topk_k = top_k;
     }
-    if (!(sum_w > 0.0) || !std::isfinite(sum_w)) return argmax_id;
-    size_t keep = cand.size();
-    if (top_p > 0.0f && top_p < 1.0f) {
-      double cum = 0.0;
-      for (size_t i = 0; i < cand.size(); ++i) {
-        cum += w[i] / sum_w;
-        if (cum >= (double)top_p) { keep = i + 1; break; }
-      }
+    hrx_hal_host_write_t writes[HRX_HAL_MAX_HOST_WRITES];
+    size_t n_writes = 0;
+    writes[n_writes++] = {b_x, embed_row_ptr(tok, io_emb, true), (size_t)cfg.n_embd * sizeof(float)};
+    if (has_ple) {
+      read_ple_embed_row(tok, io_ple);
+      writes[n_writes++] = {b_ple_tok, io_ple.data(), io_ple.size() * sizeof(float)};
     }
-    double ksum = 0.0;
-    for (size_t i = 0; i < keep; ++i) ksum += w[i];
-    std::uniform_real_distribution<double> dist(0.0, ksum);
-    double r = dist(rng), acc = 0.0;
-    for (size_t i = 0; i < keep; ++i) {
-      acc += w[i];
-      if (r <= acc) return cand[i].second;
+    io_pos = pos;
+    writes[n_writes++] = {b_pos, &io_pos, sizeof(io_pos)};
+    io_topk_k = top_k;
+    io_submit_failed = hrx_hal_cmdbuf_submit_io(rt, full_topk_cmd, writes, n_writes,
+                                                b_topk_out, io_topk_out.data(),
+                                                (size_t)top_k * sizeof(TopKPair),
+                                                io_err, sizeof(io_err)) != 0;
+    io_in_flight = true;
+    io_in_flight_topk = true;
+    return true;
+  }
+
+  int32_t forward_token_topk_finish(float temperature, float top_p, std::mt19937_64& rng, double* out_gpu_us = nullptr) {
+    io_in_flight = false;
+    io_in_flight_topk = false;
+    if (!io_submit_failed) embed_readahead_step();
+    double io_us = 0.0;
+    if (io_submit_failed || hrx_hal_cmdbuf_wait_io(rt, full_topk_cmd, &io_us, io_err, sizeof(io_err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT] forward_token_topk execute_io: %s\n", io_err);
+      std::exit(1);
     }
-    return cand[keep - 1].second;
+    if (out_gpu_us) *out_gpu_us = io_us;
+    auto& cand = sample_cand_buf;
+    cand.clear();
+    int32_t fallback_id = 0;
+    for (int i = 0; i < io_topk_k; ++i) {
+      const TopKPair& p = io_topk_out[(size_t)i];
+      if (p.id < 0 || p.id >= (int32_t)cfg.vocab_size || !std::isfinite(p.val)) break;
+      if (cand.empty()) fallback_id = p.id;
+      cand.emplace_back(p.val, p.id);
+    }
+    return sample_from_sorted_cand(cand, fallback_id, temperature, top_p, rng);
   }
 
   // Queue the decode step of |tok| at |pos| without waiting. Returns false, with nothing queued, when the step cannot be
@@ -4408,7 +4544,15 @@ struct DenseTransformerEngine {
 
   // Error paths only: wait for a queued step, if any, and drop its result.
   void forward_token_abandon() {
-    if (io_in_flight) (void)forward_token_finish();
+    if (!io_in_flight) return;
+    if (io_in_flight_topk) {
+      io_in_flight = false;
+      io_in_flight_topk = false;
+      double dummy = 0.0;
+      if (!io_submit_failed && full_topk_cmd) (void)hrx_hal_cmdbuf_wait_io(rt, full_topk_cmd, &dummy, io_err, sizeof(io_err));
+    } else {
+      (void)forward_token_finish();
+    }
   }
 
   int32_t forward_token(int32_t tok, int32_t pos, double* out_gpu_us = nullptr) {

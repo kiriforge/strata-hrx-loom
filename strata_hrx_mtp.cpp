@@ -5496,18 +5496,24 @@ static int run_dense_transformer(GgufFile& model,
             // can be queued first and the event is formatted and written while the GPU works.
             const int32_t fed = ct;
             const bool last = (s + 1 == avail_max);
-            const bool queued = !last && eng.forward_token_begin(fed, cp);
+            const bool use_gpu_tk = (!last && req_temp > 0.0f && eng.can_use_gpu_topk(req_top_k));
+            const bool queued = !last && (use_gpu_tk ? eng.forward_token_topk_begin(fed, cp, req_top_k)
+                                                     : eng.forward_token_begin(fed, cp));
             if (!safe_out.empty()) {
               std::fprintf(json_fp, "{\"event\":\"token\",\"id\":%d,\"text\":\"%s\"}\n",
                            fed, json_escape(safe_out).c_str());
               std::fflush(json_fp);
             }
             if (last) break;
-            ct = queued ? eng.forward_token_finish(nullptr) : eng.forward_token(fed, cp, nullptr);
+            if (queued && use_gpu_tk) {
+              ct = eng.forward_token_topk_finish(req_temp, req_top_p, rng, nullptr);
+            } else {
+              ct = queued ? eng.forward_token_finish(nullptr) : eng.forward_token(fed, cp, nullptr);
+              if (req_temp > 0.0f) ct = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
+            }
             cp++;
             cache_tokens.push_back(fed);
             cache_text += piece;
-            if (req_temp > 0.0f) ct = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
           }
           if (dflash_active) cache_valid = false; // keep DFlash KV strictly synced
         }
@@ -5929,19 +5935,25 @@ static int run_dense_transformer(GgufFile& model,
             gen_ids.push_back(ct);
             // Queue the next step first: the text is decoded and written while the GPU works.
             const bool last = model.is_stop_token(ct) || s + 1 == lim;
-            const bool queued = !last && eng.forward_token_begin(ct, cp);
+            const bool use_gpu_tk = (!last && temperature > 0.0f && eng.can_use_gpu_topk(top_k));
+            const bool queued = !last && (use_gpu_tk ? eng.forward_token_topk_begin(ct, cp, top_k)
+                                                     : eng.forward_token_begin(ct, cp));
             std::string piece = decode_piece(ct);
             gen_text += piece;
             std::printf("%s", piece.c_str());
             std::fflush(stdout);
             if (last) break;
             double gu = 0.0;
-            ct = queued ? eng.forward_token_finish(&gu) : eng.forward_token(ct, cp, &gu);
+            if (queued && use_gpu_tk) {
+              ct = eng.forward_token_topk_finish(temperature, top_p, rng, &gu);
+            } else {
+              ct = queued ? eng.forward_token_finish(&gu) : eng.forward_token(ct, cp, &gu);
+              if (temperature > 0.0f) ct = eng.sample_last_logits(temperature, top_p, top_k, rng);
+            }
             cp++;
             capture_dump_logits();
             gpu_sum_ms += gu / 1000.0;
             gpu_steps++;
-            if (temperature > 0.0f) ct = eng.sample_last_logits(temperature, top_p, top_k, rng);
           }
         }
         double tg_ms = now_ms() - tg0;

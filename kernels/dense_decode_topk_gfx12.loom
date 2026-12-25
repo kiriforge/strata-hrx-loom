@@ -1,0 +1,273 @@
+// Dedicated 2-stage deterministic GPU Top-K (1 <= k_eff <= @dk.max_k=128) for T=1 decode (temp > 0).
+// Strict total order: (val desc, id asc), matching CPU std::partial_sort tie-break on finite logits.
+// Non-finite logits (NaN / +-Inf) are mapped to (-3.4e+38, INT_MAX) and skipped on host.
+// Stage 1: @dk_topk_stage1_f32 (64 WGs x 256 threads) -> local Top-K per contiguous vocab slice.
+// Stage 2: @dk_topk_stage2_f32 (1 WG  x 256 threads) -> global Top-K packed into 1 interleaved buffer
+//          view<[@dk.max_k]x2xi32> = [bitcast_i32(val), id] so hrx_hal_cmdbuf_submit_io chains a single
+//          DMA read of k_eff * 8 bytes (<= 1024 B) directly onto the decode command buffer!
+// Zero atomics, 2 KB LDS, Wave32/Wave64 portable.
+
+config.def @dk.vocab = 202048 : index
+config.def @dk.groups = 64 : index
+config.def @dk.max_k = 128 : index
+
+// Sanitize non-finite f32 (NaN / +-Inf: exponent bits 0x7F800000 all ones) -> (-3.4e+38, INT_MAX).
+func.def inline @dk_sanitize(%x_raw: f32, %id_raw: i32) -> (f32, i32) {
+  %exp_mask = scalar.constant 2139095040 : i32   // 0x7F800000
+  %empty_val = scalar.constant -3.4e+38 : f32
+  %max_i = scalar.constant 2147483647 : i32
+  %xb = scalar.bitcast %x_raw : f32 to i32
+  %exp = scalar.andi %xb, %exp_mask : i32
+  %is_fin = scalar.cmpi ne, %exp, %exp_mask : i32
+  %xv = scf.select %is_fin, %x_raw, %empty_val : f32
+  %iv = scf.select %is_fin, %id_raw, %max_i : i32
+  func.return %xv, %iv : f32, i32
+}
+
+// Strict total order: (a_val > b_val) || (a_val == b_val && a_id < b_id)
+func.def inline @dk_is_better(%av: f32, %ai: i32, %bv: f32, %bi: i32) -> (i1) {
+  %gt = scalar.cmpf ogt, %av, %bv : f32
+  %eq = scalar.cmpf oeq, %av, %bv : f32
+  %lt_id = scalar.cmpi slt, %ai, %bi : i32
+  %tie = scalar.andi %eq, %lt_id : i1
+  %res = scalar.ori %gt, %tie : i1
+  func.return %res : i1
+}
+
+// Load runtime k_eff from k_buf[0] and clamp to [1, @dk.max_k].
+func.def inline @dk_load_k_eff(%k_na: buffer, %max_k: index) -> (index) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %kv = buffer.view %k_na[%base] : buffer -> view<1xi32>
+  %k_i = view.load %kv[%c0] : view<1xi32> -> i32
+  %k_raw = index.cast %k_i : i32 to index
+  %gt_max = index.cmp ugt, %k_raw, %max_k : index
+  %k1 = scf.select %gt_max, %max_k, %k_raw : index
+  %is_0 = index.cmp eq, %k1, %c0 : index
+  %k2 = scf.select %is_0, %c1, %k1 : index
+  %k_eff = index.assume %k2 [ge(%k2, 1), le(%k2, %max_k)] : index
+  func.return %k_eff : index
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: 64 WGs x 256 threads, each WG extracts exact local Top-k_eff
+// Bindings: (%logits, %s1_val, %s1_idx, %k_buf)
+// ---------------------------------------------------------------------------
+kernel.def @dk_topk_stage1_f32() {
+  %u = index.constant 1 : index
+  %groups = config.get @dk.groups : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %u, %u) workgroup_size(%c256, %u, %u) : index
+} launch(%logits: buffer, %s1_val: buffer, %s1_idx: buffer, %k_buf: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %c65536 = index.constant 65536 : index
+  %lds_1k = index.constant 1024 : offset
+  %empty_val = scalar.constant -3.4e+38 : f32
+  %max_i = scalar.constant 2147483647 : i32
+  %vocab = config.get @dk.vocab : index
+  %groups = config.get @dk.groups : index
+  %max_k = config.get @dk.max_k : index
+  %bx = kernel.workgroup.id<x> : index
+  %tid = kernel.workitem.id<x> : index
+  %is_t0 = index.cmp eq, %tid, %c0 : index
+  %l_na, %sv_na, %si_na, %k_na = buffer.assume.noalias %logits, %s1_val, %s1_idx, %k_buf : buffer, buffer, buffer, buffer
+  %lv = buffer.view %l_na[%base] : buffer -> view<[%vocab]xf32>
+  %svv = buffer.view %sv_na[%base] : buffer -> view<[%groups]x[%max_k]xf32>
+  %siv = buffer.view %si_na[%base] : buffer -> view<[%groups]x[%max_k]xi32>
+  %k_eff = func.call @dk_load_k_eff(%k_na, %max_k) : (buffer, index) -> (index)
+
+  // Contiguous slice [wg_lo, wg_hi) per WG -> coalesced 256-thread loads & <= 13 elems/stripe refill
+  %gm1 = index.sub %groups, %c1 : index
+  %vp = index.add %vocab, %gm1 : index
+  %chunk = index.div %vp, %groups : index
+  %lo_raw = index.mul %bx, %chunk : index
+  %lo_ov = index.cmp ugt, %lo_raw, %vocab : index
+  %wg_lo = scf.select %lo_ov, %vocab, %lo_raw : index
+  %hi_raw = index.add %wg_lo, %chunk : index
+  %hi_ov = index.cmp ugt, %hi_raw, %vocab : index
+  %wg_hi = scf.select %hi_ov, %vocab, %hi_raw : index
+
+  %val_lds = buffer.alloca<workgroup> align(16) %lds_1k : buffer
+  %idx_lds = buffer.alloca<workgroup> align(16) %lds_1k : buffer
+  %vlv = buffer.view %val_lds[%base] : buffer -> view<256xf32>
+  %ilv = buffer.view %idx_lds[%base] : buffer -> view<256xi32>
+
+  // Pass 1: single coalesced scan over [wg_lo, wg_hi), ascending idx preserves smallest id on tie
+  %t_start = index.add %wg_lo, %tid : index
+  %bm0, %bi0 = scf.for %idx = [%t_start to %wg_hi step %c256](%cm = %empty_val : f32, %ci = %max_i : i32) -> (f32, i32) {
+    %x_raw = view.load %lv[%idx] : view<[%vocab]xf32> -> f32
+    %ii = index.cast %idx : index to i32
+    %x, %id = func.call @dk_sanitize(%x_raw, %ii) : (f32, i32) -> (f32, i32)
+    %take = func.call @dk_is_better(%x, %id, %cm, %ci) : (f32, i32, f32, i32) -> (i1)
+    %nm = scf.select %take, %x, %cm : f32
+    %ni = scf.select %take, %id, %ci : i32
+    scf.yield %nm, %ni : f32, i32
+  }
+  view.store %bm0, %vlv[%tid] : f32, view<256xf32>
+  view.store %bi0, %ilv[%tid] : i32, view<256xi32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  // Pass 2: extract k_eff winners in strict (val desc, id asc) order; refill only winner's stripe
+  %km1 = index.sub %k_eff, %c1 : index
+  scf.for %k = [%c0 to %k_eff step %c1] {
+    %mv = view.load %vlv[%tid] : view<256xf32> -> f32
+    %mi = view.load %ilv[%tid] : view<256xi32> -> i32
+    %gmax = kernel.workgroup.reduce<maxnumf> %mv : f32
+    %is_best = scalar.cmpf oeq, %mv, %gmax : f32
+    %cand_i = scf.select %is_best, %mi, %max_i : i32
+    %win_id = kernel.workgroup.reduce<minsi> %cand_i : i32
+    scf.if %is_t0 {
+      view.store %gmax, %svv[%bx, %k] : f32, view<[%groups]x[%max_k]xf32>
+      view.store %win_id, %siv[%bx, %k] : i32, view<[%groups]x[%max_k]xi32>
+    }
+    %more = index.cmp ult, %k, %km1 : index
+    %has_win = scalar.cmpi slt, %win_id, %max_i : i32
+    %need_refill = scalar.andi %more, %has_win : i1
+    scf.if %need_refill {
+      %win_idx_raw = index.cast %win_id : i32 to index
+      %win_rel_raw = index.sub %win_idx_raw, %wg_lo : index
+      %win_rel = index.assume %win_rel_raw [ge(%win_rel_raw, 0), lt(%win_rel_raw, %vocab)] : index  // the winner lies in this slice
+      %ws_raw = index.rem %win_rel, %c256 : index
+      %win_stripe = index.assume %ws_raw [ge(%ws_raw, 0), lt(%ws_raw, %c256)] : index
+      %t_off = index.mul %tid, %c256 : index
+      %s_base = index.add %wg_lo, %win_stripe : index
+      %start = index.add %s_base, %t_off : index
+      %rm, %ri = scf.for %idx = [%start to %wg_hi step %c65536](%cm = %empty_val : f32, %ci = %max_i : i32) -> (f32, i32) {
+        %x_raw = view.load %lv[%idx] : view<[%vocab]xf32> -> f32
+        %ii = index.cast %idx : index to i32
+        %x, %id = func.call @dk_sanitize(%x_raw, %ii) : (f32, i32) -> (f32, i32)
+        %lt_v = scalar.cmpf olt, %x, %gmax : f32
+        %eq_v = scalar.cmpf oeq, %x, %gmax : f32
+        %gt_id = scalar.cmpi sgt, %id, %win_id : i32
+        %tie_ok = scalar.andi %eq_v, %gt_id : i1
+        %elig = scalar.ori %lt_v, %tie_ok : i1
+        %better = func.call @dk_is_better(%x, %id, %cm, %ci) : (f32, i32, f32, i32) -> (i1)
+        %take = scalar.andi %elig, %better : i1
+        %nm = scf.select %take, %x, %cm : f32
+        %ni = scf.select %take, %id, %ci : i32
+        scf.yield %nm, %ni : f32, i32
+      }
+      %nmax = kernel.workgroup.reduce<maxnumf> %rm : f32
+      %is_nb = scalar.cmpf oeq, %rm, %nmax : f32
+      %ncand = scf.select %is_nb, %ri, %max_i : i32
+      %nid = kernel.workgroup.reduce<minsi> %ncand : i32
+      scf.if %is_t0 {
+        view.store %nmax, %vlv[%win_stripe] : f32, view<256xf32>
+        view.store %nid, %ilv[%win_stripe] : i32, view<256xi32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  kernel.return
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: 1 WG x 256 threads merges 64 * k_eff candidates -> global Top-k_eff
+// Bindings: (%s1_val, %s1_idx, %out_pairs, %k_buf)
+//   out_pairs[k, 0] = bitcast_i32(val), out_pairs[k, 1] = id  (8 B / entry)
+// ---------------------------------------------------------------------------
+kernel.def @dk_topk_stage2_f32() {
+  %u = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%u, %u, %u) workgroup_size(%c256, %u, %u) : index
+} launch(%s1_val: buffer, %s1_idx: buffer, %out_pairs: buffer, %k_buf: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %c65536 = index.constant 65536 : index
+  %lds_1k = index.constant 1024 : offset
+  %empty_val = scalar.constant -3.4e+38 : f32
+  %max_i = scalar.constant 2147483647 : i32
+  %groups = config.get @dk.groups : index
+  %max_k = config.get @dk.max_k : index
+  %tid = kernel.workitem.id<x> : index
+  %tid_i = index.cast %tid : index to i32
+  %is_t0 = index.cmp eq, %tid, %c0 : index
+  %sv_na, %si_na, %out_na, %k_na = buffer.assume.noalias %s1_val, %s1_idx, %out_pairs, %k_buf : buffer, buffer, buffer, buffer
+  %svv = buffer.view %sv_na[%base] : buffer -> view<[%groups]x[%max_k]xf32>
+  %siv = buffer.view %si_na[%base] : buffer -> view<[%groups]x[%max_k]xi32>
+  %outv = buffer.view %out_na[%base] : buffer -> view<[%max_k]x2xi32>
+  %k_eff = func.call @dk_load_k_eff(%k_na, %max_k) : (buffer, index) -> (index)
+  %n_tot = index.mul %groups, %k_eff : index
+
+  %val_lds = buffer.alloca<workgroup> align(16) %lds_1k : buffer
+  %idx_lds = buffer.alloca<workgroup> align(16) %lds_1k : buffer
+  %vlv = buffer.view %val_lds[%base] : buffer -> view<256xf32>
+  %ilv = buffer.view %idx_lds[%base] : buffer -> view<256xi32>
+
+  // Pass 1: scan all groups * k_eff candidates with full (val desc, id asc) tie-break
+  %bm0, %bi0 = scf.for %p = [%tid to %n_tot step %c256](%cm = %empty_val : f32, %ci = %max_i : i32) -> (f32, i32) {
+    %g_raw = index.div %p, %k_eff : index
+    %g = index.assume %g_raw [ge(%g_raw, 0), lt(%g_raw, %groups)] : index  // p < groups * k_eff
+    %r = index.rem %p, %k_eff : index
+    %x = view.load %svv[%g, %r] : view<[%groups]x[%max_k]xf32> -> f32
+    %id = view.load %siv[%g, %r] : view<[%groups]x[%max_k]xi32> -> i32
+    %take = func.call @dk_is_better(%x, %id, %cm, %ci) : (f32, i32, f32, i32) -> (i1)
+    %nm = scf.select %take, %x, %cm : f32
+    %ni = scf.select %take, %id, %ci : i32
+    scf.yield %nm, %ni : f32, i32
+  }
+  view.store %bm0, %vlv[%tid] : f32, view<256xf32>
+  view.store %bi0, %ilv[%tid] : i32, view<256xi32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  // Pass 2: extract global Top-k_eff; every valid token id is unique across all 64 WGs
+  %km1 = index.sub %k_eff, %c1 : index
+  scf.for %k = [%c0 to %k_eff step %c1] {
+    %mv = view.load %vlv[%tid] : view<256xf32> -> f32
+    %mi = view.load %ilv[%tid] : view<256xi32> -> i32
+    %gmax = kernel.workgroup.reduce<maxnumf> %mv : f32
+    %is_best = scalar.cmpf oeq, %mv, %gmax : f32
+    %cand_i = scf.select %is_best, %mi, %max_i : i32
+    %win_id = kernel.workgroup.reduce<minsi> %cand_i : i32
+    scf.if %is_t0 {
+      %gmax_bits = scalar.bitcast %gmax : f32 to i32
+      view.store %gmax_bits, %outv[%k, %c0] : i32, view<[%max_k]x2xi32>
+      view.store %win_id, %outv[%k, %c1] : i32, view<[%max_k]x2xi32>
+    }
+    %more = index.cmp ult, %k, %km1 : index
+    %has_win = scalar.cmpi slt, %win_id, %max_i : i32
+    %need_refill = scalar.andi %more, %has_win : i1
+    scf.if %need_refill {
+      %is_win_lane = scalar.cmpi eq, %mi, %win_id : i32
+      %cand_st = scf.select %is_win_lane, %tid_i, %max_i : i32
+      %ws_i = kernel.workgroup.reduce<minsi> %cand_st : i32
+      %ws_raw = index.cast %ws_i : i32 to index
+      %win_stripe = index.assume %ws_raw [ge(%ws_raw, 0), lt(%ws_raw, %c256)] : index
+      %t_off = index.mul %tid, %c256 : index
+      %start = index.add %win_stripe, %t_off : index
+      %rm, %ri = scf.for %p = [%start to %n_tot step %c65536](%cm = %empty_val : f32, %ci = %max_i : i32) -> (f32, i32) {
+        %g_raw = index.div %p, %k_eff : index
+        %g = index.assume %g_raw [ge(%g_raw, 0), lt(%g_raw, %groups)] : index  // p < groups * k_eff
+        %r = index.rem %p, %k_eff : index
+        %x = view.load %svv[%g, %r] : view<[%groups]x[%max_k]xf32> -> f32
+        %id = view.load %siv[%g, %r] : view<[%groups]x[%max_k]xi32> -> i32
+        %lt_v = scalar.cmpf olt, %x, %gmax : f32
+        %eq_v = scalar.cmpf oeq, %x, %gmax : f32
+        %gt_id = scalar.cmpi sgt, %id, %win_id : i32
+        %tie_ok = scalar.andi %eq_v, %gt_id : i1
+        %elig = scalar.ori %lt_v, %tie_ok : i1
+        %better = func.call @dk_is_better(%x, %id, %cm, %ci) : (f32, i32, f32, i32) -> (i1)
+        %take = scalar.andi %elig, %better : i1
+        %nm = scf.select %take, %x, %cm : f32
+        %ni = scf.select %take, %id, %ci : i32
+        scf.yield %nm, %ni : f32, i32
+      }
+      %nmax = kernel.workgroup.reduce<maxnumf> %rm : f32
+      %is_nb = scalar.cmpf oeq, %rm, %nmax : f32
+      %ncand = scf.select %is_nb, %ri, %max_i : i32
+      %nid = kernel.workgroup.reduce<minsi> %ncand : i32
+      scf.if %is_t0 {
+        view.store %nmax, %vlv[%win_stripe] : f32, view<256xf32>
+        view.store %nid, %ilv[%win_stripe] : i32, view<256xi32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  kernel.return
+}
