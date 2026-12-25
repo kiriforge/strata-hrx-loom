@@ -4850,6 +4850,9 @@ static int run_dense_transformer(GgufFile& model,
       eng.kv_offload_mode = kvm;
     }
     eng.kv_chunk_hint = (prefill_chunk_req > 0) ? prefill_chunk_req : 512;
+    eng.kv_use_free_vram = vram_budget_mb == 0 && !want_dflash && mmproj_path.empty();
+    if (prefill_chunk_req > 0) eng.kv_reserve_chunk = prefill_chunk_req;
+    eng.use_pf_wmma = resolve_use_pf_wmma(rt, prefill_wmma_mode, nullptr);  // sizes the workspace the KV placement leaves room for
     bool may_use_wmma = (prefill_wmma_mode != "off") && (hrx_hal_runtime_is_gfx12(rt) != 0);
     if (eng.kv_type == strata::dt::KV_F32 && !may_use_wmma) {
       eng.kv_allow_swa_ring = false;
@@ -5176,12 +5179,12 @@ static int run_dense_transformer(GgufFile& model,
         int prefix_slot = gpu_exact_hit ? active_gpu_slot : -1;
         int prefix_disk_hit = 0;
 
-        // Check in-place GPU KV LCP rollback when no SWA ring wrap-around has occurred.
+        // In-place GPU KV rollback to the common prefix; a wrapped SWA ring allows it as long as the window before it survives.
         size_t gpu_lcp = 0;
         if (!gpu_exact_hit && !dflash_active && cache_valid && !cache_tokens.empty() &&
-            pids.size() >= 2 && cache_tokens.size() <= (size_t)eng.min_layer_kv_cap()) {
-          size_t cand_lcp = std::min(strata::cache::longest_common_prefix_len(cache_tokens, pids),
-                                     pids.size() - 1);
+            pids.size() >= 2) {
+          size_t cand_lcp = eng.kv_keep_len((size_t)eng.kv_written, std::min(strata::cache::longest_common_prefix_len(cache_tokens, pids),
+                                                                            pids.size() - 1));
           if (cand_lcp >= kMinLcpTokens) {
             gpu_lcp = cand_lcp;
           }
@@ -5194,6 +5197,11 @@ static int run_dense_transformer(GgufFile& model,
           // Only overwrite resident GPU KV if a RAM/disk slot provides a strictly longer LCP.
           const size_t min_needed = std::max(kMinLcpTokens, gpu_lcp + 1);
           const auto* hit = kv_cache.find_longest_common_prefix(pids, slot_idx, lcp_len, disk_hit, min_needed);
+          if (hit) {
+            const size_t keep = eng.kv_keep_len(hit->token_ids.size(), lcp_len);
+            if (lcp_len < hit->token_ids.size()) lcp_len = keep;
+            if (lcp_len < min_needed) hit = nullptr;
+          }
           if (hit) {
             if (eng.import_kv_prefix_partial(hit->kv_blob,
                                              (uint32_t)hit->token_ids.size(),
@@ -5518,7 +5526,9 @@ static int run_dense_transformer(GgufFile& model,
           if (dflash_active) cache_valid = false; // keep DFlash KV strictly synced
         }
         flush_stream_tail();
-        cache_valid = cache_valid && !hit_custom_stop && ((int)cache_tokens.size() < dc.max_seq - 8);
+        cache_valid = cache_valid && ((int)cache_tokens.size() < dc.max_seq - 8);
+        // The text up to a custom stop string does not end at a token boundary: keep the KV cache for a match by tokens only.
+        if (hit_custom_stop) cache_text.clear();
         if (!cache_valid) {
           cache_text.clear();
           active_gpu_slot = -1;

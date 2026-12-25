@@ -553,10 +553,29 @@ static void test_kv_cache_helpers() {
   assert(next_pow2_u32(2560) == 4096);
   assert(next_pow2_u32(4096) == 4096);
   assert(compute_kv_cap(32768, 0, 512) == 32768);    // global layer
-  assert(compute_kv_cap(32768, 2048, 512) == 4096);  // SWA ring: 2048+512 -> 4096
-  assert(compute_kv_cap(32768, 2048, 128) == 4096);  // margin floor 256 -> 2304 -> 4096
+  assert(compute_kv_cap(32768, 2048, 512) == 2560);  // SWA ring: window + chunk
+  assert(compute_kv_cap(32768, 2048, 128) == 2560);  // rewind margin 512
+  assert(compute_kv_cap(32768, 2048, 1000) == 3072); // 3048 -> multiple of 64
   assert(compute_kv_cap(2048, 2048, 512) == 2048);   // clamped to max_seq
-  assert(compute_kv_cap(4096, 1024, 512) == 2048);   // 1024+512=1536 -> 2048
+  assert(compute_kv_cap(4096, 1024, 512) == 1536);
+  assert(compute_kv_cap(32768, 2048, 512, false, 4096) == 4096);  // STRATA_HRX_SWA_CAP
+  assert(compute_kv_cap(32768, 2048, 512, false, 100) == 2112);   // never below the window
+  assert(compute_kv_cap(32768, 2048, 512, true) == 4096);         // F32 cache: power of two as before
+  // Cutting a cache of |written| rows back to a common prefix.
+  assert(kv_rollback_len(2000, 777, 2560, 2048) == 777);    // ring has not wrapped
+  assert(kv_rollback_len(3500, 3400, 2560, 2048) == 3392);  // multiple of 64
+  assert(kv_rollback_len(3500, 3000, 2560, 2048) == 0);     // the window before row 2944 is partly overwritten
+  assert(kv_rollback_len(2600, 2047, 2560, 2048) == 0);     // shorter than the window
+  assert(kv_rollback_len(9000, 5000, 32768, 0) == 5000);    // global layer
+  // Global layers stay in VRAM longest; 0 bytes = shares another layer's cache.
+  {
+    const std::vector<uint64_t> b = {10, 40, 10, 0, 40};
+    const std::vector<bool> g = {false, true, false, false, true};
+    using E = DenseTransformerEngine;
+    assert(E::plan_kv_vram(b, g, 100) == std::vector<bool>({true, true, true, true, true}));
+    assert(E::plan_kv_vram(b, g, 90) == std::vector<bool>({true, true, false, true, true}));
+    assert(E::plan_kv_vram(b, g, 0) == std::vector<bool>({false, false, false, true, false}));
+  }
   std::printf("[PASS] test_kv_cache_helpers\n");
 }
 

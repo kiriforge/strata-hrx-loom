@@ -130,14 +130,25 @@ inline uint32_t next_pow2_u32(uint32_t v) {
   return v + 1u;
 }
 
-inline int compute_kv_cap(int max_seq, int swa_window, int prefill_chunk_hint) {
+// Rows an SWA ring keeps: window + max(prefill chunk, rewind margin), rounded up to 64 (every kernel indexes it with a
+// plain remainder). |pow2| keeps the previous rounding to a power of two. |swa_cap| > 0 overrides the row count.
+inline int compute_kv_cap(int max_seq, int swa_window, int prefill_chunk_hint, bool pow2 = false, int swa_cap = 0) {
   if (max_seq <= 0) return 0;
   if (swa_window <= 0) return max_seq;
-  int margin = std::max(prefill_chunk_hint, 256);
-  uint64_t need = (uint64_t)swa_window + (uint64_t)margin;
+  const int kRewindMargin = pow2 ? 256 : 512;
+  uint64_t need = (uint64_t)swa_window + (uint64_t)std::max(prefill_chunk_hint, kRewindMargin);
+  if (!pow2 && swa_cap > 0) need = (uint64_t)std::max(swa_cap, swa_window + 64);
   if (need >= (uint64_t)max_seq) return max_seq;
-  uint32_t p2 = next_pow2_u32((uint32_t)need);
-  return (int)std::min<uint64_t>((uint64_t)max_seq, (uint64_t)p2);
+  uint64_t cap = pow2 ? (uint64_t)next_pow2_u32((uint32_t)need) : (need + 63ULL) / 64ULL * 64ULL;
+  return (int)std::min<uint64_t>((uint64_t)max_seq, cap);
+}
+
+// First token that still has to be computed when a KV cache with |written| rows is cut back to a common prefix of |lcp| tokens;
+// 0 = nothing reusable. A ring of |cap| rows holds the last |cap| written ones, and row |lcp| needs the |window| rows before it.
+inline size_t kv_rollback_len(size_t written, size_t lcp, size_t cap, size_t window) {
+  if (written <= cap) return lcp;
+  const size_t l = lcp / 64 * 64;
+  return (l >= window && l <= written && cap >= window && written - l <= cap - window) ? l : 0;
 }
 
 inline uint64_t estimate_pf_workspace_bytes(const uint32_t n_embd, const uint32_t q_dim,
@@ -746,6 +757,15 @@ inline bool decode_quant_row_f32(uint32_t type, const uint8_t* src, size_t src_l
   return false;
 }
 
+inline uint64_t pf_ws_margin_bytes(bool chunk_requested) {
+  uint64_t mib = chunk_requested ? 128ULL : 192ULL;
+  if (const char* em = std::getenv("STRATA_HRX_PF_WS_MARGIN_MIB")) {
+    int m = std::atoi(em);
+    if (m >= 64 && m <= 2048) mib = (uint64_t)m;
+  }
+  return mib * 1024ULL * 1024ULL;
+}
+
 inline int resolve_prefill_chunk(hrx_hal_runtime_t* rt, int requested, int default_chunk, bool is_offloaded,
                                  uint64_t per_tok_ws_bytes = 0) {
   if (requested == 1) return 1; // Explicit T=1 sequential fallback for A/B parity
@@ -764,12 +784,7 @@ inline int resolve_prefill_chunk(hrx_hal_runtime_t* rt, int requested, int defau
       }
       if (use_ws_calc) {
         // Actual workspace sizing with configurable safety margin (default 192 MiB; 128 MiB when user sets --prefill-chunk).
-        uint64_t margin_mib = (requested > 0) ? 128ULL : 192ULL;
-        if (const char* em = std::getenv("STRATA_HRX_PF_WS_MARGIN_MIB")) {
-          int m = std::atoi(em);
-          if (m >= 64 && m <= 2048) margin_mib = (uint64_t)m;
-        }
-        const uint64_t margin = margin_mib * 1024ULL * 1024ULL;
+        const uint64_t margin = pf_ws_margin_bytes(requested > 0);
         const uint64_t usable = (avail > margin) ? (avail - margin) : 0ULL;
         if (requested > 0) {
           // Respect explicit --prefill-chunk unless workspace exceeds live headroom.
@@ -1519,6 +1534,9 @@ struct DenseTransformerEngine {
   KvType kv_type = KV_F32; // runtime kernel wiring updates default to KV_F16 when kernels land
   KvOffloadMode kv_offload_mode = KV_OFFLOAD_AUTO;
   bool kv_allow_swa_ring = true;
+  bool kv_use_free_vram = false;  // place the KV cache by the VRAM that is really free (automatic budget, no drafter / vision model)
+  int kv_reserve_chunk = 256;     // prefill chunk whose workspace that placement leaves room for
+  int kv_written = 0;             // rows written since the last reset, not reduced by cutting the cache back
   int kv_chunk_hint = 512;
   uint64_t kv_vram_bytes = 0;
   uint64_t kv_gtt_bytes = 0;
@@ -2527,14 +2545,15 @@ struct DenseTransformerEngine {
         std::fprintf(stderr, "FATAL [DT] kv_type=%s on Wave32 currently supports head_dim<=256 (layer %u head_dim=%u; use --kv-type f32)\n", kv_type_name(kv_type), l, l_hd);
         std::exit(1);
       }
-      size_t rb = kv_row_bytes(kv_type, l_kvdim);
+      size_t rb = kv_row_bytes(layer_kv_type(l), l_kvdim);
       if (rb == 0) {
         std::fprintf(stderr, "FATAL [DT] invalid kv_type=%s for layer %u kv_dim=%u\n", kv_type_name(kv_type), l, l_kvdim);
         std::exit(1);
       }
       layer_row_b[l] = rb;
       int swa_w = cfg.layer_swa_window((int)l);
-      int cap = kv_allow_swa_ring ? compute_kv_cap(cfg.max_seq, swa_w, kv_chunk_hint) : cfg.max_seq;
+      const char* cap_env = std::getenv("STRATA_HRX_SWA_CAP");
+      int cap = kv_allow_swa_ring ? compute_kv_cap(cfg.max_seq, swa_w, kv_chunk_hint, /*pow2=*/kv_type == KV_F32, cap_env ? std::atoi(cap_env) : 0) : cfg.max_seq;
       layer_kv_cap[l] = cap;
       if (swa_w > 0 && cap < cfg.max_seq) {
         kv_swa_ring_cap = (kv_swa_ring_cap == 0) ? cap : std::min(kv_swa_ring_cap, cap);
@@ -2542,32 +2561,6 @@ struct DenseTransformerEngine {
       uint64_t lb = (uint64_t)cap * (uint64_t)rb * 2ULL; // K + V
       layer_kv_bytes[l] = lb;
       total_kv_bytes += lb;
-    }
-
-    if (kv_offload_mode == KV_OFFLOAD_GTT) {
-      for (uint32_t l = 0; l < cfg.n_layer; ++l) layer_kv_loc[l] = LOC_GTT;
-    } else if (kv_offload_mode == KV_OFFLOAD_AUTO) {
-      uint64_t ws_reserve = estimate_pf_workspace_bytes(cfg.n_embd, m_qdim, m_kvdim, cfg.n_ff, kv_chunk_hint);
-      uint64_t needed = resident_vram_bytes + small_norms_bytes + all_layers_bytes + ws_reserve + total_kv_bytes;
-      if (needed > vram_budget_bytes) {
-        uint64_t deficit = needed - vram_budget_bytes;
-        // Evict Global KV layers first (largest first, tail first), then SWA layers
-        std::vector<uint32_t> order(cfg.n_layer);
-        for (uint32_t l = 0; l < cfg.n_layer; ++l) order[l] = l;
-        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-          bool ga = cfg.layer_is_global((int)a);
-          bool gb = cfg.layer_is_global((int)b);
-          if (ga != gb) return ga; // Global first
-          if (layer_kv_bytes[a] != layer_kv_bytes[b]) return layer_kv_bytes[a] > layer_kv_bytes[b];
-          return a > b;
-        });
-        uint64_t freed = 0;
-        for (uint32_t l : order) {
-          if (freed >= deficit) break;
-          layer_kv_loc[l] = LOC_GTT;
-          freed += layer_kv_bytes[l];
-        }
-      }
     }
 
     kv_vram_bytes = 0;
@@ -2647,31 +2640,6 @@ struct DenseTransformerEngine {
           b_moe_zero_exp_ff = upload_new_vram(z_ef.data(), z_ef.size() * sizeof(float));
         }
       }
-      if (lw.kv_donor >= 0) {
-        lw.kcache = layers[(size_t)lw.kv_donor].kcache;
-        lw.vcache = layers[(size_t)lw.kv_donor].vcache;
-        layer_kv_loc[l] = layer_kv_loc[(size_t)lw.kv_donor];
-      } else {
-        size_t kv_half_bytes = (size_t)layer_kv_cap[l] * layer_row_b[l];
-        if (layer_kv_loc[l] == LOC_GTT) {
-          lw.kcache = alloc_gtt(kv_half_bytes);
-          lw.vcache = lw.kcache ? alloc_gtt(kv_half_bytes) : nullptr;
-          if (lw.kcache && lw.vcache) {
-            kv_gtt_bytes += (uint64_t)kv_half_bytes * 2ULL;
-            kv_layers_gtt++;
-          } else {
-            if (lw.kcache) drop_buf(lw.kcache, kv_half_bytes, false);
-            if (lw.vcache) drop_buf(lw.vcache, kv_half_bytes, false);
-            layer_kv_loc[l] = LOC_VRAM;
-          }
-        }
-        if (layer_kv_loc[l] == LOC_VRAM) {
-          lw.kcache = alloc_vram(kv_half_bytes, false);
-          lw.vcache = alloc_vram(kv_half_bytes, false);
-          kv_vram_bytes += (uint64_t)kv_half_bytes * 2ULL;
-          kv_layers_vram++;
-        }
-      }
     }
     // Build per-layer KV-ring aware flags5 and attn params4 buffers
     layer_qk_flags5.resize(cfg.n_layer, nullptr);
@@ -2701,21 +2669,12 @@ struct DenseTransformerEngine {
       std::memcpy(&pa4[3], &kc_bits, 4);
       layer_attn_params4[l] = upload_new_vram(pa4, sizeof(pa4));
     }
-    if (log_fp) {
-      std::fprintf(log_fp,
-                   "[KV] type=%s offload=%s swa_ring=%s global_cap=%d vram_mib=%.1f gtt_mib=%.1f (vram_layers=%d gtt_layers=%d)\n",
-                   kv_type_name(kv_type), kv_offload_name(kv_offload_mode),
-                   kv_swa_ring_cap > 0 ? std::to_string(kv_swa_ring_cap).c_str() : "off",
-                   cfg.max_seq,
-                   kv_vram_bytes / (1024.0 * 1024.0),
-                   kv_gtt_bytes / (1024.0 * 1024.0),
-                   kv_layers_vram, kv_layers_gtt);
-    }
-
     // Now place per-layer matrix weights (7 or 8 with attn_gate) according to VRAM budget & offload policy
+    // With --kv-offload vram the KV cache is allocated behind the weights as well, so its share is set aside here.
+    const uint64_t weight_budget_bytes = (kv_offload_mode == KV_OFFLOAD_VRAM && vram_budget_bytes > total_kv_bytes) ? vram_budget_bytes - total_kv_bytes : vram_budget_bytes;
     uint64_t stg_total_bytes = max_q + max_k + max_v + max_o + max_gate + max_g + max_u + max_d;
     uint64_t stg_reserve_bytes = (offload_policy == "staging" &&
-                                  resident_vram_bytes + all_layers_bytes > vram_budget_bytes)
+                                  resident_vram_bytes + all_layers_bytes > weight_budget_bytes)
                                      ? stg_total_bytes
                                      : 0;
 
@@ -2754,7 +2713,7 @@ struct DenseTransformerEngine {
 
       auto& lw = layers[l];
       bool fits_vram = (offload_policy == "none") ||
-                       (resident_vram_bytes + stg_reserve_bytes + layer_bytes <= vram_budget_bytes);
+                       (resident_vram_bytes + stg_reserve_bytes + layer_bytes <= weight_budget_bytes);
 
       if (fits_vram) {
         bool allow_fail = (offload_policy != "none");
@@ -2812,8 +2771,8 @@ struct DenseTransformerEngine {
           m_attn[i] = slots[i].is_attn;
         }
         uint64_t used = resident_vram_bytes + stg_reserve_bytes;
-        uint64_t avail_for_layer = (offload_policy == "auto" && vram_budget_bytes > used)
-                                       ? (vram_budget_bytes - used)
+        uint64_t avail_for_layer = (offload_policy == "auto" && weight_budget_bytes > used)
+                                       ? (weight_budget_bytes - used)
                                        : 0ULL;
         std::vector<bool> want_vram = plan_tensor_vram_gtt(m_sizes, m_attn, avail_for_layer);
         std::vector<bool> got_vram(slots.size(), false);
@@ -2877,9 +2836,9 @@ struct DenseTransformerEngine {
     }
 
     if (n_layers_staging > 0) {
-      // Ensure reusable 1-layer staging buffers fit within vram_budget_bytes by evicting tail VRAM layers if needed.
+      // Ensure reusable 1-layer staging buffers fit within weight_budget_bytes by evicting tail VRAM layers if needed.
       for (int ev = (int)cfg.n_layer - 1;
-           ev >= 0 && offload_policy != "none" && resident_vram_bytes + stg_total_bytes > vram_budget_bytes;
+           ev >= 0 && offload_policy != "none" && resident_vram_bytes + stg_total_bytes > weight_budget_bytes;
            --ev) {
         auto& elw = layers[(uint32_t)ev];
         if (elw.loc != LOC_VRAM) continue;
@@ -2922,6 +2881,18 @@ struct DenseTransformerEngine {
       stg_d = alloc_vram((size_t)max_d, false);
     }
 
+    place_kv_caches(layer_kv_bytes, layer_row_b);
+    if (log_fp) {
+      std::fprintf(log_fp,
+                   "[KV] type=%s offload=%s swa_ring=%s global_cap=%d vram_mib=%.1f gtt_mib=%.1f (vram_layers=%d gtt_layers=%d)\n",
+                   kv_type_name(kv_type), kv_offload_name(kv_offload_mode),
+                   kv_swa_ring_cap > 0 ? std::to_string(kv_swa_ring_cap).c_str() : "off",
+                   cfg.max_seq,
+                   kv_vram_bytes / (1024.0 * 1024.0),
+                   kv_gtt_bytes / (1024.0 * 1024.0),
+                   kv_layers_vram, kv_layers_gtt);
+    }
+
     total_upload_ms = now_ms() - t0;
     std::fprintf(log_fp,
                  "[VRAM] arch=%s budget=%.3f GiB, vram_resident=%.3f GiB, offloaded=%.3f GiB "
@@ -2936,6 +2907,75 @@ struct DenseTransformerEngine {
                  n_layers_vram, cfg.n_layer,
                  n_tensors_vram, n_tensors_vram + n_tensors_gtt,
                  tied_output ? "YES" : "NO");
+  }
+
+  // Which layers keep their KV cache in VRAM when only |room| bytes are left: global layers first (their cache grows with the
+  // context and is read in full), then SWA layers, each in layer order. Layers with 0 bytes share another layer's cache.
+  static std::vector<bool> plan_kv_vram(const std::vector<uint64_t>& bytes, const std::vector<bool>& global, uint64_t room) {
+    std::vector<bool> in(bytes.size(), true);
+    for (bool pass : {true, false}) {
+      for (size_t l = 0; l < bytes.size(); ++l) {
+        if (global[l] != pass || bytes[l] == 0) continue;
+        in[l] = bytes[l] <= room;
+        if (in[l]) room -= bytes[l];
+      }
+    }
+    return in;
+  }
+
+  // Bytes the KV cache may take in VRAM now that every weight is placed. With |kv_use_free_vram| this is what the device really
+  // has left, minus a prefill workspace and the margin resolve_prefill_chunk keeps; otherwise what is left of the budget.
+  uint64_t kv_vram_room() const {
+    if (kv_use_free_vram) {
+      uint64_t tot = 0, avail = 0;
+      char err[256] = {};
+      if (hrx_hal_query_vram_info(rt, &tot, &avail, err, sizeof(err)) == 0 && avail > 0) {
+        const uint64_t reserve = (uint64_t)kv_reserve_chunk * calc_pf_workspace_bytes_per_tok() + pf_ws_margin_bytes(false);
+        return avail > reserve ? avail - reserve : 0;
+      }
+    }
+    const uint64_t used = resident_vram_bytes + estimate_pf_workspace_bytes(cfg.n_embd, cfg.max_q_dim(), cfg.max_kv_dim(), cfg.n_ff, kv_chunk_hint);
+    return vram_budget_bytes > used ? vram_budget_bytes - used : 0;
+  }
+
+  void place_kv_caches(const std::vector<uint64_t>& layer_kv_bytes, const std::vector<size_t>& layer_row_b) {
+    if (kv_offload_mode == KV_OFFLOAD_GTT) {
+      layer_kv_loc.assign(cfg.n_layer, LOC_GTT);
+    } else if (kv_offload_mode == KV_OFFLOAD_AUTO) {
+      std::vector<bool> global(cfg.n_layer);
+      for (uint32_t l = 0; l < cfg.n_layer; ++l) global[l] = cfg.layer_is_global((int)l);
+      const std::vector<bool> in = plan_kv_vram(layer_kv_bytes, global, kv_vram_room());
+      for (uint32_t l = 0; l < cfg.n_layer; ++l) layer_kv_loc[l] = in[l] ? LOC_VRAM : LOC_GTT;
+    }
+    kv_vram_bytes = kv_gtt_bytes = 0;
+    kv_layers_vram = kv_layers_gtt = 0;
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      auto& lw = layers[l];
+      if (lw.kv_donor >= 0) {
+        lw.kcache = layers[(size_t)lw.kv_donor].kcache;
+        lw.vcache = layers[(size_t)lw.kv_donor].vcache;
+        layer_kv_loc[l] = layer_kv_loc[(size_t)lw.kv_donor];
+        continue;
+      }
+      const size_t half = (size_t)layer_kv_cap[l] * layer_row_b[l];
+      auto take = [&](bool vram) {
+        lw.kcache = vram ? alloc_vram(half, false, /*allow_fail=*/true) : alloc_gtt(half);
+        lw.vcache = !lw.kcache ? nullptr : vram ? alloc_vram(half, false, /*allow_fail=*/true) : alloc_gtt(half);
+        if (lw.kcache && lw.vcache) {
+          layer_kv_loc[l] = vram ? LOC_VRAM : LOC_GTT;
+          (vram ? kv_vram_bytes : kv_gtt_bytes) += (uint64_t)half * 2ULL;
+          (vram ? kv_layers_vram : kv_layers_gtt)++;
+          return true;
+        }
+        if (lw.kcache) drop_buf(lw.kcache, half, vram);
+        return false;
+      };
+      const bool vram = layer_kv_loc[l] == LOC_VRAM;
+      if (!take(vram) && !take(!vram)) {
+        std::fprintf(stderr, "FATAL [DT] KV cache allocation failed (layer %u, %zu bytes)\n", l, half * 2);
+        std::exit(1);
+      }
+    }
   }
 
   // In-place lossless repack of VRAM-resident IQ2_S (22->108B), IQ3_XXS (18->136B), IQ3_S (21->136B).
@@ -3205,8 +3245,15 @@ struct DenseTransformerEngine {
     return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
   }
 
+  // STRATA_HRX_SWA_KV_Q8=1: SWA layers keep an 8-bit KV cache while global layers stay F16 (default off; changes the output).
+  bool swa_kv_q8() const { return kv_type == KV_F16 && env_flag("STRATA_HRX_SWA_KV_Q8", false); }
+  KvType layer_kv_type(uint32_t l) const {
+    return swa_kv_q8() && cfg.layer_swa_window((int)l) > 0 && cfg.layer_head_dim((int)l) % 32 == 0 ? KV_Q8_0 : kv_type;
+  }
+
   void reset_states() {
     // KV cache is overwritten monotonically at pos; zeroing is optional for determinism.
+    kv_written = 0;
     int32_t z = 0;
     char err[256] = {};
     if (hrx_hal_buffer_upload(rt, b_pos, &z, sizeof(z), err, sizeof(err)) != 0) {
@@ -3243,6 +3290,7 @@ struct DenseTransformerEngine {
     mix_u64((uint64_t)f32_bits(cfg.post_norm_eps));
     mix_u64((uint64_t)f32_bits(cfg.attn_softcap));
     mix_u64((uint64_t)f32_bits(cfg.query_pre_attn_scalar));
+    if (swa_kv_q8()) mix_u64(0x5138ULL);
     return h;
   }
 
@@ -3257,27 +3305,36 @@ struct DenseTransformerEngine {
     return (mn > 0) ? (uint32_t)mn : 0u;
   }
 
+  // Tokens of a common prefix of |lcp| that can be kept when |written| rows were written (see kv_rollback_len).
+  size_t kv_keep_len(size_t written, size_t lcp) const {
+    size_t keep = lcp;
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      keep = std::min(keep, kv_rollback_len(written, lcp, (size_t)layer_kv_cap[l], (size_t)std::max(0, cfg.layer_swa_window((int)l))));
+    }
+    return keep;
+  }
+
   size_t kv_prefix_bytes(uint32_t valid_tokens) const noexcept {
     if (valid_tokens == 0) return 0;
     size_t total = 0;
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
       if (l < layers.size() && layers[l].kv_donor >= 0) continue;
-      size_t row_b = kv_row_bytes(kv_type, cfg.layer_kv_dim((int)l));
+      size_t row_b = kv_row_bytes(layer_kv_type(l), cfg.layer_kv_dim((int)l));
       if (row_b == 0) return 0;
-      total += 2ULL * (size_t)valid_tokens * row_b;
+      total += 2ULL * std::min<size_t>(valid_tokens, (size_t)layer_kv_cap[l]) * row_b;
     }
     return total;
   }
 
-  // Export KV cache rows [0, valid_tokens) across all non-shared layers into a contiguous blob.
-  // Returns false safely if valid_tokens==0 or any layer is a wrapped SWA ring (cap < valid_tokens).
+  // Export KV cache rows [0, valid_tokens) across all non-shared layers into a contiguous blob. A wrapped SWA ring is stored as
+  // it is (its |cap| rows). Returns false if valid_tokens==0 or a ring no longer holds the last rows of that prefix.
   bool export_kv_prefix(std::vector<uint8_t>& out, uint32_t valid_tokens) const {
     if (valid_tokens == 0 || layers.size() != cfg.n_layer || layer_kv_cap.size() != cfg.n_layer) return false;
     size_t total_b = kv_prefix_bytes(valid_tokens);
     if (total_b == 0) return false;
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
       if (layers[l].kv_donor >= 0) continue;
-      if (layer_kv_cap[l] < (int)valid_tokens) return false;
+      if (kv_written > layer_kv_cap[l] && kv_written > (int)valid_tokens) return false;
       if (!layers[l].kcache || !layers[l].vcache) return false;
     }
     out.resize(total_b);
@@ -3285,7 +3342,7 @@ struct DenseTransformerEngine {
     size_t off = 0;
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
       if (layers[l].kv_donor >= 0) continue;
-      size_t half_b = (size_t)valid_tokens * kv_row_bytes(kv_type, cfg.layer_kv_dim((int)l));
+      size_t half_b = std::min<size_t>(valid_tokens, (size_t)layer_kv_cap[l]) * kv_row_bytes(layer_kv_type(l), cfg.layer_kv_dim((int)l));
       if (hrx_hal_buffer_download(rt, layers[l].kcache, out.data() + off, half_b, err, sizeof(err)) != 0) {
         out.clear();
         return false;
@@ -3309,18 +3366,21 @@ struct DenseTransformerEngine {
     if (layers.size() != cfg.n_layer || layer_kv_cap.size() != cfg.n_layer) return false;
     size_t total_b = kv_prefix_bytes(stored_valid_tokens);
     if (total_b == 0 || in.size() != total_b) return false;
+    if (kv_keep_len(stored_valid_tokens, restore_tokens) != restore_tokens && restore_tokens != stored_valid_tokens) return false;
+    bool wrapped = false;
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
       if (layers[l].kv_donor >= 0) continue;
-      if (layer_kv_cap[l] < (int)stored_valid_tokens) return false;
+      wrapped |= layer_kv_cap[l] < (int)stored_valid_tokens;
       if (!layers[l].kcache || !layers[l].vcache) return false;
     }
     char err[256] = {};
     size_t off = 0;
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
       if (layers[l].kv_donor >= 0) continue;
-      size_t rb = kv_row_bytes(kv_type, cfg.layer_kv_dim((int)l));
-      size_t stored_half_b = (size_t)stored_valid_tokens * rb;
-      size_t restore_half_b = (size_t)restore_tokens * rb;
+      size_t rb = kv_row_bytes(layer_kv_type(l), cfg.layer_kv_dim((int)l));
+      const size_t cap = (size_t)layer_kv_cap[l];
+      size_t stored_half_b = std::min<size_t>(stored_valid_tokens, cap) * rb;
+      size_t restore_half_b = stored_valid_tokens > cap ? stored_half_b : (size_t)restore_tokens * rb;
       if (hrx_hal_buffer_upload_slice(rt, layers[l].kcache, 0, in.data() + off, restore_half_b, err, sizeof(err)) != 0) {
         return false;
       }
@@ -3330,6 +3390,7 @@ struct DenseTransformerEngine {
       }
       off += stored_half_b;
     }
+    kv_written = (int)(wrapped ? stored_valid_tokens : restore_tokens);
     return true;
   }
 
@@ -3563,8 +3624,8 @@ struct DenseTransformerEngine {
       std::fprintf(stderr, "FATAL [DT] --kv-type q4_0 is not supported with attn_sinks decode\n");
       std::exit(1);
     }
-    const char* sym = (kv_type == KV_F16) ? "dm_gqa_decode_sinks_f16kv"
-                    : (kv_type == KV_Q8_0) ? "dm_gqa_decode_sinks_q8kv"
+    const char* sym = (layer_kv_type(l) == KV_F16) ? "dm_gqa_decode_sinks_f16kv"
+                    : (layer_kv_type(l) == KV_Q8_0) ? "dm_gqa_decode_sinks_q8kv"
                     : "dm_gqa_decode_sinks_f32kv";
     push(list, get_kernel("dense_moe_ops.loom", base_dm_sinks_cfg(l, 1), sym),
          {q_buf, kc_buf, vc_buf, out_buf, sinks_buf, pos_buf, pa_buf});
@@ -3577,8 +3638,8 @@ struct DenseTransformerEngine {
       std::fprintf(stderr, "FATAL [DT] --kv-type q4_0 is not supported with attn_sinks prefill\n");
       std::exit(1);
     }
-    const char* sym = (kv_type == KV_F16) ? "dm_gqa_prefill_sinks_f16kv"
-                    : (kv_type == KV_Q8_0) ? "dm_gqa_prefill_sinks_q8kv"
+    const char* sym = (layer_kv_type(l) == KV_F16) ? "dm_gqa_prefill_sinks_f16kv"
+                    : (layer_kv_type(l) == KV_Q8_0) ? "dm_gqa_prefill_sinks_q8kv"
                     : "dm_gqa_prefill_sinks_f32kv";
     push(list, get_kernel("dense_moe_ops.loom", base_dm_sinks_cfg(l, max_m), sym),
          {q_buf, kc_buf, vc_buf, out_buf, sinks_buf, pa_buf, meta_buf});
@@ -3704,13 +3765,13 @@ struct DenseTransformerEngine {
     uint32_t l_kvdim = cfg.layer_kv_dim((int)l);
     std::string dc = base_dt_cfg_for_layer(l);
     auto* k_norm_q8 = get_kernel("dense_transformer_ops.loom", dc, "dt_rmsnorm_q8_1");
-    const char* kv_wr_sym = (kv_type == KV_F16) ? "dt_qknorm_rope_kv_write_f16"
-                          : (kv_type == KV_Q8_0) ? "dt_qknorm_rope_kv_write_q8_0"
-                          : (kv_type == KV_Q4_0) ? "dt_qknorm_rope_kv_write_q4_0"
+    const char* kv_wr_sym = (layer_kv_type(l) == KV_F16) ? "dt_qknorm_rope_kv_write_f16"
+                          : (layer_kv_type(l) == KV_Q8_0) ? "dt_qknorm_rope_kv_write_q8_0"
+                          : (layer_kv_type(l) == KV_Q4_0) ? "dt_qknorm_rope_kv_write_q4_0"
                           : "dt_qknorm_rope_kv_write_f32_ring";
-    const char* gqa_sym = (kv_type == KV_F16) ? "dt_gqa_attn_f16kv"
-                        : (kv_type == KV_Q8_0) ? "dt_gqa_attn_q8kv"
-                        : (kv_type == KV_Q4_0) ? "dt_gqa_attn_q4kv"
+    const char* gqa_sym = (layer_kv_type(l) == KV_F16) ? "dt_gqa_attn_f16kv"
+                        : (layer_kv_type(l) == KV_Q8_0) ? "dt_gqa_attn_q8kv"
+                        : (layer_kv_type(l) == KV_Q4_0) ? "dt_gqa_attn_q4kv"
                         : "dt_gqa_attn_f32kv_ring";
     auto* k_qknorm_rope = get_kernel("dense_transformer_ops.loom", dc, kv_wr_sym);
     auto* k_gqa = get_kernel("dense_transformer_ops.loom", dc, gqa_sym);
@@ -3803,13 +3864,13 @@ struct DenseTransformerEngine {
     bool gqa_fused_q8 = false;
     if (lw.attn_sinks) {
       emit_gqa_sinks_decode(list, l, b_q, lw.kcache, lw.vcache, b_attn_out, lw.attn_sinks, b_pos, layer_attn_params4[l]);
-    } else if (dec_kv_split > 1 && b_kv_part && (kv_type == KV_F16 || kv_type == KV_Q8_0 || kv_type == KV_Q4_0)) {
+    } else if (dec_kv_split > 1 && b_kv_part && (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0 || layer_kv_type(l) == KV_Q4_0)) {
       std::string dcs = dc + "config.def @dt.kv_split = " + std::to_string(dec_kv_split) + " : index\n";
-      const char* sp_sym = (kv_type == KV_F16) ? "dt_gqa_attn_f16kv_split"
-                         : (kv_type == KV_Q8_0) ? "dt_gqa_attn_q8kv_split"
+      const char* sp_sym = (layer_kv_type(l) == KV_F16) ? "dt_gqa_attn_f16kv_split"
+                         : (layer_kv_type(l) == KV_Q8_0) ? "dt_gqa_attn_q8kv_split"
                          : "dt_gqa_attn_q4kv_split";
-      const bool fast_attn = use_fast_split_attn(hrx_hal_runtime_is_gfx12(rt) != 0, kv_type == KV_F16, l_hd, (uint32_t)layer_kv_cap[l],
-                                                 kv_layers_gtt <= kv_layers_vram, std::getenv("STRATA_HRX_FAST_ATTN"));
+      const bool fast_attn = use_fast_split_attn(hrx_hal_runtime_is_gfx12(rt) != 0, layer_kv_type(l) == KV_F16, l_hd, (uint32_t)layer_kv_cap[l],
+                                                 layer_kv_loc[l] == LOC_VRAM, std::getenv("STRATA_HRX_FAST_ATTN"));
       std::string ac = "config.def @dt.n_head = " + std::to_string(cfg.n_head) + " : index\nconfig.def @dt.n_kv = " + std::to_string(l_nkv) +
                        " : index\nconfig.def @dt.head_dim = " + std::to_string(l_hd) + " : index\nconfig.def @dt.max_seq = " + std::to_string(cfg.max_seq) +
                        " : index\nconfig.def @dt.kv_split = " + std::to_string(dec_kv_split) + " : index\n";
@@ -4071,7 +4132,7 @@ struct DenseTransformerEngine {
   // to it (-0.1 ms/token on a 30B Q4_K; an IQ3 with its KV cache in VRAM lost 0.6 ms). "off" keeps the built order.
   const char* decode_order_spec() const {
     if (const char* e = std::getenv("STRATA_HRX_DECODE_ORDER"); e && *e) return std::strcmp(e, "off") == 0 ? nullptr : e;
-    return kv_layers_gtt > kv_layers_vram ? "K V Q | qkn | attn gate" : nullptr;
+    return kv_layers_gtt > 0 ? "K V Q | qkn | attn gate" : nullptr;
   }
   template <class WriteSet>
   int apply_decode_order(std::vector<DispatchItem>& items, const char* spec, WriteSet&& get_ws) {
@@ -4095,6 +4156,17 @@ struct DenseTransformerEngine {
       hrx_hal_buffer_t* y = it.bufs.back();
       return y == b_q ? 0 : y == b_k ? 1 : y == b_v ? 2 : (b_attn_gate && y == b_attn_gate) ? 4 : -1;
     };
+    // By default only layers whose KV cache is read over PCIe, and not with an IQ gate: that one is limited by the ALUs and
+    // slows down next to the attention.
+    const char* forced = std::getenv("STRATA_HRX_DECODE_ORDER");
+    auto wanted = [&](const DispatchItem& attn, const DispatchItem& gate) {
+      if (forced && *forced) return true;
+      if (kernel_sym[gate.kernel].find("_iq") != std::string::npos) return false;
+      for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+        if (layer_kv_loc[l] == LOC_GTT && std::find(attn.bufs.begin(), attn.bufs.end(), layers[l].kcache) != attn.bufs.end()) return true;
+      }
+      return false;
+    };
     auto conflict = [&](const DispatchItem& a, const DispatchItem& b) {
       for (auto* w : get_ws(a)) if (std::find(b.bufs.begin(), b.bufs.end(), w) != b.bufs.end()) return true;
       for (auto* w : get_ws(b)) if (std::find(a.bufs.begin(), a.bufs.end(), w) != a.bufs.end()) return true;
@@ -4115,7 +4187,7 @@ struct DenseTransformerEngine {
           ok = x < y || !conflict(items[i + x], items[i + y]);
         }
       }
-      if (!ok) continue;
+      if (!ok || !wanted(items[i + at[5]], items[i + at[4]])) continue;
       std::vector<DispatchItem> seg;
       for (const auto& w : want) {
         seg.push_back(items[i + at[w.first]]);
@@ -4473,6 +4545,7 @@ struct DenseTransformerEngine {
       writes[n_writes++] = {b_ple_tok, io_ple.data(), io_ple.size() * sizeof(float)};
     }
     io_pos = pos;
+    kv_written = std::max(kv_written, pos + 1);
     writes[n_writes++] = {b_pos, &io_pos, sizeof(io_pos)};
     io_topk_k = top_k;
     io_submit_failed = hrx_hal_cmdbuf_submit_io(rt, full_topk_cmd, writes, n_writes,
@@ -4521,6 +4594,7 @@ struct DenseTransformerEngine {
       writes[n_writes++] = {b_ple_tok, io_ple.data(), io_ple.size() * sizeof(float)};
     }
     io_pos = pos;
+    kv_written = std::max(kv_written, pos + 1);
     writes[n_writes++] = {b_pos, &io_pos, sizeof(io_pos)};
     io_submit_failed = hrx_hal_cmdbuf_submit_io(rt, full_cmd, writes, n_writes, b_out_id, &io_out_id, sizeof(io_out_id),
                                                 io_err, sizeof(io_err)) != 0;
@@ -4556,6 +4630,7 @@ struct DenseTransformerEngine {
   }
 
   int32_t forward_token(int32_t tok, int32_t pos, double* out_gpu_us = nullptr) {
+    kv_written = std::max(kv_written, pos + 1);
     if (forward_token_begin(tok, pos)) return forward_token_finish(out_gpu_us);
     char err[512] = {};
     std::vector<float> emb;
@@ -4634,6 +4709,7 @@ struct DenseTransformerEngine {
   }
 
   int32_t forward_embedding(const float* emb, int32_t pos, double* out_gpu_us = nullptr) {
+    kv_written = std::max(kv_written, pos + 1);
     char err[512] = {};
     if (hrx_hal_buffer_upload(rt, b_x, emb, (size_t)cfg.n_embd * sizeof(float), err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DT] forward_embedding upload b_x: %s\n", err);
@@ -4843,11 +4919,11 @@ struct DenseTransformerEngine {
     uint32_t l_nkv = cfg.layer_n_head_kv((int)l);
     uint32_t l_hd = cfg.layer_head_dim((int)l);
     bool split_ok = (s.fa_kv_split > 1 && s.fa_part_o && s.fa_part_ml && s.max_m <= 32 &&
-                     (kv_type == KV_F16 || kv_type == KV_Q8_0));
+                     (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0));
     if (s.tree_info) {
       std::string tc = base_tree_cfg(s.max_m, split_ok ? s.fa_kv_split : 1, 0, l_nkv, l_hd);
       if (split_ok) {
-        const char* sp_sym = (kv_type == KV_F16) ? "dt_tree_attn_gqa_f16_f16kv_split"
+        const char* sp_sym = (layer_kv_type(l) == KV_F16) ? "dt_tree_attn_gqa_f16_f16kv_split"
                                                  : "dt_tree_attn_gqa_f16_q8kv_split";
         push_gz(list, get_kernel("dflash_tree_gfx12.loom", tc, sp_sym),
                 {s.q, lw.kcache, lw.vcache, s.fa_part_o, s.fa_part_ml, pa, s.meta, s.tree_info}, (uint32_t)s.fa_kv_split);
@@ -4855,8 +4931,8 @@ struct DenseTransformerEngine {
              {s.fa_part_o, s.fa_part_ml, s.qdim_f16, s.meta});
         return;
       }
-      const char* fa_sym = (kv_type == KV_F16) ? "dt_tree_attn_gqa_f16_f16kv"
-                         : (kv_type == KV_Q8_0) ? "dt_tree_attn_gqa_f16_q8kv"
+      const char* fa_sym = (layer_kv_type(l) == KV_F16) ? "dt_tree_attn_gqa_f16_f16kv"
+                         : (layer_kv_type(l) == KV_Q8_0) ? "dt_tree_attn_gqa_f16_q8kv"
                          : "dt_tree_attn_gqa_f16_f32kv_ring";
       push(list, get_kernel("dflash_tree_gfx12.loom", tc, fa_sym),
            {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta, s.tree_info});
@@ -4870,7 +4946,7 @@ struct DenseTransformerEngine {
        << "config.def @wa.max_m = " << s.max_m << " : index\n";
     if (split_ok) {
       ac << "config.def @wa.kv_split = " << s.fa_kv_split << " : index\n";
-      const char* sp_sym = (kv_type == KV_F16) ? "wmma_fa2_gqa_causal_f16_f16kv_split"
+      const char* sp_sym = (layer_kv_type(l) == KV_F16) ? "wmma_fa2_gqa_causal_f16_f16kv_split"
                                                : "wmma_fa2_gqa_causal_f16_q8kv_split";
       push_gz(list, get_kernel("prefill_wmma_attn_gfx12.loom", ac.str(), sp_sym),
               {s.q, lw.kcache, lw.vcache, s.fa_part_o, s.fa_part_ml, pa, s.meta}, (uint32_t)s.fa_kv_split);
@@ -4878,8 +4954,8 @@ struct DenseTransformerEngine {
            {s.fa_part_o, s.fa_part_ml, s.qdim_f16, s.meta});
       return;
     }
-    const char* fa_sym = (kv_type == KV_F16) ? "wmma_fa2_gqa_causal_f16_f16kv"
-                       : (kv_type == KV_Q8_0) ? "wmma_fa2_gqa_causal_f16_q8kv"
+    const char* fa_sym = (layer_kv_type(l) == KV_F16) ? "wmma_fa2_gqa_causal_f16_f16kv"
+                       : (layer_kv_type(l) == KV_Q8_0) ? "wmma_fa2_gqa_causal_f16_q8kv"
                        : "wmma_fa2_gqa_causal_f16_f32kv_ring";
     push(list, get_kernel("prefill_wmma_attn_gfx12.loom", ac.str(), fa_sym),
          {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
@@ -5693,9 +5769,9 @@ struct DenseTransformerEngine {
     const auto& tu = tmeta.at(fu_nm);
     const auto& td = tmeta.at(fd_nm);
     bool wmma_layer = (!s.force_dp4a) && is_wmma_pf_layer(l);
-    const char* pf_kv_wr_sym = (kv_type == KV_F16) ? "pd_qknorm_rope_kv_write_batch_f16"
-                             : (kv_type == KV_Q8_0) ? "pd_qknorm_rope_kv_write_batch_q8_0"
-                             : (kv_type == KV_Q4_0) ? "pd_qknorm_rope_kv_write_batch_q4_0"
+    const char* pf_kv_wr_sym = (layer_kv_type(l) == KV_F16) ? "pd_qknorm_rope_kv_write_batch_f16"
+                             : (layer_kv_type(l) == KV_Q8_0) ? "pd_qknorm_rope_kv_write_batch_q8_0"
+                             : (layer_kv_type(l) == KV_Q4_0) ? "pd_qknorm_rope_kv_write_batch_q4_0"
                              : "pd_qknorm_rope_kv_write_batch_f32_ring";
     auto* k_qknorm_rope = get_kernel("prefill_dense_ops.loom", pc, pf_kv_wr_sym);
     auto emit_pf_vnorm = [&]() {
@@ -5756,8 +5832,8 @@ struct DenseTransformerEngine {
       hrx_hal_buffer_t* kc_wr = (lw.kv_donor >= 0) ? b_kv_discard : lw.kcache;
       hrx_hal_buffer_t* vc_wr = (lw.kv_donor >= 0) ? b_kv_discard : lw.vcache;
       if (s.tree_info) {
-        const char* tr_wr_sym = (kv_type == KV_F16) ? "dt_tree_qknorm_rope_kv_write_f16"
-                              : (kv_type == KV_Q8_0) ? "dt_tree_qknorm_rope_kv_write_q8_0"
+        const char* tr_wr_sym = (layer_kv_type(l) == KV_F16) ? "dt_tree_qknorm_rope_kv_write_f16"
+                              : (layer_kv_type(l) == KV_Q8_0) ? "dt_tree_qknorm_rope_kv_write_q8_0"
                               : "dt_tree_qknorm_rope_kv_write_f32_ring";
         push(list, get_kernel("dflash_tree_gfx12.loom", base_tree_cfg(s.max_m, 1, 0, l_nkv, l_hd), tr_wr_sym),
              {s.q, s.k, s.v, qn, kn, cs_buf, kc_wr, vc_wr, layer_qk_flags5[l], s.meta, s.tree_info});
@@ -5906,7 +5982,7 @@ struct DenseTransformerEngine {
               push(list, get_kernel("prefill_dense_dp4a.loom", qc.str(), "pf_quantize_f32_to_q8_1_batch"),
                    {s.attn_out, s.q8_qdim, s.meta});
             }
-          } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && kv_type != KV_Q4_0) {
+          } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0) {
             emit_wmma_fa2_attn(list, s, l, pa);
             if (wgate) {
               push(list, get_kernel("prefill_dense_ops.loom", pc, "pd_apply_attn_gate_f16_to_q8_1_batch"),
@@ -5916,9 +5992,9 @@ struct DenseTransformerEngine {
                    {s.qdim_f16, s.q8_qdim, s.meta});
             }
           } else {
-            const char* gqa_f32_sym = (kv_type == KV_F16) ? "pd_gqa_prefill_causal_f32_f16kv"
-                                  : (kv_type == KV_Q8_0) ? "pd_gqa_prefill_causal_f32_q8kv"
-                                  : (kv_type == KV_Q4_0) ? "pd_gqa_prefill_causal_f32_q4kv"
+            const char* gqa_f32_sym = (layer_kv_type(l) == KV_F16) ? "pd_gqa_prefill_causal_f32_f16kv"
+                                  : (layer_kv_type(l) == KV_Q8_0) ? "pd_gqa_prefill_causal_f32_q8kv"
+                                  : (layer_kv_type(l) == KV_Q4_0) ? "pd_gqa_prefill_causal_f32_q4kv"
                                   : "pd_gqa_prefill_causal_f32_f32kv_ring";
             push(list, get_kernel("prefill_dense_ops.loom", pc, gqa_f32_sym),
                  {s.q, lw.kcache, lw.vcache, s.attn_out, pa, s.meta});
@@ -5944,12 +6020,12 @@ struct DenseTransformerEngine {
                << "config.def @wd.wg = 256 : index\n";
             push(list, get_kernel("prefill_wmma_dense_gfx12.loom", wc.str(), "wmma_f32_to_f16_batch"),
                  {s.attn_out, s.qdim_f16, s.meta});
-          } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && kv_type != KV_Q4_0) {
+          } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0) {
             emit_wmma_fa2_attn(list, s, l, pa);
           } else {
-            const char* gqa_f16_sym = (kv_type == KV_F16) ? "pd_gqa_prefill_causal_f16_f16kv"
-                                    : (kv_type == KV_Q8_0) ? "pd_gqa_prefill_causal_f16_q8kv"
-                                    : (kv_type == KV_Q4_0) ? "pd_gqa_prefill_causal_f16_q4kv"
+            const char* gqa_f16_sym = (layer_kv_type(l) == KV_F16) ? "pd_gqa_prefill_causal_f16_f16kv"
+                                    : (layer_kv_type(l) == KV_Q8_0) ? "pd_gqa_prefill_causal_f16_q8kv"
+                                    : (layer_kv_type(l) == KV_Q4_0) ? "pd_gqa_prefill_causal_f16_q4kv"
                                     : "pd_gqa_prefill_causal_f16_f32kv_ring";
             push(list, get_kernel("prefill_dense_ops.loom", pc, gqa_f16_sym),
                  {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
@@ -6091,12 +6167,12 @@ struct DenseTransformerEngine {
            << "config.def @wd.wg = 256 : index\n";
         push(list, get_kernel("prefill_wmma_dense_gfx12.loom", wc.str(), "wmma_f32_to_f16_batch"),
              {s.attn_out, s.qdim_f16, s.meta});
-      } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && kv_type != KV_Q4_0) {
+      } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0) {
         emit_wmma_fa2_attn(list, s, l, pa);
       } else {
-        const char* gqa_f16_sym = (kv_type == KV_F16) ? "pd_gqa_prefill_causal_f16_f16kv"
-                                : (kv_type == KV_Q8_0) ? "pd_gqa_prefill_causal_f16_q8kv"
-                                : (kv_type == KV_Q4_0) ? "pd_gqa_prefill_causal_f16_q4kv"
+        const char* gqa_f16_sym = (layer_kv_type(l) == KV_F16) ? "pd_gqa_prefill_causal_f16_f16kv"
+                                : (layer_kv_type(l) == KV_Q8_0) ? "pd_gqa_prefill_causal_f16_q8kv"
+                                : (layer_kv_type(l) == KV_Q4_0) ? "pd_gqa_prefill_causal_f16_q4kv"
                                 : "pd_gqa_prefill_causal_f16_f32kv_ring";
         push(list, get_kernel("prefill_dense_ops.loom", pc, gqa_f16_sym),
              {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
@@ -6267,10 +6343,10 @@ struct DenseTransformerEngine {
         push(list, get_kernel("prefill_dense_dp4a.loom", qc.str(), "pf_quantize_f32_to_q8_1_batch"),
              {s.attn_out, s.q8_qdim, s.meta});
       }
-    } else if (kv_type == KV_F16 || kv_type == KV_Q8_0 || kv_type == KV_Q4_0 || use_g16 || layer_kv_cap[l] < cfg.max_seq) {
-      const char* gqa_f32_sym = (kv_type == KV_F16) ? "pd_gqa_prefill_causal_f32_f16kv"
-                            : (kv_type == KV_Q8_0) ? "pd_gqa_prefill_causal_f32_q8kv"
-                            : (kv_type == KV_Q4_0) ? "pd_gqa_prefill_causal_f32_q4kv"
+    } else if (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0 || layer_kv_type(l) == KV_Q4_0 || use_g16 || layer_kv_cap[l] < cfg.max_seq) {
+      const char* gqa_f32_sym = (layer_kv_type(l) == KV_F16) ? "pd_gqa_prefill_causal_f32_f16kv"
+                            : (layer_kv_type(l) == KV_Q8_0) ? "pd_gqa_prefill_causal_f32_q8kv"
+                            : (layer_kv_type(l) == KV_Q4_0) ? "pd_gqa_prefill_causal_f32_q4kv"
                             : "pd_gqa_prefill_causal_f32_f32kv_ring";
       push(list, get_kernel("prefill_dense_ops.loom", pc, gqa_f32_sym),
            {s.q, lw.kcache, lw.vcache, s.attn_out, pa, s.meta});
@@ -7157,6 +7233,7 @@ struct DenseTransformerEngine {
                          double* out_gpu_us = nullptr, FILE* log_fp = nullptr,
                          const std::function<void(hrx_hal_buffer_t*, int, int32_t)>& on_df_chunk = nullptr) {
     if (count == 0) return 0;
+    kv_written = std::max(kv_written, start_pos + (int32_t)count);
     if ((count < 2 || prefill_chunk <= 1) && !on_df_chunk) {
       double gu_sum = 0.0;
       int32_t next_tok = 0;
@@ -7307,6 +7384,7 @@ struct DenseTransformerEngine {
   int32_t prefill_embeddings(const float* embeds, size_t count, int32_t start_pos,
                              double* out_gpu_us = nullptr, FILE* log_fp = nullptr) {
     if (count == 0) return 0;
+    kv_written = std::max(kv_written, start_pos + (int32_t)count);
     if (count < 2 || prefill_chunk <= 1) {
       double gu_sum = 0.0;
       int32_t next_tok = 0;
