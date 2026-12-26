@@ -3,6 +3,19 @@
 All notable changes to Strata HRX-Loom are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - Unreleased
+
+### Added
+- `rope_freqs.weight` (Llama 3.1+) frequency divisor loading and application without LongRoPE `mscale` inflation (offline unit test added).
+- Wave32 `f16` / `q8_0` / `q4_0` KV decode attention kernels (`@dt_gqa_attn_{f16,q8,q4}kv{,_split}`) extended from 8 to 16 slots/lane to support `head_dim=512` (Gemma 4; compile-verified on `gfx1201`).
+- QSA Wave32 WMMA FlashAttention-2 prefill kernels for `f16` and `q8_0` KV (`@wmma_fa2_qsa_causal_f16_f16kv` branchless direct helpers and `@wmma_fa2_qsa_causal_f16_q8kv`).
+
+### Changed
+- Unknown CLI arguments and missing flag values now emit `[WARN]` messages to `stderr`; `--help` documents `--iq-repack`, `--prefix-slots`, `--prefix-cache-dir`, and `--debug-layers`.
+
+### Fixed
+- `compile_pf_minbar` now matches `wmma_fa2_qsa_causal_f16*` by prefix so `BARRIER_MODE=2` tracks the output buffer hazard properly for `f16` / `q8_0` KV QSA WMMA prefill. On RX 9070 XT (`Qwen4-35B-A3B-UD-IQ2_XS`, `--mtp 0`, `pp2048`), `f16` KV improved from `1,979.26` / `2,215.49 tok/s` to `3,506.51` / `4,228.63 tok/s` (E2E **+77.2%**, GPU **1.91×**) with exact `f32` logit parity.
+
 ## [0.3.0] - 2026-12-26
 
 Changes since 0.1.0 (0.2.0 has no entry of its own here).
