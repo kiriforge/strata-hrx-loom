@@ -26,6 +26,26 @@ Unless a table says Linux, the numbers below were measured on Windows with AMD R
 
 > **Metrics**: **`E2E`** (End-to-End) = full throughput including host/tokenization overhead, **`GPU-only`** = GPU execution time only, **`ppN`** = N-token prompt prefill, **`tgN`** = N-token generation (decode).
 
+### `v0.3.0` Linux A/B Benchmark vs `llama.cpp b13714` (Vulkan/RADV)
+
+- **Environment**: Ubuntu 24.04.5 LTS (Kernel `7.0.0-56-generic`), AMD Ryzen 7 9700X, Radeon RX 9070 XT (`gfx1201`, 16,304 MiB), Mesa `25.2.8`, `hrx-loom 0.3.0`
+- **Conditions**: `llama.cpp b13714` (`26d4e0308`) with `-dev Vulkan0 -ngl 999 -ctk f16 -ctv f16 -fa 1 -r 3`; Strata with F16 KV, FA ON, greedy (`--temp 0`), `n=3`. Note: `llama-bench -n 128` uses `n_prompt=0, n_depth=0`, while Strata `tg128` is measured after a 37–40 tok prompt.
+- **Effective bandwidth basis**: Computed from 1-step weight bytes excluding `token_embd` (`Muse-Glimmer-1.5-30B Q4_K_XL`: `14.917 GB` / total `15.673 GB`; `IQ3_XXS`: `12.355 GB` / total `13.111 GB`). Percentages are reported against nominal `640 GB/s` and measured 5s sustained ceiling `633.2 GB/s`.
+
+| Model | Backend / Placement | `pp512` (tok/s) | `pp2048` (tok/s) | `tg128` (tok/s) | Eff. BW (`-token_embd`) |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `Muse-Glimmer-1.5-30B-UD-Q4_K_XL` | Strata (`52/52` VRAM, `14.041 GiB`) | `1,335.03` (+41.8%) | `1,288.40` (+38.8%) | `40.08 ± 0.05` (+10.1%) | `597.9 GB/s` (93.4% / 94.4%) |
+| `Muse-Glimmer-1.5-30B-UD-Q4_K_XL` | `llama.cpp b13714` (Vulkan) | `941.26 ± 2.55` | `928.55 ± 1.56` | `36.41 ± 0.01` | `543.1 GB/s` (84.9%) |
+| `Muse-Glimmer-1.5-30B-UD-IQ3_XXS` | Strata (`52/52` VRAM, `11.655 GiB`) | `1,345.04` (+42.6%) | `1,299.80` (+40.1%) | `45.47 ± 0.03` (+10.3%) | `561.8 GB/s` (87.8% / 88.7%) |
+| `Muse-Glimmer-1.5-30B-UD-IQ3_XXS` | `llama.cpp b13714` (Vulkan) | `942.97 ± 1.56` | `927.69 ± 0.71` | `41.24 ± 0.01` | `509.5 GB/s` (79.6%) |
+| `Qwen4-35B-A3B-UD-IQ2_XS` (`12.95+11.52 GB`) | Strata `--mtp 0` (`40/40` VRAM, `11.452 GiB`) | `3,246.66` (+17.6%) | `2,130.10` (-27.7%) | `142.56 ± 1.60` E2E (+21.9%) | — |
+| `Qwen4-35B-A3B-UD-IQ2_XS` (`12.95+11.52 GB`) | Strata `--mtp 3` (`41/41` VRAM, `11.911 GiB`, accept `45.1%`, `2.37 tok/step`) | `3,089.02` (+11.9%) | `2,092.29` (-29.0%) | `180.30 ± 12.03` avg / `185.55` med (+54.2% / 1.54×, med 1.59×) | — |
+| `Qwen4-35B-A3B-UD-IQ2_XS` (`12.95+11.52 GB`) | `llama.cpp b13714` (Vulkan) | `2,759.94 ± 39.73` | `2,946.92 ± 9.70` | `116.93 ± 0.14` | — |
+| `Qwen2.5-VL-7B-Instruct-Q4_K_M` (`+mmproj-F16`) | Strata (`28/28` VRAM, `4.292 GiB`) | `4,221.39` (+71.3%) | `3,976.75` (+18.3%) | `118.79 ± 0.17` (+3.1%) | — |
+| `Qwen2.5-VL-7B-Instruct-Q4_K_M` (`+mmproj-F16`) | `llama.cpp b13714` (Vulkan) | `2,464.40 ± 559.79` | `3,362.14 ± 4.39` | `115.23 ± 4.09` | — |
+| `Phi-4-mini-instruct-Q4_K_M` | Strata (`32/32` VRAM, `2.816 GiB`) | `7,533.94` (+8.1%) | `6,957.43` (+6.9%) | `189.98` (+1.8%) | — |
+| `Phi-4-mini-instruct-Q4_K_M` | `llama.cpp b13714` (Vulkan) | `6,970.20 ± 107.70` | `6,507.57 ± 4.41` | `186.54 ± 0.94` | — |
+
 ### `v0.3.0` Muse Glimmer 1.5 30B on Linux (plain decode, no speculation)
 
 `--max-seq 4096`, `--dp4a-ultra`, F16 KV cache, prefill `chunk=512`, all weights and the KV cache in VRAM, 128 generated tokens, median of 5 runs.
@@ -111,7 +131,7 @@ If other programs use so much VRAM that the KV cache has to move to system memor
 - **`qwen4exp`**: Qwen4-35B-A3B family (40 layers, or 41 with `blk.40` MTP, `n_embd=2048`), PLE/Engram tables, HyperConnections, GDN + QSA hybrid attention.
 - **`muse-glimmer`**: Meta Muse Glimmer 1.5 30B (Gated-GQA, SWA×3+NoPE period with Normal RoPE, `post_norm_eps=1e-8`, unweighted Embedding RMSNorm `1e-5`, `logit_scale` + `softcap=20`, `inkling2` GPT-4o-style pre-tokenizer, `eot`/`eos` stop).
 - **Generic Dense Transformers** ([`dense_transformer.hpp`](dense_transformer.hpp)): `gemma3`, `gemma2`, `gemma`, `llama`, `qwen2`, `qwen3`, `mistral` (SentencePiece/BPE auto-switch, Tied Embedding, SWA+Global 5:1 with Linear RoPE scaling, QK-Norm, Post-Attn/FFN Norm, GeGLU/SwiGLU, QKV Bias, Logit Softcap).
-- **Added in `v0.3.0`**: `mistral3`, `granite`, `phi3`, `olmo2`, `gemma4`, `gpt-oss`, `qwen3moe`. These are verified with small synthetic GGUF files (`vocab=256`, `head_dim=64`) against a Python reference ([`tools/verify_synth_gguf.py`](tools/verify_synth_gguf.py)), **not with real model weights**.
+- **Added in `v0.3.0`**: `mistral3`, `granite`, `phi3`, `olmo2`, `gemma4`, `gpt-oss`, `qwen3moe`, and `qwen2vl` (plus split-shard `00001-of-NNNNN.gguf` → `00002-of-NNNNN.gguf` auto-discovery for `--ngram auto`). Real GGUF weights verified for `Qwen2.5-VL-7B-Instruct-Q4_K_M` (`qwen2vl` + `mmproj-F16`) and `Phi-4-mini-instruct-Q4_K_M` (`phi3`); the remaining architectures are verified with small synthetic GGUF files (`vocab=256`, `head_dim=64`) against a Python reference ([`tools/verify_synth_gguf.py`](tools/verify_synth_gguf.py)), **not with real model weights**.
 
 ### GGUF Quantization Matrix
 | Category | Supported Types |
@@ -128,6 +148,20 @@ If other programs use so much VRAM that the KV cache has to move to system memor
 1. **No hardcoded target constants or machine paths**: Shapes, tiles, and workgroup sizes live in `.loom` `config.def` blocks, and wave width uses `target.subgroup.size`. All build/runtime paths are resolved via environment variables or relative to the executable/script.
 2. **Strict separation of generic and architecture-specific layers**: Runtime code ([`speculative_gate.hpp`](speculative_gate.hpp), [`hrx_hal_runtime.c`](hrx_hal_runtime.c), [`dense_transformer.hpp`](dense_transformer.hpp)) and 17 generic `.loom` modules target Wave32 (`gfx1201`, `gfx11-generic`) and Wave64 (`gfx942`). RDNA4 Wave32 WMMA kernels are isolated in 3 `*_gfx12.loom` files (`prefill_wmma_dense_gfx12.loom`, `prefill_wmma_moe_gfx12.loom`, `prefill_wmma_attn_gfx12.loom`) with automatic fallback to generic DP4A on non-`gfx12` targets (`54/54 PASS, skipped 6 arch-specific`).
 3. **Non-destructive coexistence**: Every optimization and decode/prefill/offload mode is toggled via CLI flags or `STRATA_HRX_*` environment variables.
+
+---
+
+## Linux x64 Portable Release Quickstart (14 MB)
+
+No full ROCm installation is required (Linux `x86_64`, `glibc >= 2.39` / Ubuntu 24.04+, standard kernel `amdgpu`/`KFD` driver only; standard Python 3 only when running the HTTP server).
+
+```bash
+tar xzf strata-hrx-loom-v0.3.0-linux-x64.tar.gz
+cd strata-hrx-loom-v0.3.0-linux-x64
+./strata --model /path/to/model.gguf --prompt "Hello" --max-tokens 128
+```
+
+No `LD_LIBRARY_PATH` or `STRATA_HRX_LOOM_BIN_DIR` environment variables are required.
 
 ---
 
@@ -258,7 +292,12 @@ python verify_gate.py --compile-only
 python verify_gate.py --manifest models.json --max-seq 4096 --mtp 3 --draft-vocab 65536 --out-md results/gate.md
 ```
 
-`tests/test_offline_core.cpp` validates `SpeculativeGate` truncation, `SuffixDrafter`, JSON unescaping, `SentencePieceTokenizer`, 12-type row decoding, and prefill chunk policies (run automatically in [CI](.github/workflows/ci.yml)).
+`tests/test_offline_core.cpp` validates `SpeculativeGate` truncation, `SuffixDrafter`, JSON unescaping, `SentencePieceTokenizer`, 12-type row decoding, prefill chunk policies, `qwen2vl` routing, and split-shard `00002-of-NNNNN.gguf` auto-detection (run automatically in [CI](.github/workflows/ci.yml)).
+
+Latest `v0.3.0` verification results (RX 9070 XT `gfx1201`):
+- Offline unit tests (`tests/test_offline_core.cpp`): **53/53 PASS**
+- GPU synthetic regression (`tools/verify_synth_gguf.py`): **40/40 PASS**
+- Real GGUF VLM smoke (`Qwen2.5-VL-7B-Instruct-Q4_K_M` + `mmproj-F16`): CLI (`0 B` VRAM retained after ViT encode) and OpenAI-compatible HTTP server (`tools/strata_vlm_server.py` `/v1/chat/completions`, HTTP `200`) passed.
 
 ---
 
@@ -266,7 +305,9 @@ python verify_gate.py --manifest models.json --max-seq 4096 --mtp 3 --draft-voca
 - **Non-linear RoPE scaling**: `rope.scaling.type == "llama3"` and the `rope_freqs.weight` tensor of Llama 3.1+ GGUF files are not implemented. The model still runs with unscaled RoPE and prints a warning; output can degrade on long contexts (Gemma 3 `linear` scaling is fully supported).
 - **Qwen4 automatic `T=1` fallbacks**: Models where `blk.40.nextn.eh_proj.weight` is not `Q4_K` (e.g., `UD-IQ4_XS` with `Q5_K`) or `blk.0..39.hc_*_down_inject.weight` is not `Q8_0` (e.g., `Uncensored-ja-IQ3_XXS`) automatically fall back to `T=1` decode for safety.
 - **Prefix Cache branching**: Persistent multi-slot LRU (`--prefix-slots N`, `--prefix-cache-dir`) supports Longest Common Prefix (LCP) partial restore across RAM and `.hrxkv` disk snapshots on Dense models. Once a sliding-window layer has wrapped, a prefix can only be reused while the window before it is still in the cache; otherwise the prompt is processed from the start.
-- **Platform verification**: CMake supports Linux and Windows. GPU benchmarks ran on an RX 9070 XT (`gfx1201`) only: on Windows, except for the table marked Linux.
+- **Platform verification**: CMake supports Linux and Windows. Real-hardware verification is primarily on RX 9070 XT (`gfx1201`, 16 GB). Strix Halo (`gfx1151`) and other targets are untested on real hardware (community testing welcome).
+- **`Qwen4-35B-A3B` `pp2048` prefill**: Currently ~27.7% slower than `llama.cpp` Vulkan on `pp2048` (`2,130.10` vs `2,946.92 tok/s` with `--mtp 0`); targeted for optimization in `v0.3.1+`.
+- **Linux portable binary requirement**: Requires `glibc >= 2.39` (Ubuntu 24.04+).
 - **Real Gemma 4 models**: the Gemma 4 path is only verified with a small synthetic GGUF. Real models use `head_dim=512`, which the F16 and 8-bit KV cache kernels do not support on RDNA4: start them with `--kv-type f32` (not tested on real weights).
 - **Chat templates of the `v0.3.0` architectures**: the template is selected automatically from the model, which has not been checked with real weights.
 - **Unknown command-line flags are ignored** without an error; check the spelling if an option seems to have no effect.

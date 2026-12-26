@@ -23,6 +23,26 @@
 
 > **表記の補足**: **`E2E`**（End-to-End）= トークナイズ・ホスト側オーバーヘッドを含む全体処理速度、**`GPU-only`** = GPU 実行時間のみの速度、**`ppN`** = N トークン入力のプレフィル速度、**`tgN`** = N トークン生成（デコード）速度。
 
+### `v0.3.0` Linux 同一マシン A/B ベンチマーク（vs `llama.cpp b13714` Vulkan/RADV）
+
+- **環境**: Ubuntu 24.04.5 LTS（Kernel `7.0.0-56-generic`）、AMD Ryzen 7 9700X、Radeon RX 9070 XT（`gfx1201`, 16,304 MiB）、Mesa `25.2.8`、`hrx-loom 0.3.0`
+- **条件**: `llama.cpp b13714`（`26d4e0308`）`-dev Vulkan0 -ngl 999 -ctk f16 -ctv f16 -fa 1 -r 3` / Strata F16 KV, FA ON, greedy（`--temp 0`）, `n=3`（注記: `llama-bench -n 128` は `n_prompt=0, n_depth=0`、Strata `tg128` は 37–40 tok プロンプト後に計測）
+- **実効帯域の算出基準**: `token_embd` を除いた 1 step 実読込重みサイズ基準（`Muse-Glimmer-1.5-30B Q4_K_XL`: `14.917 GB` / total `15.673 GB`、`IQ3_XXS`: `12.355 GB` / total `13.111 GB`）。公称 `640 GB/s` および 5 秒連続実測上限 `633.2 GB/s` に対する割合を併記。
+
+| モデル | バックエンド / 配置 | `pp512` (tok/s) | `pp2048` (tok/s) | `tg128` (tok/s) | 実効帯域 (`-token_embd`) |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `Muse-Glimmer-1.5-30B-UD-Q4_K_XL` | Strata（`52/52` VRAM, `14.041 GiB`） | `1,335.03` (+41.8%) | `1,288.40` (+38.8%) | `40.08 ± 0.05` (+10.1%) | `597.9 GB/s` (93.4% / 94.4%) |
+| `Muse-Glimmer-1.5-30B-UD-Q4_K_XL` | `llama.cpp b13714` (Vulkan) | `941.26 ± 2.55` | `928.55 ± 1.56` | `36.41 ± 0.01` | `543.1 GB/s` (84.9%) |
+| `Muse-Glimmer-1.5-30B-UD-IQ3_XXS` | Strata（`52/52` VRAM, `11.655 GiB`） | `1,345.04` (+42.6%) | `1,299.80` (+40.1%) | `45.47 ± 0.03` (+10.3%) | `561.8 GB/s` (87.8% / 88.7%) |
+| `Muse-Glimmer-1.5-30B-UD-IQ3_XXS` | `llama.cpp b13714` (Vulkan) | `942.97 ± 1.56` | `927.69 ± 0.71` | `41.24 ± 0.01` | `509.5 GB/s` (79.6%) |
+| `Qwen4-35B-A3B-UD-IQ2_XS` (`12.95+11.52 GB`) | Strata `--mtp 0`（`40/40` VRAM, `11.452 GiB`） | `3,246.66` (+17.6%) | `2,130.10` (-27.7%) | `142.56 ± 1.60` E2E (+21.9%) | — |
+| `Qwen4-35B-A3B-UD-IQ2_XS` (`12.95+11.52 GB`) | Strata `--mtp 3`（`41/41` VRAM, `11.911 GiB`, accept `45.1%`, `2.37 tok/step`） | `3,089.02` (+11.9%) | `2,092.29` (-29.0%) | `180.30 ± 12.03` avg / `185.55` med (+54.2% / 1.54×, med 1.59×) | — |
+| `Qwen4-35B-A3B-UD-IQ2_XS` (`12.95+11.52 GB`) | `llama.cpp b13714` (Vulkan) | `2,759.94 ± 39.73` | `2,946.92 ± 9.70` | `116.93 ± 0.14` | — |
+| `Qwen2.5-VL-7B-Instruct-Q4_K_M` (`+mmproj-F16`) | Strata（`28/28` VRAM, `4.292 GiB`） | `4,221.39` (+71.3%) | `3,976.75` (+18.3%) | `118.79 ± 0.17` (+3.1%) | — |
+| `Qwen2.5-VL-7B-Instruct-Q4_K_M` (`+mmproj-F16`) | `llama.cpp b13714` (Vulkan) | `2,464.40 ± 559.79` | `3,362.14 ± 4.39` | `115.23 ± 4.09` | — |
+| `Phi-4-mini-instruct-Q4_K_M` | Strata（`32/32` VRAM, `2.816 GiB`） | `7,533.94` (+8.1%) | `6,957.43` (+6.9%) | `189.98` (+1.8%) | — |
+| `Phi-4-mini-instruct-Q4_K_M` | `llama.cpp b13714` (Vulkan) | `6,970.20 ± 107.70` | `6,507.57 ± 4.41` | `186.54 ± 0.94` | — |
+
 ### `v0.3.0` Muse Glimmer 1.5 30B（Linux、投機なしの純デコード）
 
 `--max-seq 4096`、`--dp4a-ultra`、F16 KV、prefill `chunk=512`、重みと KV はすべて VRAM、128 トークン生成、5 回の中央値。
@@ -93,7 +113,7 @@
 - **`qwen4exp`**: Qwen4-35B-A3B 系（40 層 / `blk.40` MTP 込み 41 層、`n_embd=2048`）、PLE/Engram、HyperConnections、GDN + QSA ハイブリッド Attention。
 - **`muse-glimmer`**: Meta Muse Glimmer 1.5 30B（Gated-GQA、SWA×3+NoPE 周期 + Normal RoPE、`post_norm_eps=1e-8`、無重み Embedding RMSNorm `1e-5`、`logit_scale` + `softcap=20`、`inkling2` GPT-4o 風プリトークナイザ、`eot`/`eos` 停止）。
 - **汎用 Dense Transformer**（[`dense_transformer.hpp`](dense_transformer.hpp)）: `gemma3`, `gemma2`, `gemma`, `llama`, `qwen2`, `qwen3`, `mistral`（SentencePiece / BPE 自動切替、Tied Embedding、SWA+Global 5:1 + Linear RoPE scaling、QK-Norm、Post-Attn/FFN Norm、GeGLU/SwiGLU、QKV Bias、Logit Softcap）。
-- **`v0.3.0` で追加**: `mistral3`, `granite`, `phi3`, `olmo2`, `gemma4`, `gpt-oss`, `qwen3moe`。小さな合成 GGUF（`vocab=256`, `head_dim=64`）を Python の参照実装と比べて検証したもので（[`tools/verify_synth_gguf.py`](tools/verify_synth_gguf.py)）、**実物のモデルの重みでは未検証**です。
+- **`v0.3.0` で追加**: `mistral3`, `granite`, `phi3`, `olmo2`, `gemma4`, `gpt-oss`, `qwen3moe`, `qwen2vl`（および `--ngram auto` の 2 分割シャード `00001-of-NNNNN.gguf` → `00002-of-NNNNN.gguf` 自動検出）。`Qwen2.5-VL-7B-Instruct-Q4_K_M`（`qwen2vl` + `mmproj-F16`）および `Phi-4-mini-instruct-Q4_K_M`（`phi3`）は実 GGUF で動作確認済み。その他の追加アーキテクチャは小さな合成 GGUF（`vocab=256`, `head_dim=64`）で Python 参照実装と比較検証しており（[`tools/verify_synth_gguf.py`](tools/verify_synth_gguf.py)）、**実物のモデルの重みでは未検証**です。
 
 ### 量子化マトリクス
 | 区分 | 対応形式 |
@@ -110,6 +130,20 @@
 1. **ターゲット固有定数・個人パスのハードコード禁止**: 形状・タイル・WG サイズは `.loom` の `config.def` へ外出しし、wave 幅は `target.subgroup.size` を参照します。
 2. **汎用層と固有層の厳密分離**: 汎用ランタイム（[`speculative_gate.hpp`](speculative_gate.hpp), [`hrx_hal_runtime.c`](hrx_hal_runtime.c), [`dense_transformer.hpp`](dense_transformer.hpp)）と汎用 17 `.loom` は Wave32（`gfx1201`, `gfx11-generic`）・Wave64（`gfx942`）両対応。RDNA4 WMMA カーネル 3 本は `*_gfx12.loom` に分離配置し、非 `gfx12` 環境では汎用 DP4A バッチへ自動フォールバックします（`54/54 PASS, skipped 6 arch-specific`）。
 3. **非破壊共存**: すべての最適化・デコード/プレフィル/オフロード方式は CLI フラグまたは `STRATA_HRX_*` 環境変数で切替可能です。
+
+---
+
+## Linux x64 ポータブル配布パッケージ Quickstart（14 MB）
+
+フル ROCm インストール不要です（Linux `x86_64`、`glibc >= 2.39` / Ubuntu 24.04+、標準カーネル `amdgpu`/`KFD` ドライバのみ。HTTP サーバー利用時のみ標準 Python 3 が必要）。
+
+```bash
+tar xzf strata-hrx-loom-v0.3.0-linux-x64.tar.gz
+cd strata-hrx-loom-v0.3.0-linux-x64
+./strata --model /path/to/model.gguf --prompt "Hello" --max-tokens 128
+```
+
+`LD_LIBRARY_PATH` や `STRATA_HRX_LOOM_BIN_DIR` の環境変数設定は不要です。
 
 ---
 
@@ -242,13 +276,20 @@ python verify_gate.py --manifest models.json --max-seq 4096 --mtp 3 --draft-voca
 
 `tests/test_offline_core.cpp` も [CI](.github/workflows/ci.yml) で Linux / Windows 両方で自動実行されます。
 
+最新の `v0.3.0` 検証結果（RX 9070 XT `gfx1201`）:
+- オフライン単体テスト（`tests/test_offline_core.cpp`）: **53/53 PASS**（`qwen2vl` 判定・分割シャード `00002-of-NNNNN` 自動検出を含む）
+- GPU 合成回帰テスト（`tools/verify_synth_gguf.py`）: **40/40 PASS**
+- 実 GGUF VLM スモーク（`Qwen2.5-VL-7B-Instruct-Q4_K_M` + `mmproj-F16`）: CLI（エンコード後 VRAM 残留 `0 B`）および OpenAI 互換 HTTP サーバー（`tools/strata_vlm_server.py` `/v1/chat/completions` HTTP `200`）通過。
+
 ---
 
 ## 既知の制限事項
 - **非線形 RoPE スケーリング**: `rope.scaling.type == "llama3"` と、Llama 3.1 以降の GGUF が持つ `rope_freqs.weight` は未実装です。補正なしの RoPE で動作し、警告を表示します。長い文脈では出力の質が落ちる可能性があります（Gemma 3 の `linear` は完全対応）。
 - **Qwen4 の安全 `T=1` フォールバック**: `blk.40.nextn.eh_proj.weight` が非 `Q4_K` または `blk.0..39.hc_*_down_inject.weight` が非 `Q8_0` のモデルは自動で `T=1` デコードにフォールバックします。
 - **Prefix Cache 分岐巻き戻し**: Dense モデルは共通の先頭部分を再利用します。SWA 層のリングが一周した後は、再開位置の直前の窓が残っている場合だけ再利用し、残っていなければ全文を処理し直します。
-- **検証環境**: GPU 計測は RX 9070 XT（`gfx1201`）のみです。「Linux」と書いた表以外は Windows での計測です。
+- **検証環境**: 実機検証済みは主に RX 9070 XT（`gfx1201`, 16 GB）です。Strix Halo（`gfx1151`）等は未検証です（コミュニティによるテスト報告歓迎）。
+- **`Qwen4-35B-A3B` の `pp2048`**: 現状 `llama.cpp` Vulkan より約 27.7% 遅い結果（`--mtp 0` 時 `2,130.10` vs `2,946.92 tok/s`）であり、`v0.3.1` 以降の改善対象です。
+- **Linux 配布バイナリ要件**: `glibc >= 2.39`（Ubuntu 24.04+）を要求します。
 - **実物の Gemma 4**: Gemma 4 の経路は小さな合成 GGUF だけで検証しています。実物は `head_dim=512` で、RDNA4 の F16 / 8 bit KV カーネルが対応していないため、`--kv-type f32` が必要です（実物の重みでは未検証）。
 - **`v0.3.0` で追加したアーキテクチャのチャットテンプレート**: モデルから自動で選びますが、実物の重みでは確認していません。
 - **未知のコマンドラインフラグ**はエラーにならず無視されます。効果がないときは綴りを確認してください。
