@@ -2824,6 +2824,17 @@ int main() {
     g4_cfg.rope_dim_count = 128;
     assert(g4_cfg.layer_rope_stride(0) == 256);
 
+    // Llama 3.1+ rope_freqs.weight: freq / factor with attn_factor=1.0 (no LongRoPE mscale boost)
+    std::vector<float> l3_fac(64, 1.0f);
+    l3_fac[0] = 1.0f;
+    l3_fac[10] = 8.0f;
+    std::vector<float> cs_l3;
+    DenseConfig::compute_rope_cos_sin(cs_l3, 8, 128, 500000.0f, 32.0f, "llama3", 8192, l3_fac.data(), 128, 64, 1.0f, 131072, true);
+    const double l3_f10 = std::pow(500000.0, -2.0 * 10.0 / 128.0) / 8.0;
+    assert(std::abs((double)cs_l3[(5ULL * 64 + 10) * 2 + 0] - std::cos(5.0 * l3_f10)) < 1e-5);
+    assert(std::abs((double)cs_l3[(5ULL * 64 + 10) * 2 + 1] - std::sin(5.0 * l3_f10)) < 1e-5);
+    assert(std::abs((double)cs_l3[(5ULL * 64 + 0) * 2 + 0] - std::cos(5.0)) < 1e-5);
+
     std::printf("[PASS] test_longrope_yarn_partial_rope_fixes\n");
   }
   {

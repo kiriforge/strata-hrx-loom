@@ -2367,24 +2367,46 @@ struct DenseTransformerEngine {
         }
       }
     }
+    bool rope_freqs_loaded = false;
+    if (rope_factors_ptr == nullptr) {
+      auto it = tmeta.find("rope_freqs.weight");
+      if (it != tmeta.end() && !it->second.dims.empty()) {
+        const uint32_t expected_rot_pairs =
+            (cfg.rope_dim_count > 0 && cfg.rope_dim_count < cfg.head_dim) ? (cfg.rope_dim_count / 2) : (cfg.head_dim / 2);
+        if (it->second.dims[0] == expected_rot_pairs || it->second.dims[0] == cfg.head_dim / 2) {
+          uint32_t n_fac = (uint32_t)it->second.dims[0];
+          std::vector<uint8_t> raw;
+          if (read_tensor_bytes(it->second, raw)) {
+            rope_factors_buf.resize(n_fac);
+            if (decode_quant_row_f32(it->second.type, raw.data(), raw.size(), n_fac, rope_factors_buf.data())) {
+              rope_factors_ptr = rope_factors_buf.data();
+              rope_freqs_loaded = true;
+              if (log_fp) std::fprintf(log_fp, "[DT] Llama 3.1+ rope_freqs.weight active (%u freqs)\n", n_fac);
+            }
+          }
+        }
+        if (!rope_freqs_loaded) {
+          std::fprintf(stderr, "WARN [DT] failed to load rope_freqs.weight (dims[0]=%llu, expected=%u); using unscaled RoPE\n",
+                       (unsigned long long)it->second.dims[0], expected_rot_pairs);
+        }
+      }
+    }
     if (!cfg.rope_scaling_type.empty() && cfg.rope_scaling_type != "linear" && cfg.rope_scaling_type != "none" &&
-        cfg.rope_scaling_type != "yarn" && cfg.rope_scaling_type != "longrope") {
+        cfg.rope_scaling_type != "yarn" && cfg.rope_scaling_type != "longrope" && !rope_freqs_loaded) {
       if (log_fp) {
         std::fprintf(log_fp, "[WARN] [DT] non-linear rope.scaling.type='%s' (factor=%.2f); skipping linear scaling division.\n",
                      cfg.rope_scaling_type.c_str(), cfg.rope_scaling_factor);
       }
-    }
-    if (tmeta.count("rope_freqs.weight") > 0) {
-      std::fprintf(stderr, "WARN [DT] rope_freqs.weight (Llama 3.1+ RoPE scaling) is not applied; output can degrade on long contexts\n");
     }
     if (cfg.rope_scaling_type == "longrope" && rope_factors_ptr == nullptr) {
       std::fprintf(stderr, "WARN [DT] rope.scaling.type=longrope but no rope_factors tensor found; falling back to linear scaling\n");
     }
     std::vector<float> cs_g, cs_s;
     const bool prop_partial_g = cfg.is_gemma4();
+    const float eff_attn_factor = (rope_freqs_loaded && cfg.rope_attn_factor <= 0.0f) ? 1.0f : cfg.rope_attn_factor;
     build_rope_table(cs_g, cfg.rope_freq_base, eff_rope_scale, cfg.rope_scaling_type, cfg.rope_orig_ctx_len, rope_factors_ptr,
                      cfg.head_dim, cfg.rope_dim_count, (uint32_t)rope_factors_buf.size(),
-                     cfg.rope_attn_factor, cfg.model_ctx_len, prop_partial_g);
+                     eff_attn_factor, cfg.model_ctx_len, prop_partial_g);
     b_cos_sin_global = upload_new_vram(cs_g.data(), cs_g.size() * sizeof(float));
     if (cfg.is_gemma4()) {
       uint32_t swa_hd = cfg.head_dim_swa > 0 ? cfg.head_dim_swa : cfg.head_dim;
@@ -2574,8 +2596,8 @@ struct DenseTransformerEngine {
         std::fprintf(stderr, "FATAL [DT] kv_type=%s requires head_dim multiple of 32 (layer %u head_dim=%u)\n", kv_type_name(kv_type), l, l_hd);
         std::exit(1);
       }
-      if (kv_type != KV_F32 && l_hd > 256 && hrx_hal_runtime_is_gfx12(rt) != 0) {
-        std::fprintf(stderr, "FATAL [DT] kv_type=%s on Wave32 currently supports head_dim<=256 (layer %u head_dim=%u; use --kv-type f32)\n", kv_type_name(kv_type), l, l_hd);
+      if (kv_type != KV_F32 && l_hd > 512 && hrx_hal_runtime_is_gfx12(rt) != 0) {
+        std::fprintf(stderr, "FATAL [DT] kv_type=%s on Wave32 currently supports head_dim<=512 (layer %u head_dim=%u; use --kv-type f32)\n", kv_type_name(kv_type), l, l_hd);
         std::exit(1);
       }
       size_t rb = kv_row_bytes(layer_kv_type(l), l_kvdim);

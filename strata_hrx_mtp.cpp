@@ -3385,7 +3385,7 @@ struct Engine {
       if (sym == "pq_shared_down_q8_f32_direct_batch") return {it.bufs[2]};
       if (sym == "pq_f32_to_f16_batch" || sym == "wmma_f32_to_f16_batch") return {it.bufs[1]};
       if (sym == "pq_gdn_out_norm_gate_f16") return {it.bufs[2], it.bufs[3]};
-      if (sym.rfind("pq_qsa_prefill_causal_f16", 0) == 0 || sym == "wmma_fa2_qsa_causal_f16") return {it.bufs[4]};
+      if (sym.rfind("pq_qsa_prefill_causal_f16", 0) == 0 || sym.rfind("wmma_fa2_qsa_causal_f16", 0) == 0) return {it.bufs[4]};
       if (sym == "pq_hc_rmsnorm_f16") return {it.bufs[2], it.bufs[3]};
       if (sym == "pq_fused_hc_write_rmsnorm_f16") return {it.bufs[0], it.bufs[4], it.bufs[5]};
       if (sym == "pq_hc_down_silu_split_f16") return {it.bufs[1], it.bufs[2]};
@@ -3532,14 +3532,18 @@ struct Engine {
     auto* k_qsa_attn = get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_prefill_causal_q8_1") + qsa_kv_suf());
     hrx_hal_kernel_t* k_qsa_attn_f16 = nullptr;
     if (use_pf_wmma) {
-      if (kv_type == strata::dt::KV_F32 && hrx_hal_runtime_is_gfx12(rt) != 0) {
+      if (hrx_hal_runtime_is_gfx12(rt) != 0 &&
+          (kv_type == strata::dt::KV_F32 || kv_type == strata::dt::KV_F16 || kv_type == strata::dt::KV_Q8_0)) {
         std::ostringstream wa_qsa;
         wa_qsa << "config.def @wa.n_head = 16 : index\n"
                << "config.def @wa.n_kv = 2 : index\n"
                << "config.def @wa.head_dim = 256 : index\n"
                << "config.def @wa.max_seq = " << max_seq << " : index\n"
                << "config.def @wa.max_m = " << pf_max_m << " : index\n";
-        k_qsa_attn_f16 = get_kernel("prefill_wmma_attn_gfx12.loom", wa_qsa.str(), "wmma_fa2_qsa_causal_f16");
+        const char* qsa_sym = (kv_type == strata::dt::KV_F16) ? "wmma_fa2_qsa_causal_f16_f16kv"
+                            : (kv_type == strata::dt::KV_Q8_0) ? "wmma_fa2_qsa_causal_f16_q8kv"
+                                                               : "wmma_fa2_qsa_causal_f16";
+        k_qsa_attn_f16 = get_kernel("prefill_wmma_attn_gfx12.loom", wa_qsa.str(), qsa_sym);
       } else {
         k_qsa_attn_f16 = get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_prefill_causal_f16") + qsa_kv_suf());
       }
@@ -6241,6 +6245,10 @@ int main(int argc, char** argv) {
           "  --suffix / --no-suffix  Zero-VRAM prompt/history SuffixDrafter hybrid cascade (default: on)\n"
           "  --exact-kv              Sync blk.40 KV cache strictly on full-accept steps\n"
           "  --bench-synth           Run steady-state high-acceptance tg128 benchmark after decode\n"
+          "  --iq-repack <mode>      IQ expert weight repack mode (env: STRATA_HRX_IQ_REPACK)\n"
+          "  --prefix-slots <N>      Number of KV prefix cache slots (default: 4)\n"
+          "  --prefix-cache-dir <d>  Directory for persistent KV prefix cache\n"
+          "  --debug-layers          Print per-layer debug diagnostics\n"
           "  --no-oracle             Skip top-5 logit download after prompt\n"
           "  --json-out <file.json>  Save structured metrics & token IDs for verify_gate.py\n"
           "  --dump-logits <file>    Dump raw FP32 logits (prefill + decode steps) for synthetic GPU verification\n"
@@ -6320,6 +6328,21 @@ int main(int argc, char** argv) {
       while (std::getline(ss, item, ',')) {
         if (!item.empty()) prompt_ids.push_back(std::atoi(item.c_str()));
       }
+    } else if (a == "--device" || a == "--model" || a == "--ngram" || a == "--max-tokens" ||
+               a == "--max-seq" || a == "--prefill-chunk" || a == "--prefill-wmma" ||
+               a == "--bench-pp" || a == "--bench-pp-iters" || a == "--vram-budget-mb" ||
+               a == "--offload" || a == "--kv-type" || a == "--kv-offload" ||
+               a == "--dflash" || a == "--dflash-block" || a == "--dflash-vram-mode" ||
+               a == "--temp" || a == "--temperature" || a == "--top-p" || a == "--top-k" ||
+               a == "--seed" || a == "--json-out" || a == "--dump-logits" ||
+               a == "--mmproj" || a == "--image" || a == "--image-max-pixels" ||
+               a == "--dump-vision-embd" || a == "--mtp" || a == "--draft-vocab" ||
+               a == "--mtp-hnorm" || a == "--iq-repack" || a == "--prefix-slots" ||
+               a == "--prefix-cache-dir" || a == "--prompt" || a == "--prompt-file" ||
+               a == "--prompt-ids") {
+      std::fprintf(stderr, "[WARN] missing value for argument: %s\n", a.c_str());
+    } else {
+      std::fprintf(stderr, "[WARN] unknown argument (ignored): %s\n", a.c_str());
     }
   }
   if (!prompt_file.empty()) {

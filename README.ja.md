@@ -284,15 +284,15 @@ python verify_gate.py --manifest models.json --max-seq 4096 --mtp 3 --draft-voca
 ---
 
 ## 既知の制限事項
-- **非線形 RoPE スケーリング**: `rope.scaling.type == "llama3"` と、Llama 3.1 以降の GGUF が持つ `rope_freqs.weight` は未実装です。補正なしの RoPE で動作し、警告を表示します。長い文脈では出力の質が落ちる可能性があります（Gemma 3 の `linear` は完全対応）。
+- **非線形 RoPE スケーリング**: Llama 3.1 以降の `rope_freqs.weight` は周波数除数として適用されるようになりました（LongRoPE の `mscale` 補正は掛けません）。`rope_freqs.weight` を持たない `rope.scaling.type == "llama3"` は警告を表示して補正なし RoPE で動作します（Gemma 3 の `linear` は完全対応）。
 - **Qwen4 の安全 `T=1` フォールバック**: `blk.40.nextn.eh_proj.weight` が非 `Q4_K` または `blk.0..39.hc_*_down_inject.weight` が非 `Q8_0` のモデルは自動で `T=1` デコードにフォールバックします。
 - **Prefix Cache 分岐巻き戻し**: Dense モデルは共通の先頭部分を再利用します。SWA 層のリングが一周した後は、再開位置の直前の窓が残っている場合だけ再利用し、残っていなければ全文を処理し直します。
 - **検証環境**: 実機検証済みは主に RX 9070 XT（`gfx1201`, 16 GB）です。Strix Halo（`gfx1151`）等は未検証です（コミュニティによるテスト報告歓迎）。
 - **`Qwen4-35B-A3B` の `pp2048`**: 現状 `llama.cpp` Vulkan より約 27.7% 遅い結果（`--mtp 0` 時 `2,130.10` vs `2,946.92 tok/s`）であり、`v0.3.1` 以降の改善対象です。
 - **Linux 配布バイナリ要件**: `glibc >= 2.39`（Ubuntu 24.04+）を要求します。
-- **実物の Gemma 4**: Gemma 4 の経路は小さな合成 GGUF だけで検証しています。実物は `head_dim=512` で、RDNA4 の F16 / 8 bit KV カーネルが対応していないため、`--kv-type f32` が必要です（実物の重みでは未検証）。
+- **実物の Gemma 4**: Gemma 4 の経路は小さな合成 GGUF だけで検証しています。Wave32 の `f16`/`q8_0`/`q4_0` KV デコード Attention カーネルは `head_dim=512` まで対応しました（`gfx1201` でコンパイル確認済み）。ただし実物の重みでは未検証です。
 - **`v0.3.0` で追加したアーキテクチャのチャットテンプレート**: モデルから自動で選びますが、実物の重みでは確認していません。
-- **未知のコマンドラインフラグ**はエラーにならず無視されます。効果がないときは綴りを確認してください。
+- **未知のコマンドラインフラグ**は標準エラーに `[WARN]` を出力して無視されます。効果がないときは綴りを確認してください。
 - **内蔵 GPU 搭載の Ryzen**: 自動選択が別のデバイスを選ぶことがあります。`--device`（または `STRATA_HRX_DEVICE`）で指定してください。
 - **サンプリング経路**: `temperature > 0` はホスト側サンプリング（`T=1` 経路。Dense モデルで `1 <= top_k <= 128` なら候補選びは GPU）、`<= 0` で高速 GPU argmax / MTP=3 経路です。
 

@@ -302,15 +302,15 @@ Latest `v0.3.0` verification results (RX 9070 XT `gfx1201`):
 ---
 
 ## Known Limitations
-- **Non-linear RoPE scaling**: `rope.scaling.type == "llama3"` and the `rope_freqs.weight` tensor of Llama 3.1+ GGUF files are not implemented. The model still runs with unscaled RoPE and prints a warning; output can degrade on long contexts (Gemma 3 `linear` scaling is fully supported).
+- **Non-linear RoPE scaling**: `rope_freqs.weight` (Llama 3.1+) is now loaded and applied as frequency divisors without LongRoPE `mscale` inflation. `rope.scaling.type == "llama3"` without `rope_freqs.weight` falls back to unscaled RoPE with a warning (Gemma 3 `linear` scaling is fully supported).
 - **Qwen4 automatic `T=1` fallbacks**: Models where `blk.40.nextn.eh_proj.weight` is not `Q4_K` (e.g., `UD-IQ4_XS` with `Q5_K`) or `blk.0..39.hc_*_down_inject.weight` is not `Q8_0` (e.g., `Uncensored-ja-IQ3_XXS`) automatically fall back to `T=1` decode for safety.
 - **Prefix Cache branching**: Persistent multi-slot LRU (`--prefix-slots N`, `--prefix-cache-dir`) supports Longest Common Prefix (LCP) partial restore across RAM and `.hrxkv` disk snapshots on Dense models. Once a sliding-window layer has wrapped, a prefix can only be reused while the window before it is still in the cache; otherwise the prompt is processed from the start.
 - **Platform verification**: CMake supports Linux and Windows. Real-hardware verification is primarily on RX 9070 XT (`gfx1201`, 16 GB). Strix Halo (`gfx1151`) and other targets are untested on real hardware (community testing welcome).
 - **`Qwen4-35B-A3B` `pp2048` prefill**: Currently ~27.7% slower than `llama.cpp` Vulkan on `pp2048` (`2,130.10` vs `2,946.92 tok/s` with `--mtp 0`); targeted for optimization in `v0.3.1+`.
 - **Linux portable binary requirement**: Requires `glibc >= 2.39` (Ubuntu 24.04+).
-- **Real Gemma 4 models**: the Gemma 4 path is only verified with a small synthetic GGUF. Real models use `head_dim=512`, which the F16 and 8-bit KV cache kernels do not support on RDNA4: start them with `--kv-type f32` (not tested on real weights).
+- **Real Gemma 4 models**: the Gemma 4 path is only verified with a small synthetic GGUF. Wave32 `f16`/`q8_0`/`q4_0` KV decode attention kernels now support up to `head_dim=512` (compile-verified on `gfx1201`), though real Gemma 4 weights remain untested.
 - **Chat templates of the `v0.3.0` architectures**: the template is selected automatically from the model, which has not been checked with real weights.
-- **Unknown command-line flags are ignored** without an error; check the spelling if an option seems to have no effect.
+- **Unknown command-line flags** emit a `[WARN]` message to `stderr` and are ignored; check the spelling if an option seems to have no effect.
 - **Ryzen systems with an integrated GPU**: automatic selection can pick the wrong device. Pass `--device` (or `STRATA_HRX_DEVICE`) explicitly.
 - **Sampling path**: `temperature > 0` samples on the host on the `T=1` path; dense models with `1 <= top_k <= 128` select the candidates on the GPU first (`temperature <= 0` uses fast GPU argmax / MTP=3).
 
