@@ -54,38 +54,58 @@ if(EXISTS "${HRX_IREE_INCLUDE_DIR}/iree/hal/command_buffer.h")
     endif()
 endif()
 
+option(STRATA_HRX_PORTABLE_RPATH "Embed only \$ORIGIN in RPATH/RUNPATH and strip build-machine paths for portable release builds" OFF)
+
 function(configure_hrx_target target_name)
     target_include_directories(${target_name} PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${HRX_LOOMC_INCLUDE_DIR}"
         "${HRX_IREE_INCLUDE_DIR}"
     )
+    if(STRATA_HRX_PORTABLE_RPATH)
+        get_filename_component(_hrx_loomc_fp "${HRX_LOOMC_DLL}" NAME)
+        get_filename_component(_hrx_iree_fp "${HRX_IREE_DLL}" NAME)
+    else()
+        set(_hrx_loomc_fp "${HRX_LOOMC_DLL}")
+        set(_hrx_iree_fp "${HRX_IREE_DLL}")
+    endif()
     target_compile_definitions(${target_name} PRIVATE
         LOOMC_USING_SHARED_LIBRARY=1
         IREE_ALLOCATOR_SYSTEM_CTL=iree_allocator_libc_ctl
         _FILE_OFFSET_BITS=64
         STRATA_HRX_VERSION="${PROJECT_VERSION}"
-        STRATA_HRX_LOOMC_PATH="${HRX_LOOMC_DLL}"
-        STRATA_HRX_IREE_PATH="${HRX_IREE_DLL}"
+        STRATA_HRX_LOOMC_PATH="${_hrx_loomc_fp}"
+        STRATA_HRX_IREE_PATH="${_hrx_iree_fp}"
         STRATA_HRX_HAS_RETAIN_PROFILE_METADATA=${STRATA_HRX_HAS_RETAIN_PROFILE_METADATA}
     )
     if(MSVC)
         target_compile_options(${target_name} PRIVATE /W3 /O2 /utf-8)
     else()
         target_compile_options(${target_name} PRIVATE -Wall -Wextra -O3)
+        if(STRATA_HRX_PORTABLE_RPATH)
+            target_compile_options(${target_name} PRIVATE "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
+        endif()
     endif()
     if(WIN32)
         target_link_libraries(${target_name} PRIVATE "${HRX_LOOMC_DLL}" "${HRX_IREE_DLL}" shell32)
     else()
         target_link_libraries(${target_name} PRIVATE "${HRX_LOOMC_DLL}" "${HRX_IREE_DLL}")
-        get_filename_component(_hrx_loomc_dir "${HRX_LOOMC_DLL}" DIRECTORY)
-        get_filename_component(_hrx_iree_dir "${HRX_IREE_DLL}" DIRECTORY)
-        set(_strata_rpaths "$ORIGIN" "${_hrx_loomc_dir}" "${_hrx_iree_dir}")
-        list(REMOVE_DUPLICATES _strata_rpaths)
-        set_target_properties(${target_name} PROPERTIES
-            BUILD_RPATH "${_strata_rpaths}"
-            INSTALL_RPATH "$ORIGIN;${_hrx_loomc_dir};${_hrx_iree_dir}"
-        )
+        if(STRATA_HRX_PORTABLE_RPATH)
+            set_target_properties(${target_name} PROPERTIES
+                BUILD_RPATH "$ORIGIN"
+                INSTALL_RPATH "$ORIGIN"
+                BUILD_WITH_INSTALL_RPATH ON
+            )
+        else()
+            get_filename_component(_hrx_loomc_dir "${HRX_LOOMC_DLL}" DIRECTORY)
+            get_filename_component(_hrx_iree_dir "${HRX_IREE_DLL}" DIRECTORY)
+            set(_strata_rpaths "$ORIGIN" "${_hrx_loomc_dir}" "${_hrx_iree_dir}")
+            list(REMOVE_DUPLICATES _strata_rpaths)
+            set_target_properties(${target_name} PROPERTIES
+                BUILD_RPATH "${_strata_rpaths}"
+                INSTALL_RPATH "$ORIGIN"
+            )
+        endif()
     endif()
 endfunction()
 
