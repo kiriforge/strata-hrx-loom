@@ -3,15 +3,18 @@
 All notable changes to Strata HRX-Loom are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-26
 
 Changes since 0.1.0 (0.2.0 has no entry of its own here).
 
 ### Added
-- Architectures: `mistral3` (YaRN), `granite`, `phi3` (LongRoPE), `olmo2`, `gemma4`, `gpt-oss`, `qwen3moe`. Verified with small synthetic GGUF files (`vocab=256`, `head_dim=64`) against a Python reference, not with real weights.
+- Architectures: `mistral3` (YaRN), `granite`, `phi3` (LongRoPE), `olmo2`, `gemma4`, `gpt-oss`, `qwen3moe`, and `qwen2vl` (NeoX RoPE + split-shard `00001-of-NNNNN.gguf` → `00002-of-NNNNN.gguf` `--ngram auto` discovery). `Qwen2.5-VL-7B-Instruct-Q4_K_M` (`qwen2vl` + `mmproj-F16`) and `Phi-4-mini-instruct-Q4_K_M` (`phi3`) are verified with real weights; the other new architectures are verified with small synthetic GGUF files (`vocab=256`, `head_dim=64`) against a Python reference.
 - Quantization: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q3_K`.
+- Zero-VRAM-steal multimodal vision (`mmproj`): streaming ViT layers for CLIP, SigLIP, SigLIP-2, and Qwen2.5-VL (`F32`/`F16`/`BF16`/`Q4_0`/`Q4_K`/`Q5_K`/`Q6_K`), dynamic non-square resolution (`--image-max-pixels`), multi-image interleaving, host RAM embedding cache (`VisionEmbedCache`), and zero-dependency PNG (8/16-bit), Baseline JPEG (EXIF Orientation 1–8), BMP, PPM P6, `data:`, and `file://` image decoding.
+- Zero-dependency OpenAI-compatible multimodal HTTP server (`tools/strata_vlm_server.py`) with `/health`, `/v1/models`, `/v1/chat/completions` (non-streaming & SSE), `/v1/completions`, native chat template auto-detection, optional `--api-key`, and `--allow-remote-images`.
 - KV cache types `f16`, `q8_0`, `q4_0` (`--kv-type`) and placement in VRAM or GTT per layer (`--kv-offload`).
 - GPU candidate selection for `temperature > 0` with `1 <= top_k <= 128` (`STRATA_HRX_GPU_TOPK`).
+- Portable Linux x64 release packaging with cleaned `[$ORIGIN]` `RUNPATH` and verified third-party notices.
 
 ### Changed
 - gfx12 decode kernels for `Q4_K` FFN gate+up and the LM head, for attention and for the norms.
@@ -23,6 +26,10 @@ Changes since 0.1.0 (0.2.0 has no entry of its own here).
 - `E2E tok/s` of dense models counted the first token, which comes from the prefill. It now counts the `N-1` decode steps, so earlier numbers are too high by `N/(N-1)` (0.8 % for 128 tokens).
 - A weight tensor that cannot be read or uploaded completely now stops the program instead of being used.
 - A warning is printed when a GGUF contains `rope_freqs.weight` (Llama 3.1+), which is not applied.
+
+### Verification & Notes
+- Offline core unit suite (`tests/test_offline_core.cpp`): **53/53 PASS**; synthetic GPU suite (`tools/verify_synth_gguf.py`): **40/40 PASS**; real GGUF VLM smoke (`Qwen2.5-VL-7B-Instruct-Q4_K_M` + `mmproj-F16`): CLI & HTTP server PASS.
+- See [docs/V030_RELEASE_NOTES.md](docs/V030_RELEASE_NOTES.md) for Linux A/B benchmarks vs `llama.cpp b13714` (Vulkan/RADV) and known limitations (including `Qwen4-35B-A3B` `pp2048` and Gemma 4 `head_dim=512` requiring `--kv-type f32`).
 
 ## [0.1.0] - 2026-12-22
 
