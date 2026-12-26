@@ -4325,7 +4325,7 @@ struct DenseTransformerEngine {
         const uint64_t wgs = std::min<uint64_t>((uint64_t)kib / kChunkKib / from.size(), bytes[w] / (kChunkKib << 10));
         if (!wgs) continue;
         if (!b_read_ahead_sink) b_read_ahead_sink = alloc_vram(1024, false);
-        push(out, get_kernel("dense_read_ahead.loom", "config.def @ra.wgs = " + std::to_string(wgs) + " : index\n", "ra_touch"),
+        push(out, get_kernel("dense_read_ahead_gfx12.loom", "config.def @ra.wgs = " + std::to_string(wgs) + " : index\n", "ra_touch"),
              {w, b_read_ahead_sink});
         ++n_added;
       }

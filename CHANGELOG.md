@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Unknown CLI arguments and missing flag values now emit `[WARN]` messages to `stderr`; `--help` documents `--iq-repack`, `--prefix-slots`, `--prefix-cache-dir`, and `--debug-layers`.
 
 ### Fixed
+- Renamed `kernels/dense_read_ahead.loom` (`target(@rdna4_w32)`) to `kernels/dense_read_ahead_gfx12.loom` so `verify_gate.py --compile-only` skips it on non-`gfx12` targets (`101/101 PASS`, `all_passed=True`).
 - `compile_pf_minbar` now matches `wmma_fa2_qsa_causal_f16*` by prefix so `BARRIER_MODE=2` tracks the output buffer hazard properly for `f16` / `q8_0` KV QSA WMMA prefill. On RX 9070 XT (`Qwen4-35B-A3B-UD-IQ2_XS`, `--mtp 0`, `pp2048`), `f16` KV improved from `1,979.26` / `2,215.49 tok/s` to `3,506.51` / `4,228.63 tok/s` (E2E **+77.2%**, GPU **1.91×**) with exact `f32` logit parity.
 
 ## [0.3.0] - 2026-12-26
