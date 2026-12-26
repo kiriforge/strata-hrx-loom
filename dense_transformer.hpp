@@ -39,10 +39,33 @@ namespace strata::dt {
 
 inline bool is_dense_arch(const std::string& arch) {
   return arch == "gemma4" || arch == "gemma3" || arch == "gemma2" || arch == "gemma" ||
-         arch == "llama" || arch == "qwen2" || arch == "qwen3" || arch == "qwen3moe" ||
+         arch == "llama" || arch == "qwen2" || arch == "qwen2vl" || arch == "qwen3" || arch == "qwen3moe" ||
          arch == "mistral" || arch == "mistral3" || arch == "granite" ||
          arch == "phi3" || arch == "olmo2" || arch == "gpt-oss" ||
          arch == "muse-glimmer";
+}
+
+// Pure helper: maps "*-00001-of-NNNNN.gguf" (NNNNN >= 2) to "*-00002-of-NNNNN.gguf".
+// Returns empty string if filename does not match a split first-shard pattern.
+inline std::string resolve_split_second_shard_name(const std::string& filename) {
+  static const std::string kTag = "-00001-of-";
+  static const std::string kExt = ".gguf";
+  const size_t suffix_len = kTag.size() + 5 + kExt.size();
+  if (filename.size() < suffix_len) return {};
+  const size_t pos = filename.size() - suffix_len;
+  if (filename.compare(pos, kTag.size(), kTag) != 0) return {};
+  if (filename.compare(filename.size() - kExt.size(), kExt.size(), kExt) != 0) return {};
+  const size_t total_pos = pos + kTag.size();
+  int total = 0;
+  for (size_t i = 0; i < 5; ++i) {
+    char c = filename[total_pos + i];
+    if (c < '0' || c > '9') return {};
+    total = total * 10 + (c - '0');
+  }
+  if (total < 2) return {};
+  std::string out = filename;
+  out[pos + 5] = '2';
+  return out;
 }
 
 enum KvType : int {
@@ -1291,7 +1314,7 @@ struct DenseConfig {
 
   bool use_unit_embed_norm() const { return is_muse_glimmer(); }
   float eff_post_norm_eps() const { return post_norm_eps > 0.0f ? post_norm_eps : rms_eps; }
-  bool use_rope_neox() const { return is_gemma() || arch == "qwen2" || arch == "qwen3" || arch == "qwen3moe" || arch == "gpt-oss" || arch == "phi3"; }
+  bool use_rope_neox() const { return is_gemma() || arch == "qwen2" || arch == "qwen2vl" || arch == "qwen3" || arch == "qwen3moe" || arch == "gpt-oss" || arch == "phi3"; }
   // Matches kernel rope_mode contract: 0 = Normal adjacent (2i,2i+1), 1 = NeoX half-split, 2 = NoPE
   int layer_rope_mode(int l) const {
     if (is_muse_glimmer()) return layer_is_global(l) ? 2 : 0;

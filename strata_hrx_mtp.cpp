@@ -6437,6 +6437,18 @@ int main(int argc, char** argv) {
     ngram_path = try_find(preferred);
     if (ngram_path.empty()) ngram_path = try_find(fallback_pat);
     if (ngram_path.empty()) {
+      auto u8fn = mp.filename().u8string();
+      std::string second_fn = strata::dt::resolve_split_second_shard_name(std::string(u8fn.begin(), u8fn.end()));
+      if (!second_fn.empty()) {
+        fs::path cand = mp.parent_path() / fs::path(std::u8string(second_fn.begin(), second_fn.end()));
+        std::error_code ec;
+        if (fs::is_regular_file(cand, ec)) {
+          auto u8p = cand.u8string();
+          ngram_path = std::string(u8p.begin(), u8p.end());
+        }
+      }
+    }
+    if (ngram_path.empty()) {
       if (model.tensors.find("per_layer_token_embd.weight") != model.tensors.end()) {
         ngram_path = model_path;
         embedded_ple = true;

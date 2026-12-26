@@ -2978,6 +2978,22 @@ int main() {
     }
     std::printf("[PASS] test_embed_row_and_queued_decode_step\n");
   }
+  {
+    assert(strata::dt::is_dense_arch("qwen2vl"));
+    strata::dt::DenseConfig qvl;
+    qvl.arch = "qwen2vl";
+    assert(qvl.use_rope_neox());
+    assert(qvl.layer_rope_mode(0) == 1);
+    assert(strata::dt::resolve_split_second_shard_name("Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf") ==
+           "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf");
+    assert(strata::dt::resolve_split_second_shard_name("model-00001-of-00003.gguf") ==
+           "model-00002-of-00003.gguf");
+    assert(strata::dt::resolve_split_second_shard_name("model-00001-of-00001.gguf").empty());
+    assert(strata::dt::resolve_split_second_shard_name("model-00002-of-00002.gguf").empty());
+    assert(strata::dt::resolve_split_second_shard_name("model.gguf").empty());
+    assert(strata::dt::resolve_split_second_shard_name("model-00001-of-abcde.gguf").empty());
+    std::printf("[PASS] test_qwen2vl_and_split_shard_helper\n");
+  }
   std::printf("ALL OFFLINE CORE TESTS PASSED\n");
   return 0;
 }
