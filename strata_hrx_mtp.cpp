@@ -2246,6 +2246,10 @@ struct Engine {
       auto* k_q8_down = get_kernel("dense_gemvs_dp4a.loom", "config.def @dp.bpr = 256 : index\n", use_fuse_v3 ? "fused_hc_down_silu_split_q8_dp4a_260wg" : "fused_hc_down_silu_split_q8_dp4a");
       auto* k_q8_hcup = (use_fuse_v2 && !use_fuse_v3) ? get_kernel("dense_gemvs_dp4a.loom", "config.def @dp.rows = 8192 : index\nconfig.def @dp.bpr = 8 : index\n", "gemv_q8_0_f32_direct") : nullptr;
       auto* k_hc_up_mix = use_fuse_v3 ? get_kernel("qwen4_layer_ops_fast.loom", "", "fused_hc_up_mix_q8_1_f32") : nullptr;
+      const bool allow_hc_up_q6k = use_fuse_v3 && (!std::getenv("STRATA_HRX_HC_UP_Q6K_FUSE") || std::string(std::getenv("STRATA_HRX_HC_UP_Q6K_FUSE")) != "0");
+      auto* k_hc_up_mix_q6k = allow_hc_up_q6k
+                                  ? get_kernel("qwen4_layer_ops_fast.loom", "", "fused_hc_up_mix_q6k_q8_1_f32")
+                                  : nullptr;
       auto* k_qxn = get_kernel("dense_gemvs.loom", "config.def @dg.cols = 8192 : index\n", "quantize_f32_to_q8_1");
       auto* k_qlo = get_kernel("dense_gemvs.loom", "config.def @dg.cols = 256 : index\n", "quantize_f32_to_q8_1");
       auto* k_qsh = get_kernel("dense_gemvs.loom", "config.def @dg.cols = 512 : index\n", "quantize_f32_to_q8_1");
@@ -2292,9 +2296,13 @@ struct Engine {
         emit_dense_gemv(list, pfx + "hc_attn_down_inject.weight", b_xn, b_hc_v, b_q8_xn, true);
         push(list, k_hc_down_sp, {b_hc_v, b_hc_lo, b_hc_inj});
       }
-      bool attn_up_q8 = (wmeta.at(pfx + "hc_attn_up.weight").type == GGML_Q8_0);
+      const auto& t_attn_up = wmeta.at(pfx + "hc_attn_up.weight");
+      bool attn_up_q8 = (t_attn_up.type == GGML_Q8_0);
+      bool attn_up_q6k = (t_attn_up.type == GGML_Q6_K && t_attn_up.dims[0] == 256);
       if (use_fuse_v3 && attn_up_q8) {
         push(list, k_hc_up_mix, {weights.at(pfx + "hc_attn_up.weight"), b_hc_lo, b_xn, b_mixed, b_q8_mixed});
+      } else if (k_hc_up_mix_q6k && attn_up_q6k) {
+        push(list, k_hc_up_mix_q6k, {weights.at(pfx + "hc_attn_up.weight"), b_hc_lo, b_xn, b_mixed, b_q8_mixed});
       } else if (use_fuse_v2 && attn_up_q8) {
         push(list, k_q8_hcup, {weights.at(pfx + "hc_attn_up.weight"), b_hc_lo, b_hc_up});
         push(list, k_hc_mix_q8, {b_xn, b_hc_up, b_mixed, b_q8_mixed});
@@ -2355,9 +2363,13 @@ struct Engine {
         emit_dense_gemv(list, pfx + "hc_ffn_down_inject.weight", b_xn, b_hc_v, b_q8_xn, true);
         push(list, k_hc_down_sp, {b_hc_v, b_hc_lo, b_hc_inj});
       }
-      bool ffn_up_q8 = (wmeta.at(pfx + "hc_ffn_up.weight").type == GGML_Q8_0);
+      const auto& t_ffn_up = wmeta.at(pfx + "hc_ffn_up.weight");
+      bool ffn_up_q8 = (t_ffn_up.type == GGML_Q8_0);
+      bool ffn_up_q6k = (t_ffn_up.type == GGML_Q6_K && t_ffn_up.dims[0] == 256);
       if (use_fuse_v3 && ffn_up_q8) {
         push(list, k_hc_up_mix, {weights.at(pfx + "hc_ffn_up.weight"), b_hc_lo, b_xn, b_mixed, b_q8_mixed});
+      } else if (k_hc_up_mix_q6k && ffn_up_q6k) {
+        push(list, k_hc_up_mix_q6k, {weights.at(pfx + "hc_ffn_up.weight"), b_hc_lo, b_xn, b_mixed, b_q8_mixed});
       } else if (use_fuse_v2 && ffn_up_q8) {
         push(list, k_q8_hcup, {weights.at(pfx + "hc_ffn_up.weight"), b_hc_lo, b_hc_up});
         push(list, k_hc_mix_q8, {b_xn, b_hc_up, b_mixed, b_q8_mixed});
@@ -2635,7 +2647,7 @@ struct Engine {
       if (sym == "fused_hc_write_rmsnorm_q8_1_f32") return {it.bufs[0], it.bufs[4], it.bufs[5]};
       if (sym == "hc_rmsnorm_q8_1_f32") return {it.bufs[2], it.bufs[3]};
       if (sym == "fused_hc_mix_q8_1_f32") return {it.bufs[2], it.bufs[3]};
-      if (sym == "fused_hc_up_mix_q8_1_f32") return {it.bufs[3], it.bufs[4]};
+      if (sym == "fused_hc_up_mix_q8_1_f32" || sym.rfind("fused_hc_up_mix_q6k_q8_1_f32", 0) == 0) return {it.bufs[3], it.bufs[4]};
       if (sym == "ple_conv_add_update_f32" || sym == "ple_conv_add_update_f16_f32") return {it.bufs[0], it.bufs[4]};
       if (sym == "gdn_conv_silu_f32" || sym == "fused_gdn_conv_l2norm_f32") return {it.bufs[2], it.bufs[3]};
       if (sym == "gdn_qk_l2norm_f32") return {it.bufs[0]};
