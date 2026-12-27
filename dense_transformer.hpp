@@ -2305,8 +2305,16 @@ struct DenseTransformerEngine {
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q5_k_dp4a"), {wb, x_q8, y});
     } else if (ti.type == 14) { // Q6_K
-      c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
-      push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q6_k_dp4a"), {wb, x_q8, y});
+      if ((hrx_hal_runtime_is_gfx12(rt) != 0) && env_flag("STRATA_HRX_FAST_MOE", true) && (rows % 2) == 0) {
+        std::ostringstream dmq6;
+        dmq6 << "config.def @dm.rows = " << rows << " : index\n"
+             << "config.def @dm.bpr256 = " << (cols / 256) << " : index\n"
+             << "config.def @dm.wg = 256 : index\n";
+        push(list, get_kernel("dense_moe_fast_gfx12.loom", dmq6.str(), "gemv_q6_k_dp4a_2row_gfx12"), {wb, x_q8, y});
+      } else {
+        c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
+        push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q6_k_dp4a"), {wb, x_q8, y});
+      }
     } else if (ti.type == 23) { // IQ4_XS
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_iq4_xs_dp4a_lds"), {wb, b_iq4xs_pair, x_q8, y});
@@ -3945,8 +3953,8 @@ struct DenseTransformerEngine {
       }
       return "dense_moe_ops.loom";
     };
-    auto fast_iq4xs = [&](uint32_t type) -> bool {
-      return use_fast_moe && type == 23;
+    auto fast_iq4xs = [&](uint32_t) -> bool {
+      return false;
     };
     if (auto* gg = fast_iq4xs(tg.type) ? nullptr : ensure_moe_grid(tg.type)) {
       push(list, get_kernel(moe_mod(tg.type), cfg_gu, sg),
