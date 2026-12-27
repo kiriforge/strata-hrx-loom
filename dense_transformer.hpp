@@ -1117,6 +1117,7 @@ struct DenseConfig {
   uint32_t n_layer = 0;
   uint32_t n_embd = 0;
   uint32_t n_ff = 0;
+  std::vector<uint32_t> n_ff_per_layer;
   uint32_t n_head = 0;
   uint32_t n_head_kv = 0;
   std::vector<uint32_t> n_head_kv_per_layer;
@@ -1169,6 +1170,12 @@ struct DenseConfig {
       return n_head_kv_per_layer[(size_t)l];
     }
     return n_head_kv;
+  }
+  uint32_t layer_n_ff(int l) const {
+    if (l >= 0 && (size_t)l < n_ff_per_layer.size() && n_ff_per_layer[(size_t)l] > 0) {
+      return n_ff_per_layer[(size_t)l];
+    }
+    return n_ff;
   }
   uint32_t layer_q_dim(int l) const { return n_head * layer_head_dim(l); }
   uint32_t layer_kv_dim(int l) const { return layer_n_head_kv(l) * layer_head_dim(l); }
@@ -4002,7 +4009,7 @@ struct DenseTransformerEngine {
       const char* gu_sym = gu_q8_sym ? gu_q8_sym
                                      : select_ffn_gu_sym(tgd.type, tud.type, rp_g, rp_u, tgd.dims[0], tud.dims[0],
                                                          tgd.dims[1], tud.dims[1], use_ffn_gu_fused());
-      if (gu_sym && tgd.dims[1] == cfg.n_ff) {
+      if (gu_sym && tgd.dims[1] == cfg.layer_n_ff((int)l)) {
         std::ostringstream gc;
         gc << "config.def @gu.rows = " << tgd.dims[1] << " : index\n"
            << "config.def @gu.bpr = " << (tgd.dims[0] / 256) << " : index\n"
@@ -4036,14 +4043,17 @@ struct DenseTransformerEngine {
         if (grid) push(list, k_gu, {wg, wu, grid, b_q8_embd, gu_out});
         else push(list, k_gu, {wg, wu, b_q8_embd, gu_out});
         if (!gu_q8_sym) {
-          auto* k_q_ff = get_kernel("dense_gemvs.loom", "config.def @dg.cols = " + std::to_string(cfg.n_ff) + " : index\n", "quantize_f32_to_q8_1");
+          auto* k_q_ff = get_kernel("dense_gemvs.loom", "config.def @dg.cols = " + std::to_string(cfg.layer_n_ff((int)l)) + " : index\n", "quantize_f32_to_q8_1");
           push(list, k_q_ff, {b_ff_gate, b_q8_ff});
         }
       } else {
         hrx_hal_buffer_t* x_ffn_f32 = lw.ffn_norm ? b_xn : b_x;
         emit_gemv_q8(list, tgd, wg, b_q8_embd, b_ff_gate, x_ffn_f32, rp_g);
         emit_gemv_q8(list, tud, wu, b_q8_embd, b_ff_up, x_ffn_f32, rp_u);
-        push(list, k_act_q8, {b_ff_gate, b_ff_up, b_q8_ff});
+        auto* k_act_l = (cfg.layer_n_ff((int)l) == cfg.n_ff)
+            ? k_act_q8
+            : get_kernel("dense_transformer_ops.loom", base_dt_cfg(0, cfg.layer_n_ff((int)l)), cfg.is_geglu() ? "dt_geglu_q8_1" : "dt_swiglu_q8_1");
+        push(list, k_act_l, {b_ff_gate, b_ff_up, b_q8_ff});
       }
       emit_gemv_q8(list, tmeta.at(pfx + "ffn_down.weight"), wd, b_q8_ff, b_proj_out, b_ff_gate, (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0));
     }
@@ -4846,13 +4856,15 @@ struct DenseTransformerEngine {
   }
 
   std::string base_pd_cfg_for_m(int m_cap, uint32_t bias_len = 0,
-                                uint32_t n_kv_override = 0, uint32_t hd_override = 0) const {
+                                uint32_t n_kv_override = 0, uint32_t hd_override = 0,
+                                uint32_t ff_override = 0) const {
     uint32_t bl = bias_len ? bias_len : cfg.n_embd;
     uint32_t nkv = n_kv_override ? n_kv_override : cfg.n_head_kv;
     uint32_t hd = hd_override ? hd_override : cfg.head_dim;
+    uint32_t ff = ff_override ? ff_override : cfg.n_ff;
     std::ostringstream os;
     os << "config.def @pd.dim = " << cfg.n_embd << " : index\n"
-       << "config.def @pd.ff_dim = " << cfg.n_ff << " : index\n"
+       << "config.def @pd.ff_dim = " << ff << " : index\n"
        << "config.def @pd.n_head = " << cfg.n_head << " : index\n"
        << "config.def @pd.n_kv = " << nkv << " : index\n"
        << "config.def @pd.head_dim = " << hd << " : index\n"
@@ -4863,7 +4875,7 @@ struct DenseTransformerEngine {
     return os.str();
   }
   std::string base_pd_cfg_for_layer(int m_cap, uint32_t l, uint32_t bias_len = 0) const {
-    return base_pd_cfg_for_m(m_cap, bias_len, cfg.layer_n_head_kv((int)l), cfg.layer_head_dim((int)l));
+    return base_pd_cfg_for_m(m_cap, bias_len, cfg.layer_n_head_kv((int)l), cfg.layer_head_dim((int)l), cfg.layer_n_ff((int)l));
   }
 
   std::string base_df_cfg(int max_m_cap) const {
@@ -6289,7 +6301,7 @@ struct DenseTransformerEngine {
         }
         bool rp_d = (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0);
         if (fp8_ok(td, rp_d)) {
-          emit_wf_f16_to_f8(list, cfg.n_ff, s.max_m, s.ff_f16, s.ff_f8, s.x_scale, s.x_sum32, s.meta);
+          emit_wf_f16_to_f8(list, cfg.layer_n_ff((int)l), s.max_m, s.ff_f16, s.ff_f8, s.x_scale, s.x_sum32, s.meta);
           emit_pf_wmma_fp8_gemm(list, td, wd, s.ff_f8, s.x_scale, s.x_sum32, s.proj_out, s.meta, s.max_m);
         } else {
           emit_pf_wmma_gemm_for_m(list, td, wd, s.ff_f16, s.proj_out, s.meta, s.max_m, rp_d, s.allow_w1, s.splitk_buf, s.w1_meta_fn);

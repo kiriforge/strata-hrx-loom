@@ -308,7 +308,7 @@ Latest `v0.3.0` verification results (RX 9070 XT `gfx1201`):
 - **Platform verification**: CMake supports Linux and Windows. Real-hardware verification is primarily on RX 9070 XT (`gfx1201`, 16 GB). Strix Halo (`gfx1151`) and other targets are untested on real hardware (community testing welcome).
 - **`Qwen4-35B-A3B` `pp2048` prefill**: Currently ~27.7% slower than `llama.cpp` Vulkan on `pp2048` (`2,130.10` vs `2,946.92 tok/s` with `--mtp 0`); targeted for optimization in `v0.3.1+`.
 - **Linux portable binary requirement**: Requires `glibc >= 2.39` (Ubuntu 24.04+).
-- **Real Gemma 4 models**: the Gemma 4 path is only verified with a small synthetic GGUF. Wave32 `f16`/`q8_0`/`q4_0` KV decode attention kernels now support up to `head_dim=512` (compile-verified on `gfx1201`), though real Gemma 4 weights remain untested.
+- **Real Gemma 4 models**: `gemma-4-E2B-it-Q4_K_M` (`head_dim=512`, per-layer `feed_forward_length`, `shared_kv_layers=20`, PLE, `rope_freqs.weight`) is now verified on RX 9070 XT with `f32`/`f16`/`q8_0`/`q4_0` KV (`267.83 E2E / 270.54 GPU tok/s` on `f16` KV). Larger Gemma 4 variants (e.g., 26B/31B) remain untested.
 - **Chat templates of the `v0.3.0` architectures**: the template is selected automatically from the model, which has not been checked with real weights.
 - **Unknown command-line flags** emit a `[WARN]` message to `stderr` and are ignored; check the spelling if an option seems to have no effect.
 - **Ryzen systems with an integrated GPU**: automatic selection can pick the wrong device. Pass `--device` (or `STRATA_HRX_DEVICE`) explicitly.

@@ -290,7 +290,7 @@ python verify_gate.py --manifest models.json --max-seq 4096 --mtp 3 --draft-voca
 - **検証環境**: 実機検証済みは主に RX 9070 XT（`gfx1201`, 16 GB）です。Strix Halo（`gfx1151`）等は未検証です（コミュニティによるテスト報告歓迎）。
 - **`Qwen4-35B-A3B` の `pp2048`**: 現状 `llama.cpp` Vulkan より約 27.7% 遅い結果（`--mtp 0` 時 `2,130.10` vs `2,946.92 tok/s`）であり、`v0.3.1` 以降の改善対象です。
 - **Linux 配布バイナリ要件**: `glibc >= 2.39`（Ubuntu 24.04+）を要求します。
-- **実物の Gemma 4**: Gemma 4 の経路は小さな合成 GGUF だけで検証しています。Wave32 の `f16`/`q8_0`/`q4_0` KV デコード Attention カーネルは `head_dim=512` まで対応しました（`gfx1201` でコンパイル確認済み）。ただし実物の重みでは未検証です。
+- **実物の Gemma 4**: `gemma-4-E2B-it-Q4_K_M`（`head_dim=512`、層ごとの配列 `feed_forward_length`、`shared_kv_layers=20`、PLE、`rope_freqs.weight`）は RX 9070 XT 上で `f32`/`f16`/`q8_0`/`q4_0` KV すべて動作確認済みです（`f16` KV で `267.83 E2E / 270.54 GPU tok/s`）。大型の Gemma 4（26B/31B 等）は未検証です。
 - **`v0.3.0` で追加したアーキテクチャのチャットテンプレート**: モデルから自動で選びますが、実物の重みでは確認していません。
 - **未知のコマンドラインフラグ**は標準エラーに `[WARN]` を出力して無視されます。効果がないときは綴りを確認してください。
 - **内蔵 GPU 搭載の Ryzen**: 自動選択が別のデバイスを選ぶことがあります。`--device`（または `STRATA_HRX_DEVICE`）で指定してください。

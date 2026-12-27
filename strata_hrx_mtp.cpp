@@ -391,6 +391,7 @@ struct GgufFile {
   uint32_t meta_n_layer = 0;
   uint32_t meta_n_embd = 0;
   uint32_t meta_n_ff = 0;
+  std::vector<uint32_t> meta_n_ff_per_layer;
   uint32_t meta_n_head = 0;
   uint32_t meta_n_head_kv = 0;
   std::vector<uint32_t> meta_n_head_kv_per_layer;
@@ -540,6 +541,21 @@ struct GgufFile {
         if (!read_pod(meta_n_embd)) return false;
       } else if (k.size() > 20 && k.compare(k.size() - 20, 20, ".feed_forward_length") == 0 && (vt == 4 || vt == 5)) {
         if (!read_pod(meta_n_ff)) return false;
+      } else if (k.size() > 20 && k.compare(k.size() - 20, 20, ".feed_forward_length") == 0 && vt == 9) {
+        uint32_t et = 0; uint64_t cnt = 0;
+        if (!read_pod(et) || !read_pod(cnt) || cnt > 4096) return false;
+        meta_n_ff_per_layer.resize((size_t)cnt, 0);
+        uint32_t max_ff = 0;
+        for (uint64_t j = 0; j < cnt; ++j) {
+          if (et == 4 || et == 5) {
+            uint32_t v = 0; if (!read_pod(v)) return false;
+            meta_n_ff_per_layer[(size_t)j] = v;
+            if (v > max_ff) max_ff = v;
+          } else {
+            return false;
+          }
+        }
+        if (max_ff > 0) meta_n_ff = max_ff;
       } else if (k.size() > 21 && k.compare(k.size() - 21, 21, ".attention.head_count") == 0 && (vt == 4 || vt == 5)) {
         if (!read_pod(meta_n_head)) return false;
       } else if (k.size() > 24 && k.compare(k.size() - 24, 24, ".attention.head_count_kv") == 0 && (vt == 4 || vt == 5)) {
@@ -4708,6 +4724,7 @@ static int run_dense_transformer(GgufFile& model,
   dc.n_layer = model.meta_n_layer;
   dc.n_embd = model.meta_n_embd;
   dc.n_ff = model.meta_n_ff;
+  dc.n_ff_per_layer = model.meta_n_ff_per_layer;
   dc.n_head = model.meta_n_head;
   dc.n_head_kv = model.meta_n_head_kv > 0 ? model.meta_n_head_kv : model.meta_n_head;
   dc.n_head_kv_per_layer = model.meta_n_head_kv_per_layer;
