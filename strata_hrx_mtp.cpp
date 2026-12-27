@@ -1628,15 +1628,35 @@ struct Engine {
         return;
       } else if (ti.type == GGML_Q5_K && q8_scratch_for_x != nullptr) {
         ensure_q8();
-        cfg << "config.def @dp.rows = " << rows << " : index\n"
-            << "config.def @dp.bpr = " << (cols / 256) << " : index\n";
-        push(list, get_kernel("dense_gemvs_dp4a.loom", cfg.str(), "gemv_q5_k_dp4a"), {wb, q8_scratch_for_x, y});
+        const char* eq5 = std::getenv("STRATA_HRX_Q5K_2ROW");
+        bool use_q5_2r = (hrx_hal_runtime_is_gfx12(rt) != 0) && (!eq5 || std::string(eq5) != "0") &&
+                         (rows % 2) == 0 && (cols % 256) == 0;
+        if (use_q5_2r) {
+          cfg << "config.def @dm.rows = " << rows << " : index\n"
+              << "config.def @dm.bpr256 = " << (cols / 256) << " : index\n"
+              << "config.def @dm.wg = 256 : index\n";
+          push(list, get_kernel("dense_moe_fast_gfx12.loom", cfg.str(), "gemv_q5_k_dp4a_2row_gfx12"), {wb, q8_scratch_for_x, y});
+        } else {
+          cfg << "config.def @dp.rows = " << rows << " : index\n"
+              << "config.def @dp.bpr = " << (cols / 256) << " : index\n";
+          push(list, get_kernel("dense_gemvs_dp4a.loom", cfg.str(), "gemv_q5_k_dp4a"), {wb, q8_scratch_for_x, y});
+        }
         return;
       } else if (ti.type == GGML_Q4_K && q8_scratch_for_x != nullptr) {
         ensure_q8();
-        cfg << "config.def @dp.rows = " << rows << " : index\n"
-            << "config.def @dp.bpr = " << (cols / 256) << " : index\n";
-        push(list, get_kernel("dense_gemvs_dp4a.loom", cfg.str(), "gemv_q4_k_dp4a"), {wb, q8_scratch_for_x, y});
+        const char* eq4 = std::getenv("STRATA_HRX_Q4K_2ROW");
+        bool use_q4_2r = (hrx_hal_runtime_is_gfx12(rt) != 0) && (!eq4 || std::string(eq4) != "0") &&
+                         (rows % 2) == 0 && (cols % 256) == 0;
+        if (use_q4_2r) {
+          cfg << "config.def @dm.rows = " << rows << " : index\n"
+              << "config.def @dm.bpr256 = " << (cols / 256) << " : index\n"
+              << "config.def @dm.wg = 256 : index\n";
+          push(list, get_kernel("dense_moe_fast_gfx12.loom", cfg.str(), "gemv_q4_k_dp4a_2row_gfx12"), {wb, q8_scratch_for_x, y});
+        } else {
+          cfg << "config.def @dp.rows = " << rows << " : index\n"
+              << "config.def @dp.bpr = " << (cols / 256) << " : index\n";
+          push(list, get_kernel("dense_gemvs_dp4a.loom", cfg.str(), "gemv_q4_k_dp4a"), {wb, q8_scratch_for_x, y});
+        }
         return;
       } else if (ti.type == GGML_IQ4_XS && q8_scratch_for_x != nullptr) {
         ensure_q8();

@@ -213,7 +213,7 @@ func.def inline @pm_load_pair_lut_lds(%lut_na: buffer, %lds_b: buffer, %tid: ind
 // ===========================================================================
 kernel.def target(@rdna4_w32) @dm_moe_group_tokens() {
   %u = index.constant 1 : index
-  %wg = index.constant 128 : index
+  %wg = index.constant 256 : index
   kernel.launch.config workgroups(%u, %u, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%ids_buf: buffer, %sorted_slots: buffer, %tile_e: buffer, %tile_s: buffer,
          %tile_len: buffer, %tile_count: buffer, %meta_buf: buffer) {
@@ -221,9 +221,12 @@ kernel.def target(@rdna4_w32) @dm_moe_group_tokens() {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c0_i = scalar.constant 0 : i32
+  %c1_i = scalar.constant 1 : i32
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
   %bt = index.constant 8 : index
   %chunk_sz = index.constant 1024 : index
-  %wg = index.constant 128 : index
+  %wg = index.constant 256 : index
   %n_exp = config.get @pm.n_exp : index
   %k_used = config.get @pm.k_used : index
   %max_m = config.get @pm.max_m : index
@@ -231,12 +234,15 @@ kernel.def target(@rdna4_w32) @dm_moe_group_tokens() {
   %max_slots = index.mul %max_m, %k_used : index
 
   %lds_cnt_b = index.constant 2048 : offset
+  %lds_cnt2_b = index.constant 2048 : offset
   %lds_off_b = index.constant 2048 : offset
   %lds_ids_b = index.constant 4096 : offset
   %lds_cnt = buffer.alloca<workgroup> align(16) %lds_cnt_b : buffer
+  %lds_cnt2 = buffer.alloca<workgroup> align(16) %lds_cnt2_b : buffer
   %lds_off = buffer.alloca<workgroup> align(16) %lds_off_b : buffer
   %lds_ids = buffer.alloca<workgroup> align(16) %lds_ids_b : buffer
   %cnt_v = buffer.view %lds_cnt[%base] : buffer -> view<512xi32>
+  %cnt2_v = buffer.view %lds_cnt2[%base] : buffer -> view<512xi32>
   %off_v = buffer.view %lds_off[%base] : buffer -> view<512xi32>
   %ids_lv = buffer.view %lds_ids[%base] : buffer -> view<1024xi32>
 
@@ -261,10 +267,21 @@ kernel.def target(@rdna4_w32) @dm_moe_group_tokens() {
   scf.for %i = [%tid to %n_exp step %wg] {
     %is_e = index.assume %i [ge(%i, 0), lt(%i, 512)] : index
     view.store %c0_i, %cnt_v[%is_e] : i32, view<512xi32>
+    view.store %c0_i, %cnt2_v[%is_e] : i32, view<512xi32>
   }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
-  // Pass 1: Parallel broadcast count over 1024-entry LDS chunks
+  // Pass 1: 2-way split broadcast count over 1024-entry LDS chunks (2x threads for n_exp<=128, 1x for <=256)
+  %half_wg = index.constant 128 : index
+  %split2 = index.cmp ule, %n_exp, %half_wg : index
+  %is_hi_half = index.cmp uge, %tid, %half_wg : index
+  %tid_lo = scf.select %is_hi_half, %tid, %tid : index
+  %tid_m128 = index.sub %tid, %half_wg : index
+  %e_base = scf.select %split2, %tid_m128, %tid : index
+  %e_s2 = scf.select %is_hi_half, %e_base, %tid : index
+  %li_start = scf.select %is_hi_half, %c1, %c0 : index
+  %li_step = scf.select %split2, %c2, %c1 : index
+
   scf.for %cb = [%c0 to %n_slots step %chunk_sz] {
     %rem = index.sub %n_slots, %cb : index
     %full = index.cmp uge, %rem, %chunk_sz : index
@@ -277,23 +294,63 @@ kernel.def target(@rdna4_w32) @dm_moe_group_tokens() {
       view.store %ei, %ids_lv[%lis] : i32, view<1024xi32>
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.for %e = [%tid to %n_exp step %wg] {
-      %es = index.assume %e [ge(%e, 0), lt(%e, 512)] : index
-      %e_i = index.cast %e : index to i32
-      %old_c = view.load %cnt_v[%es] : view<512xi32> -> i32
-      %new_c = scf.for %li = [%c0 to %clen step %c1](%acc = %old_c : i32) -> (i32) {
-        %lis = index.assume %li [ge(%li, 0), lt(%li, 1024)] : index
-        %ev = view.load %ids_lv[%lis] : view<1024xi32> -> i32
-        %eq = scalar.cmpi eq, %ev, %e_i : i32
-        %c1_i = scalar.constant 1 : i32
-        %inc = scf.select %eq, %c1_i, %c0_i : i32
-        %nxt = scalar.addi %acc, %inc : i32
-        scf.yield %nxt : i32
+    scf.if %split2 {
+      %e_ok = index.cmp ult, %e_s2, %n_exp : index
+      scf.if %e_ok {
+        %es = index.assume %e_s2 [ge(%e_s2, 0), lt(%e_s2, 512)] : index
+        %e_i = index.cast %e_s2 : index to i32
+        %old_c = scf.if %is_hi_half -> (i32) {
+          %cv = view.load %cnt2_v[%es] : view<512xi32> -> i32
+          scf.yield %cv : i32
+        } else {
+          %cv = view.load %cnt_v[%es] : view<512xi32> -> i32
+          scf.yield %cv : i32
+        }
+        %new_c = scf.for %li = [%li_start to %clen step %c2](%acc = %old_c : i32) -> (i32) {
+          %lis = index.assume %li [ge(%li, 0), lt(%li, 1024)] : index
+          %ev = view.load %ids_lv[%lis] : view<1024xi32> -> i32
+          %eq = scalar.cmpi eq, %ev, %e_i : i32
+          %inc = scf.select %eq, %c1_i, %c0_i : i32
+          %nxt = scalar.addi %acc, %inc : i32
+          scf.yield %nxt : i32
+        }
+        scf.if %is_hi_half {
+          view.store %new_c, %cnt2_v[%es] : i32, view<512xi32>
+        } else {
+          view.store %new_c, %cnt_v[%es] : i32, view<512xi32>
+        }
       }
-      view.store %new_c, %cnt_v[%es] : i32, view<512xi32>
+    } else {
+      scf.for %e = [%tid to %n_exp step %wg] {
+        %es = index.assume %e [ge(%e, 0), lt(%e, 512)] : index
+        %e_i = index.cast %e : index to i32
+        %old_c = view.load %cnt_v[%es] : view<512xi32> -> i32
+        %new_c = scf.for %li = [%c0 to %clen step %c1](%acc = %old_c : i32) -> (i32) {
+          %lis = index.assume %li [ge(%li, 0), lt(%li, 1024)] : index
+          %ev = view.load %ids_lv[%lis] : view<1024xi32> -> i32
+          %eq = scalar.cmpi eq, %ev, %e_i : i32
+          %inc = scf.select %eq, %c1_i, %c0_i : i32
+          %nxt = scalar.addi %acc, %inc : i32
+          scf.yield %nxt : i32
+        }
+        view.store %new_c, %cnt_v[%es] : i32, view<512xi32>
+      }
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   }
+
+  // Merge split2 halves into cnt_v
+  scf.if %split2 {
+    %e_ok = index.cmp ult, %tid, %n_exp : index
+    scf.if %e_ok {
+      %es = index.assume %tid [ge(%tid, 0), lt(%tid, 512)] : index
+      %ca = view.load %cnt_v[%es] : view<512xi32> -> i32
+      %cb_v = view.load %cnt2_v[%es] : view<512xi32> -> i32
+      %csum = scalar.addi %ca, %cb_v : i32
+      view.store %csum, %cnt_v[%es] : i32, view<512xi32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
   // Pass 2: Prefix sum + tile table (n_exp <= 512, ~1 us on thread 0)
   %is_t0 = index.cmp eq, %tid, %c0 : index

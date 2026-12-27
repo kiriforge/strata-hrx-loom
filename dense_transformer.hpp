@@ -2330,12 +2330,29 @@ struct DenseTransformerEngine {
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 32) << " : index\n";
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q8_0_dp4a"), {wb, x_q8, y});
     } else if (ti.type == 12) { // Q4_K
-      c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
-      if (fast) push(list, get_kernel(fast->mod, fast_gemv_cfg(rows, cols), fast->sym), {wb, x_q8, y});
-      else push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q4_k_dp4a"), {wb, x_q8, y});
+      if (fast) {
+        push(list, get_kernel(fast->mod, fast_gemv_cfg(rows, cols), fast->sym), {wb, x_q8, y});
+      } else if ((hrx_hal_runtime_is_gfx12(rt) != 0) && env_flag("STRATA_HRX_Q4K_2ROW", true) && (rows % 2) == 0 && (cols % 256) == 0) {
+        std::ostringstream dmq4;
+        dmq4 << "config.def @dm.rows = " << rows << " : index\n"
+             << "config.def @dm.bpr256 = " << (cols / 256) << " : index\n"
+             << "config.def @dm.wg = 256 : index\n";
+        push(list, get_kernel("dense_moe_fast_gfx12.loom", dmq4.str(), "gemv_q4_k_dp4a_2row_gfx12"), {wb, x_q8, y});
+      } else {
+        c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
+        push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q4_k_dp4a"), {wb, x_q8, y});
+      }
     } else if (ti.type == 13) { // Q5_K
-      c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
-      push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q5_k_dp4a"), {wb, x_q8, y});
+      if ((hrx_hal_runtime_is_gfx12(rt) != 0) && env_flag("STRATA_HRX_Q5K_2ROW", true) && (rows % 2) == 0 && (cols % 256) == 0) {
+        std::ostringstream dmq5;
+        dmq5 << "config.def @dm.rows = " << rows << " : index\n"
+             << "config.def @dm.bpr256 = " << (cols / 256) << " : index\n"
+             << "config.def @dm.wg = 256 : index\n";
+        push(list, get_kernel("dense_moe_fast_gfx12.loom", dmq5.str(), "gemv_q5_k_dp4a_2row_gfx12"), {wb, x_q8, y});
+      } else {
+        c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
+        push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q5_k_dp4a"), {wb, x_q8, y});
+      }
     } else if (ti.type == 14) { // Q6_K
       if ((hrx_hal_runtime_is_gfx12(rt) != 0) && env_flag("STRATA_HRX_FAST_MOE", true) && (rows % 2) == 0) {
         std::ostringstream dmq6;
@@ -4304,14 +4321,24 @@ struct DenseTransformerEngine {
                          : (layer_kv_type(l) == KV_Q8_0) ? "dt_gqa_attn_q8kv_split"
                          : (layer_kv_type(l) == KV_FP8) ? "fp8kv_gqa_attn_split"
                          : "dt_gqa_attn_q4kv_split";
-      const bool fast_attn = use_fast_split_attn(hrx_hal_runtime_is_gfx12(rt) != 0,
+      const bool fast_attn_hd64_fp8 =
+          (hrx_hal_runtime_is_gfx12(rt) != 0) && (layer_kv_type(l) == KV_FP8) && (l_hd == 64) &&
+          ((uint32_t)layer_kv_cap[l] >= 16) &&
+          (std::getenv("STRATA_HRX_FAST_ATTN") && *std::getenv("STRATA_HRX_FAST_ATTN")
+               ? std::atoi(std::getenv("STRATA_HRX_FAST_ATTN")) != 0
+               : (layer_kv_loc[l] == LOC_VRAM));
+      const bool fast_attn = !fast_attn_hd64_fp8 &&
+                             use_fast_split_attn(hrx_hal_runtime_is_gfx12(rt) != 0,
                                                  layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0 || layer_kv_type(l) == KV_FP8,
                                                  l_hd, (uint32_t)layer_kv_cap[l],
                                                  layer_kv_loc[l] == LOC_VRAM, std::getenv("STRATA_HRX_FAST_ATTN"));
       std::string ac = "config.def @dt.n_head = " + std::to_string(cfg.n_head) + " : index\nconfig.def @dt.n_kv = " + std::to_string(l_nkv) +
                        " : index\nconfig.def @dt.head_dim = " + std::to_string(l_hd) + " : index\nconfig.def @dt.max_seq = " + std::to_string(cfg.max_seq) +
                        " : index\nconfig.def @dt.kv_split = " + std::to_string(dec_kv_split) + " : index\n";
-      push(list, fast_attn ? get_kernel("dense_decode_attn_gfx12.loom", ac, sp_sym) : get_kernel(sp_mod, dcs, sp_sym),
+      push(list, fast_attn_hd64_fp8
+                     ? get_kernel("dense_decode_attn_hd64_gfx12.loom", ac, "fp8kv_gqa_attn_split_hd64")
+                     : (fast_attn ? get_kernel("dense_decode_attn_gfx12.loom", ac, sp_sym)
+                                  : get_kernel(sp_mod, dcs, sp_sym)),
            {b_q, lw.kcache, lw.vcache, b_kv_part, b_pos, layer_attn_params4[l]});
       if (use_gqa_combine_q8() && (l_hd % 32) == 0 &&
           is_quant_type(tmeta.at(pfx + "attn_output.weight").type)) {
@@ -4773,7 +4800,8 @@ struct DenseTransformerEngine {
           sym == "dt_gqa_attn_q4kv" || sym == "fp8kv_gqa_attn")
         return {it.bufs[3]};
       if (sym == "dt_gqa_attn_f16kv_split" || sym == "dt_gqa_attn_q8kv_split" ||
-          sym == "dt_gqa_attn_q4kv_split" || sym == "fp8kv_gqa_attn_split") return {it.bufs[3]};
+          sym == "dt_gqa_attn_q4kv_split" || sym == "fp8kv_gqa_attn_split" ||
+          sym == "fp8kv_gqa_attn_split_hd64") return {it.bufs[3]};
       if (sym == "dt_gqa_split_combine") return {it.bufs[1]};
       if (sym == "dt_gqa_split_combine_q8_1") return {it.bufs[1]};
       if (sym == "dt_gqa_split_combine_gated_q8_1") return {it.bufs[2]};
