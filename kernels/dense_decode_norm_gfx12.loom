@@ -1677,3 +1677,232 @@ kernel.def target(@rdna4_w32) @dn_res_scaled_prenorm_f32_q8_1_tail_bias() {
   }
   kernel.return
 }
+
+// Fast one-pass register-resident Post-RMSNorm + Residual Add -> Q8_1 (gfx12 Wave32).
+// Drop-in numeric/argument match for @dt_postnorm_res_q8_1 in dense_perf_ext.loom
+// (using this file's @dn.dim / @dn.wg config keys):
+//     x[i] += rmsnorm(delta, post_w, eps)[i]; out_q8 = q8_1(x)
+//     params: view<1xf32> = [eps]
+// Fast path: dim <= 8192 && dim % 256 == 0 (wg == 256); otherwise 2-pass fallback.
+kernel.def target(@rdna4_w32) @dn_postnorm_res_q8_1() {
+  %u = index.constant 1 : index
+  %wg = config.get @dn.wg : index
+  kernel.launch.config workgroups(%u, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%x: buffer, %delta: buffer, %post_w: buffer, %out_q8: buffer, %params: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %c8192 = index.constant 8192 : index
+  %blk_b = index.constant 36 : offset
+  %qs_off = index.constant 4 : offset
+  %c127 = scalar.constant 127.0 : f32
+  %c_neg127 = scalar.constant -127.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %neg_half = scalar.constant -0.5 : f32
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %dim = config.get @dn.dim : index
+  %wg = config.get @dn.wg : index
+  %tid = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %x_na, %d_na, %pw_na, %q_na, %p_na = buffer.assume.noalias %x, %delta, %post_w, %out_q8, %params : buffer, buffer, buffer, buffer, buffer
+  %xv = buffer.view %x_na[%base] : buffer -> view<[%dim]xf32>
+  %dv = buffer.view %d_na[%base] : buffer -> view<[%dim]xf32>
+  %pwv = buffer.view %pw_na[%base] : buffer -> view<[%dim]xf32>
+  %pv = buffer.view %p_na[%base] : buffer -> view<1xf32>
+  %eps = view.load %pv[%c0] : view<1xf32> -> f32
+  %dim_i = index.cast %dim : index to i32
+  %dim_f = scalar.sitofp %dim_i : i32 to f32
+
+  %dim_le_8k = index.cmp ule, %dim, %c8192 : index
+  %dim_rem256 = index.rem %dim, %c256 : index
+  %dim_m256 = index.cmp eq, %dim_rem256, %c0 : index
+  %wg_eq256 = index.cmp eq, %wg, %c256 : index
+  %fast0 = scalar.andi %dim_le_8k, %dim_m256 : i1
+  %is_fast = scalar.andi %fast0, %wg_eq256 : i1
+
+  scf.if %is_fast {
+    // One global round trip: issue all loads before first wait; keep values in registers.
+    %n = index.div %dim, %wg : index
+    %v0 = vector.splatf 0.0 : vector<32xf32>
+    // 4-way split accumulators (const-folded scf.if avoids addf 0.0).
+    %d0, %d1, %d2, %d3, %vd, %vx, %vp = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ad = %v0 : vector<32xf32>, %ax = %v0 : vector<32xf32>, %ap = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>, vector<32xf32>, vector<32xf32>) unroll {
+      %b0 = index.mul %k, %wg : index
+      %i = index.add %b0, %tid : index
+      %v = view.load %dv[%i] : view<[%dim]xf32> -> f32
+      %xe = view.load %xv[%i] : view<[%dim]xf32> -> f32
+      %ge = view.load %pwv[%i] : view<[%dim]xf32> -> f32
+      %ad2 = vector.insert %v into %ad[%k] : f32, vector<32xf32>
+      %ax2 = vector.insert %xe into %ax[%k] : f32, vector<32xf32>
+      %ap2 = vector.insert %ge into %ap[%k] : f32, vector<32xf32>
+      %sq = scalar.mulf<contract> %v, %v : f32
+      %rm = index.rem %k, %c4 : index
+      %m0 = index.cmp eq, %rm, %c0 : index
+      %m1 = index.cmp eq, %rm, %c1 : index
+      %m2 = index.cmp eq, %rm, %c2 : index
+      %m3 = index.cmp eq, %rm, %c3 : index
+      %nd0 = scf.if %m0 -> (f32) {
+        %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+        scf.yield %t : f32
+      } else {
+        scf.yield %acc0 : f32
+      }
+      %nd1 = scf.if %m1 -> (f32) {
+        %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+        scf.yield %t : f32
+      } else {
+        scf.yield %acc1 : f32
+      }
+      %nd2 = scf.if %m2 -> (f32) {
+        %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+        scf.yield %t : f32
+      } else {
+        scf.yield %acc2 : f32
+      }
+      %nd3 = scf.if %m3 -> (f32) {
+        %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+        scf.yield %t : f32
+      } else {
+        scf.yield %acc3 : f32
+      }
+      scf.yield %nd0, %nd1, %nd2, %nd3, %ad2, %ax2, %ap2 : f32, f32, f32, f32, vector<32xf32>, vector<32xf32>, vector<32xf32>
+    }
+    %ss_d_01 = scalar.addf<reassoc|contract> %d0, %d1 : f32
+    %ss_d_23 = scalar.addf<reassoc|contract> %d2, %d3 : f32
+    %ss_d = scalar.addf<reassoc|contract> %ss_d_01, %ss_d_23 : f32
+    %tot_d = kernel.workgroup.reduce<addf> %ss_d : f32
+    %mean_d = scalar.divf %tot_d, %dim_f : f32
+    %ve_d = scalar.addf %mean_d, %eps : f32
+    %rms_d = scalar.sqrtf %ve_d : f32
+    %inv_d = scalar.divf %one, %rms_d : f32
+
+    // x += rmsnorm(delta, post_w)
+    %vy = scf.for %k = [%c0 to %n step %c1](%ay = %v0 : vector<32xf32>) -> (vector<32xf32>) unroll {
+      %b0 = index.mul %k, %wg : index
+      %i = index.add %b0, %tid : index
+      %xv_e = vector.extract %vx[%k] : vector<32xf32> -> f32
+      %dv_e = vector.extract %vd[%k] : vector<32xf32> -> f32
+      %g = vector.extract %vp[%k] : vector<32xf32> -> f32
+      %dn = scalar.mulf %dv_e, %inv_d : f32
+      %dy = scalar.mulf %dn, %g : f32
+      %xn = scalar.addf %xv_e, %dy : f32
+      view.store %xn, %xv[%i] : f32, view<[%dim]xf32>
+      %ay2 = vector.insert %xn into %ay[%k] : f32, vector<32xf32>
+      scf.yield %ay2 : vector<32xf32>
+    }
+
+    // out_q8 = q8_1(x): interleaved subgroup vector reductions across all blocks
+    %ay = vector.absf %vy : vector<32xf32>
+    %amax = kernel.subgroup.reduce<maxnumf> %ay : vector<32xf32>
+    %sx = kernel.subgroup.reduce<addf> %vy : vector<32xf32>
+    %is0 = index.cmp eq, %lane, %c0 : index
+    %vh = scf.for %k = [%c0 to %n step %c1](%ah = %v0 : vector<32xf32>) -> (vector<32xf32>) unroll {
+      %b0 = index.mul %k, %wg : index
+      %i = index.add %b0, %tid : index
+      %qbk = index.div %i, %c32 : index
+      %yk = vector.extract %vy[%k] : vector<32xf32> -> f32
+      %am = vector.extract %amax[%k] : vector<32xf32> -> f32
+      %dq = scalar.divf %am, %c127 : f32
+      %nz = scalar.cmpf ogt, %dq, %zero : f32
+      %inv_dr = scalar.divf %c127, %am : f32
+      %inv_dq = scf.select %nz, %inv_dr, %zero : f32
+      %scaled = scalar.mulf %yk, %inv_dq : f32
+      %cl0 = scalar.maxnumf %scaled, %c_neg127 : f32
+      %cl1 = scalar.minnumf %cl0, %c127 : f32
+      %is_neg = scalar.cmpf olt, %cl1, %zero : f32
+      %bias = scf.select %is_neg, %neg_half, %half : f32
+      %rnd = scalar.addf %cl1, %bias : f32
+      %qi = scalar.fptosi %rnd : f32 to i32
+      %qb = scalar.trunci %qi : i32 to i8
+      %bo = index.scale %qbk, %blk_b : index, offset -> offset
+      %qa = index.add %bo, %qs_off : offset
+      %qv = buffer.view %q_na[%qa] : buffer -> view<32xi8>
+      view.store %qb, %qv[%lane] : i8, view<32xi8>
+      %ah2 = vector.insert %dq into %ah[%k] : f32, vector<32xf32>
+      scf.yield %ah2 : vector<32xf32>
+    }
+    scf.if %is0 {
+      scf.for %k = [%c0 to %n step %c1] unroll {
+        %b0 = index.mul %k, %wg : index
+        %i = index.add %b0, %tid : index
+        %qbk = index.div %i, %c32 : index
+        %bo = index.scale %qbk, %blk_b : index, offset -> offset
+        %hv = buffer.view %q_na[%bo] : buffer -> view<2xf16>
+        %dq = vector.extract %vh[%k] : vector<32xf32> -> f32
+        %s = vector.extract %sx[%k] : vector<32xf32> -> f32
+        %df16 = scalar.fptrunc %dq : f32 to f16
+        %sf16 = scalar.fptrunc %s : f32 to f16
+        %h = vector.from_elements %df16, %sf16 : vector<2xf16>
+        vector.store %h, %hv[%c0] : vector<2xf16>, view<2xf16>
+      }
+    }
+  } else {
+    // 2-pass fallback matching @dt_postnorm_res_q8_1 (dense_perf_ext.loom).
+    %ss_d = scf.for %i = [%tid to %dim step %wg](%acc = %zero : f32) -> (f32) {
+      %v = view.load %dv[%i] : view<[%dim]xf32> -> f32
+      %sq = scalar.mulf<contract> %v, %v : f32
+      %na = scalar.addf<reassoc|contract> %acc, %sq : f32
+      scf.yield %na : f32
+    }
+    %tot_d = kernel.workgroup.reduce<addf> %ss_d : f32
+    %mean_d = scalar.divf %tot_d, %dim_f : f32
+    %ve_d = scalar.addf %mean_d, %eps : f32
+    %rms_d = scalar.sqrtf %ve_d : f32
+    %inv_d = scalar.divf %one, %rms_d : f32
+
+    %nb = index.div %dim, %c32 : index
+    scf.for %b0 = [%c0 to %dim step %wg] {
+      %i = index.add %b0, %tid : index
+      %valid = index.cmp ult, %i, %dim : index
+      %xn = scf.if %valid -> (f32) {
+        %xv_e = view.load %xv[%i] : view<[%dim]xf32> -> f32
+        %dv_e = view.load %dv[%i] : view<[%dim]xf32> -> f32
+        %g = view.load %pwv[%i] : view<[%dim]xf32> -> f32
+        %dn = scalar.mulf %dv_e, %inv_d : f32
+        %dy = scalar.mulf %dn, %g : f32
+        %out = scalar.addf %xv_e, %dy : f32
+        view.store %out, %xv[%i] : f32, view<[%dim]xf32>
+        scf.yield %out : f32
+      } else {
+        scf.yield %zero : f32
+      }
+      %qb_raw = index.div %i, %c32 : index
+      %qb_ok = index.cmp ult, %qb_raw, %nb : index
+      scf.if %qb_ok {
+        %ax = scalar.absf %xn : f32
+        %amax = kernel.subgroup.reduce<maxnumf> %ax : f32
+        %dq = scalar.divf %amax, %c127 : f32
+        %nz = scalar.cmpf ogt, %dq, %zero : f32
+        %inv_dr = scalar.divf %c127, %amax : f32
+        %inv_dq = scf.select %nz, %inv_dr, %zero : f32
+        %scaled = scalar.mulf %xn, %inv_dq : f32
+        %cl0 = scalar.maxnumf %scaled, %c_neg127 : f32
+        %cl1 = scalar.minnumf %cl0, %c127 : f32
+        %is_neg = scalar.cmpf olt, %cl1, %zero : f32
+        %bias = scf.select %is_neg, %neg_half, %half : f32
+        %rnd = scalar.addf %cl1, %bias : f32
+        %qi = scalar.fptosi %rnd : f32 to i32
+        %qb = scalar.trunci %qi : i32 to i8
+        %bo = index.scale %qb_raw, %blk_b : index, offset -> offset
+        %qa = index.add %bo, %qs_off : offset
+        %qv = buffer.view %q_na[%qa] : buffer -> view<32xi8>
+        view.store %qb, %qv[%lane] : i8, view<32xi8>
+        %sx = kernel.subgroup.reduce<addf> %xn : f32
+        %is0 = index.cmp eq, %lane, %c0 : index
+        scf.if %is0 {
+          %hv = buffer.view %q_na[%bo] : buffer -> view<2xf16>
+          %df16 = scalar.fptrunc %dq : f32 to f16
+          %sf16 = scalar.fptrunc %sx : f32 to f16
+          %h = vector.from_elements %df16, %sf16 : vector<2xf16>
+          vector.store %h, %hv[%c0] : vector<2xf16>, view<2xf16>
+        }
+      }
+    }
+  }
+  kernel.return
+}

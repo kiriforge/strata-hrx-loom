@@ -2429,6 +2429,490 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_causal_f16_f16kv_hd128() {
   kernel.return
 }
 
+// Fast F16KV staging with workgroup-uniform nowrap (kv_end <= kv_cap) & full-tile fast path:
+// global_load_b128 (vector<8xf16>) x 2 -> ds_write_b128, zero index.rem when no_wrap is true!
+func.def inline @wa_stage_kv64x64_f16_vec8_nw(
+    %kv_na: buffer, %max_seq: index, %kv_cap: index, %nkv: index, %hd: index,
+    %kh: index, %kv_base: index, %kv_limit: index, %d0: index,
+    %kv_lds: view<64x72xf16>, %tid: index, %no_wrap: i1, %is_full: i1) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %zf8 = vector.splatf 0.0 : vector<8xf16>
+  %kv_v = buffer.view %kv_na[%base] : buffer -> view<[%max_seq]x[%nkv]x[%hd]xf16>
+  %r0 = index.div %tid, %c8 : index
+  %cg = index.rem %tid, %c8 : index
+  %col = index.mul %cg, %c8 : index
+  %gcol = index.add %d0, %col : index
+  %fast_ok = scalar.andi %no_wrap, %is_full : i1
+  scf.if %fast_ok {
+    %lr1 = index.add %r0, %c32 : index
+    %gr0 = index.add %kv_base, %r0 : index
+    %gr1 = index.add %kv_base, %lr1 : index
+    %sl0 = index.assume %gr0 [ge(%gr0, 0), lt(%gr0, %max_seq)] : index
+    %sl1 = index.assume %gr1 [ge(%gr1, 0), lt(%gr1, %max_seq)] : index
+    %hf0 = vector.load %kv_v[%sl0, %kh, %gcol] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> vector<8xf16>
+    %hf1 = vector.load %kv_v[%sl1, %kh, %gcol] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> vector<8xf16>
+    vector.store %hf0, %kv_lds[%r0, %col] : vector<8xf16>, view<64x72xf16>
+    vector.store %hf1, %kv_lds[%lr1, %col] : vector<8xf16>, view<64x72xf16>
+  } else {
+    scf.for %it = [%c0 to %c2 step %c1] unroll {
+      %r_add = index.mul %it, %c32 : index
+      %lr = index.add %r0, %r_add : index
+      %gr = index.add %kv_base, %lr : index
+      %gr_ok = index.cmp ult, %gr, %kv_limit : index
+      %vh = scf.if %gr_ok -> (vector<8xf16>) {
+        %sl_r = index.rem %gr, %kv_cap : index
+        %sl = index.assume %sl_r [ge(%sl_r, 0), lt(%sl_r, %max_seq)] : index
+        %hf = vector.load %kv_v[%sl, %kh, %gcol] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> vector<8xf16>
+        scf.yield %hf : vector<8xf16>
+      } else {
+        scf.yield %zf8 : vector<8xf16>
+      }
+      vector.store %vh, %kv_lds[%lr, %col] : vector<8xf16>, view<64x72xf16>
+    }
+  }
+  func.return
+}
+
+// Fast Phase C step for F16KV keeping O in WMMA fragment layout (vector<8xf32>) across KV loop:
+// Eliminates per-tile my_tv transpose + subgroup barrier + extra workgroup barrier (4x per KV tile for HD=256).
+func.def inline @wa_phase_c_step64_f16_frag_vec8(
+    %vc_na: buffer, %max_seq: index, %kv_cap: index, %nkv: index, %hd: index,
+    %kh: index, %kv_base: index, %kv_end: index, %d0: index,
+    %qp_lv: view<32x72xf16>, %kv_lv: view<64x72xf16>,
+    %tid: index, %wm16: index, %wn16: index,
+    %al_v: vector<8xf32>, %o_in: vector<8xf32>,
+    %no_wrap: i1, %is_full: i1) -> (vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+
+  func.call @wa_stage_kv64x64_f16_vec8_nw(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %d0, %kv_lv, %tid, %no_wrap, %is_full)
+      : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, index, i1, i1) -> ()
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  %o_sc = vector.mulf<contract> %o_in, %al_v : vector<8xf32>
+  %o_init = vector.fragment<init> %o_sc shape [%c16, %c16] : vector<8xf32>
+
+  %pa0 = vector.fragment.load<lhs> %qp_lv[%wm16, %c0] shape [%c16, %c16] : view<32x72xf16> -> vector<8xf16>
+  %vb0 = vector.fragment.load<rhs> %kv_lv[%c0, %wn16] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
+  %m0 = vector.mma %pa0, %vb0, %o_init : vector<8xf16>, vector<8xf16>, vector<8xf32>
+  %pa1 = vector.fragment.load<lhs> %qp_lv[%wm16, %c16] shape [%c16, %c16] : view<32x72xf16> -> vector<8xf16>
+  %vb1 = vector.fragment.load<rhs> %kv_lv[%c16, %wn16] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
+  %m1 = vector.mma %pa1, %vb1, %m0 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+  %pa2 = vector.fragment.load<lhs> %qp_lv[%wm16, %c32] shape [%c16, %c16] : view<32x72xf16> -> vector<8xf16>
+  %vb2 = vector.fragment.load<rhs> %kv_lv[%c32, %wn16] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
+  %m2 = vector.mma %pa2, %vb2, %m1 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+  %pa3 = vector.fragment.load<lhs> %qp_lv[%wm16, %c48] shape [%c16, %c16] : view<32x72xf16> -> vector<8xf16>
+  %vb3 = vector.fragment.load<rhs> %kv_lv[%c48, %wn16] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
+  %m3 = vector.mma %pa3, %vb3, %m2 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.return %m3 : vector<8xf32>
+}
+
+// Epilogue transpose of one 16x16 WMMA result fragment through subgroup-private my_tv (1024 B/wave).
+func.def inline @wa_transpose_and_store_tile_f16(
+    %o_na: buffer, %max_m: index, %nh: index, %hd: index,
+    %my_tv: view<16x16xf32>, %frag: vector<8xf32>,
+    %gr0: index, %gr1: index, %h: index, %col: index,
+    %lr0: index, %lr1: index, %lc4: index,
+    %ok_r0: i1, %ok_r1: i1, %inv0_v: vector<4xf32>, %inv1_v: vector<4xf32>) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%max_m]x[%nh]x[%hd]xf16>
+  vector.fragment.store<result> %frag, %my_tv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
+  %pva = vector.load %my_tv[%lr0, %lc4] : view<16x16xf32> -> vector<4xf32>
+  %pvb = vector.load %my_tv[%lr1, %lc4] : view<16x16xf32> -> vector<4xf32>
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
+  scf.if %ok_r0 {
+    %y0 = vector.mulf %pva, %inv0_v : vector<4xf32>
+    %h0 = vector.fptrunc %y0 : vector<4xf32> to vector<4xf16>
+    vector.store %h0, %ov[%gr0, %h, %col] : vector<4xf16>, view<[%max_m]x[%nh]x[%hd]xf16>
+  }
+  scf.if %ok_r1 {
+    %y1 = vector.mulf %pvb, %inv1_v : vector<4xf32>
+    %h1 = vector.fptrunc %y1 : vector<4xf32> to vector<4xf16>
+    vector.store %h1, %ov[%gr1, %h, %col] : vector<4xf16>, view<[%max_m]x[%nh]x[%hd]xf16>
+  }
+  func.return
+}
+
+// Fast Q staging with workgroup-uniform q_full (q_base + 32 <= ma) batched b128 load x 2.
+func.def inline @wa_stage_q32x64_fast(%q_na: buffer, %max_m: index, %nh: index, %hd: index,
+                                      %h: index, %q_base: index, %ma: index, %d0: index,
+                                      %qp_lds: view<32x72xf16>, %tid: index, %q_full: i1) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %zf4 = vector.splatf 0.0 : vector<4xf16>
+  %qv = buffer.view %q_na[%base] : buffer -> view<[%max_m]x[%nh]x[%hd]xf32>
+  %r0 = index.div %tid, %c16 : index
+  %cg = index.rem %tid, %c16 : index
+  %col = index.mul %cg, %c4 : index
+  %gcol = index.add %d0, %col : index
+  scf.if %q_full {
+    %lr1 = index.add %r0, %c16 : index
+    %gr0 = index.add %q_base, %r0 : index
+    %gr1 = index.add %q_base, %lr1 : index
+    %vf0 = vector.load %qv[%gr0, %h, %gcol] : view<[%max_m]x[%nh]x[%hd]xf32> -> vector<4xf32>
+    %vf1 = vector.load %qv[%gr1, %h, %gcol] : view<[%max_m]x[%nh]x[%hd]xf32> -> vector<4xf32>
+    %hf0 = vector.fptrunc %vf0 : vector<4xf32> to vector<4xf16>
+    %hf1 = vector.fptrunc %vf1 : vector<4xf32> to vector<4xf16>
+    vector.store %hf0, %qp_lds[%r0, %col] : vector<4xf16>, view<32x72xf16>
+    vector.store %hf1, %qp_lds[%lr1, %col] : vector<4xf16>, view<32x72xf16>
+  } else {
+    scf.for %it = [%c0 to %c2 step %c1] unroll {
+      %r_add = index.mul %it, %c16 : index
+      %lr = index.add %r0, %r_add : index
+      %gr = index.add %q_base, %lr : index
+      %ok = index.cmp ult, %gr, %ma : index
+      %vh = scf.if %ok -> (vector<4xf16>) {
+        %vf = vector.load %qv[%gr, %h, %gcol] : view<[%max_m]x[%nh]x[%hd]xf32> -> vector<4xf32>
+        %hf = vector.fptrunc %vf : vector<4xf32> to vector<4xf16>
+        scf.yield %hf : vector<4xf16>
+      } else {
+        scf.yield %zf4 : vector<4xf16>
+      }
+      vector.store %vh, %qp_lds[%lr, %col] : vector<4xf16>, view<32x72xf16>
+    }
+  }
+  func.return
+}
+
+// Fast specialized causal FA2 for F16 KV (HD = 64/128/256):
+//   - Uses wa_stage_kv64x64_f16_vec8_nw (global_load_b128 x 2, nowrap & full-tile fast paths)
+//   - Keeps O in WMMA fragment layout (4 x vector<8xf32>) across KV loop
+//     -> eliminates per-tile my_tv transpose + subgroup barriers + 4 workgroup barriers/tile (22 -> 18)
+//   - Hoists alpha vector<8xf32> once before Phase C steps
+func.def inline @wa_fa2_gqa_f16kv_fast(%q: buffer, %k_cache: buffer, %v_cache: buffer, %out_f16: buffer, %params4: buffer, %meta: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c31 = index.constant 31 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %c192 = index.constant 192 : index
+  %c256 = index.constant 256 : index
+  %c0_i = scalar.constant 0 : i32
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %neg_inf = scalar.constant -1e+30 : f32
+  %z8 = vector.splatf 0.0 : vector<8xf32>
+
+  %nh = config.get @wa.n_head : index
+  %nkv = config.get @wa.n_kv : index
+  %hd = config.get @wa.head_dim : index
+  %max_seq = config.get @wa.max_seq : index
+  %max_m = config.get @wa.max_m : index
+  %gqa = index.div %nh, %nkv : index
+  %is_hd_ge128 = index.cmp uge, %hd, %c128 : index
+  %is_hd256 = index.cmp eq, %hd, %c256 : index
+
+  %qp_lds_b = index.constant 4608 : offset
+  %kv_lds_b = index.constant 9216 : offset
+  %ml_lds_b = index.constant 384 : offset
+  %qp_lds = buffer.alloca<workgroup> align(16) %qp_lds_b : buffer
+  %kv_lds = buffer.alloca<workgroup> align(16) %kv_lds_b : buffer
+  %ml_lds = buffer.alloca<workgroup> align(16) %ml_lds_b : buffer
+
+  %h = kernel.workgroup.id<x> : index
+  %by = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %sg0 = kernel.subgroup.id : index
+  %sg = index.assume %sg0 [range(%sg0, 0, 7)] : index
+  %lane = kernel.subgroup.lane.id : index
+
+  %q_na, %kc_na, %vc_na, %o_na, %p_na, %mt_na = buffer.assume.noalias %q, %k_cache, %v_cache, %out_f16, %params4, %meta : buffer, buffer, buffer, buffer, buffer, buffer
+  %mtv = buffer.view %mt_na[%base] : buffer -> view<4xi32>
+  %ma_i = view.load %mtv[%c0] : view<4xi32> -> i32
+  %ma_raw = index.cast %ma_i : i32 to index
+  %ma = index.assume %ma_raw [ge(%ma_raw, 0), le(%ma_raw, %max_m)] : index
+  %q_base = index.mul %by, %c32 : index
+  %wg_ok = index.cmp ult, %q_base, %ma : index
+  scf.if %wg_ok {
+    %kh = index.div %h, %gqa : index
+    %bp_i = view.load %mtv[%c1] : view<4xi32> -> i32
+    %bp = index.cast %bp_i : i32 to index
+
+    %pv = buffer.view %p_na[%base] : buffer -> view<4xf32>
+    %pvi = buffer.view %p_na[%base] : buffer -> view<4xi32>
+    %scale = view.load %pv[%c0] : view<4xf32> -> f32
+    %softcap = view.load %pv[%c1] : view<4xf32> -> f32
+    %swa_i = view.load %pvi[%c2] : view<4xi32> -> i32
+    %cap_i = view.load %pvi[%c3] : view<4xi32> -> i32
+    %use_cap = scalar.cmpf ogt, %softcap, %zero : f32
+    %use_swa = scalar.cmpi sgt, %swa_i, %c0_i : i32
+    %swa_idx = index.cast %swa_i : i32 to index
+    %cap_pos = scalar.cmpi sgt, %cap_i, %c0_i : i32
+    %cap_cast = index.cast %cap_i : i32 to index
+    %kv_cap_r = scf.select %cap_pos, %cap_cast, %max_seq : index
+    %kv_cap = index.assume %kv_cap_r [ge(%kv_cap_r, 1), le(%kv_cap_r, %max_seq)] : index
+
+    %qp_lv = buffer.view %qp_lds[%base] : buffer -> view<32x72xf16>
+    %kv_lv = buffer.view %kv_lds[%base] : buffer -> view<64x72xf16>
+    %kt_layout = encoding.layout.strided [1, 72] : encoding<layout>
+    %kt_lv = buffer.view %kv_lds[%base] : buffer -> view<72x64xf16, %kt_layout>
+    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x68xf32>
+    %ml_lv = buffer.view %ml_lds[%base] : buffer -> view<32x3xf32>
+
+    %is_r32 = index.cmp ult, %tid, %c32 : index
+    scf.if %is_r32 {
+      view.store %neg_inf, %ml_lv[%tid, %c0] : f32, view<32x3xf32>
+      view.store %zero, %ml_lv[%tid, %c1] : f32, view<32x3xf32>
+      view.store %zero, %ml_lv[%tid, %c2] : f32, view<32x3xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    %q_last_raw = index.add %q_base, %c31 : index
+    %ma_m1 = index.sub %ma, %c1 : index
+    %q_last_lt = index.cmp ult, %q_last_raw, %ma_m1 : index
+    %q_last = scf.select %q_last_lt, %q_last_raw, %ma_m1 : index
+    %pos_max_raw = index.add %bp, %q_last : index
+    %pos_max = index.assume %pos_max_raw [ge(%pos_max_raw, 0), lt(%pos_max_raw, %max_seq)] : index
+    %kv_end = index.add %pos_max, %c1 : index
+    %no_wrap = index.cmp ule, %kv_end, %kv_cap : index
+    %q_end_b = index.add %q_base, %c32 : index
+    %q_full = index.cmp ule, %q_end_b, %ma : index
+
+    %pos_min_raw = index.add %bp, %q_base : index
+    %pos_min = index.assume %pos_min_raw [ge(%pos_min_raw, 0), lt(%pos_min_raw, %max_seq)] : index
+    %min_end = index.add %pos_min, %c1 : index
+    %swa_act_min = index.cmp ugt, %min_end, %swa_idx : index
+    %swa_on_min = scalar.andi %use_swa, %swa_act_min : i1
+    %t_swa_min = index.sub %min_end, %swa_idx : index
+    %kv_start_raw = scf.select %swa_on_min, %t_swa_min, %c0 : index
+    %kv_blk_start = index.div %kv_start_raw, %c64 : index
+    %kv_start = index.mul %kv_blk_start, %c64 : index
+
+    %sg_m = index.div %sg, %c4 : index
+    %sg_n = index.rem %sg, %c4 : index
+    %wm16 = index.mul %sg_m, %c16 : index
+    %wn16 = index.mul %sg_n, %c16 : index
+    %r_sg0 = index.mul %sg, %c4 : index
+    %l_hi = index.add %lane, %c32 : index
+    %is_l0 = index.cmp eq, %lane, %c0 : index
+
+    %r_half = index.div %lane, %c16 : index
+    %r_off8 = index.mul %r_half, %c8 : index
+    %r_al_base = index.add %wm16, %r_off8 : index
+    %r_al1 = index.add %r_al_base, %c1 : index
+    %r_al2 = index.add %r_al_base, %c2 : index
+    %r_al3 = index.add %r_al_base, %c3 : index
+    %r_al4 = index.add %r_al_base, %c4 : index
+    %r_al5 = index.add %r_al_base, %c5 : index
+    %r_al6 = index.add %r_al_base, %c6 : index
+    %r_al7 = index.add %r_al_base, %c7 : index
+
+    %lr0 = index.div %lane, %c4 : index
+    %lr1 = index.add %lr0, %c8 : index
+    %lc_g = index.rem %lane, %c4 : index
+    %lc4 = index.mul %lc_g, %c4 : index
+    %row0 = index.add %wm16, %lr0 : index
+    %row1 = index.add %wm16, %lr1 : index
+    %c1024_o = index.constant 1024 : offset
+    %sg_off = index.scale %sg, %c1024_o : index, offset -> offset
+    %my_tv = buffer.view %kv_lds[%sg_off] : buffer -> view<16x16xf32>
+
+    %f0, %f1, %f2, %f3 = scf.for %kv_base = [%kv_start to %kv_end step %c64](
+      %o0 = %z8 : vector<8xf32>, %o1 = %z8 : vector<8xf32>,
+      %o2 = %z8 : vector<8xf32>, %o3 = %z8 : vector<8xf32>
+    ) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+      %kv_base_p64 = index.add %kv_base, %c64 : index
+      %is_full = index.cmp ule, %kv_base_p64, %kv_end : index
+
+      // Phase A: S[32, 64] = Q[32, HD] @ K[64, HD]^T
+      %s_init = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
+      %s_acc = scf.for %d0 = [%c0 to %hd step %c64](%sa = %s_init : vector<8xf32>) -> (vector<8xf32>) {
+        func.call @wa_stage_q32x64_fast(%q_na, %max_m, %nh, %hd, %h, %q_base, %ma, %d0, %qp_lv, %tid, %q_full) : (buffer, index, index, index, index, index, index, index, view<32x72xf16>, index, i1) -> ()
+        func.call @wa_stage_kv64x64_f16_vec8_nw(%kc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %d0, %kv_lv, %tid, %no_wrap, %is_full) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, index, i1, i1) -> ()
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        %qa0 = vector.fragment.load<lhs> %qp_lv[%wm16, %c0] shape [%c16, %c16] : view<32x72xf16> -> vector<8xf16>
+        %kb0 = vector.fragment.load<rhs> %kt_lv[%c0, %wn16] shape [%c16, %c16] : view<72x64xf16, %kt_layout> -> vector<8xf16>
+        %m0 = vector.mma %qa0, %kb0, %sa : vector<8xf16>, vector<8xf16>, vector<8xf32>
+        %qa1 = vector.fragment.load<lhs> %qp_lv[%wm16, %c16] shape [%c16, %c16] : view<32x72xf16> -> vector<8xf16>
+        %kb1 = vector.fragment.load<rhs> %kt_lv[%c16, %wn16] shape [%c16, %c16] : view<72x64xf16, %kt_layout> -> vector<8xf16>
+        %m1 = vector.mma %qa1, %kb1, %m0 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+        %qa2 = vector.fragment.load<lhs> %qp_lv[%wm16, %c32] shape [%c16, %c16] : view<32x72xf16> -> vector<8xf16>
+        %kb2 = vector.fragment.load<rhs> %kt_lv[%c32, %wn16] shape [%c16, %c16] : view<72x64xf16, %kt_layout> -> vector<8xf16>
+        %m2 = vector.mma %qa2, %kb2, %m1 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+        %qa3 = vector.fragment.load<lhs> %qp_lv[%wm16, %c48] shape [%c16, %c16] : view<32x72xf16> -> vector<8xf16>
+        %kb3 = vector.fragment.load<rhs> %kt_lv[%c48, %wn16] shape [%c16, %c16] : view<72x64xf16, %kt_layout> -> vector<8xf16>
+        %m3 = vector.mma %qa3, %kb3, %m2 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        scf.yield %m3 : vector<8xf32>
+      }
+      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x68xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+      // Phase B: Online Softmax
+      %kp0 = index.add %kv_base, %lane : index
+      %kp1 = index.add %kv_base, %l_hi : index
+      scf.for %ri = [%c0 to %c4 step %c1] {
+        %r = index.add %r_sg0, %ri : index
+        %gr = index.add %q_base, %r : index
+        %q_pos = index.add %bp, %gr : index
+        %q_end = index.add %q_pos, %c1 : index
+        %swa_act = index.cmp ugt, %q_end, %swa_idx : index
+        %swa_on = scalar.andi %use_swa, %swa_act : i1
+        %t_swa_r = index.sub %q_end, %swa_idx : index
+        %r_start = scf.select %swa_on, %t_swa_r, %c0 : index
+        %r_in_m = index.cmp ult, %gr, %ma : index
+
+        %v0_raw = view.load %s_lv[%r, %lane] : view<32x68xf32> -> f32
+        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x68xf32> -> f32
+        %sc0_0 = scalar.mulf %v0_raw, %scale : f32
+        %sc1_0 = scalar.mulf %v1_raw, %scale : f32
+        %sc0_c, %sc1_c = scf.if %use_cap -> (f32, f32) {
+          %r0_c = scalar.divf %sc0_0, %softcap : f32
+          %th0 = func.call @wa_tanh(%r0_c) : (f32) -> (f32)
+          %c0_v = scalar.mulf %softcap, %th0 : f32
+          %r1_c = scalar.divf %sc1_0, %softcap : f32
+          %th1 = func.call @wa_tanh(%r1_c) : (f32) -> (f32)
+          %c1_v = scalar.mulf %softcap, %th1 : f32
+          scf.yield %c0_v, %c1_v : f32, f32
+        } else {
+          scf.yield %sc0_0, %sc1_0 : f32, f32
+        }
+        %ok0_a = index.cmp uge, %kp0, %r_start : index
+        %ok0_b = index.cmp ult, %kp0, %q_end : index
+        %ok0_c = scalar.andi %ok0_a, %ok0_b : i1
+        %ok0 = scalar.andi %ok0_c, %r_in_m : i1
+        %ok1_a = index.cmp uge, %kp1, %r_start : index
+        %ok1_b = index.cmp ult, %kp1, %q_end : index
+        %ok1_c = scalar.andi %ok1_a, %ok1_b : i1
+        %ok1 = scalar.andi %ok1_c, %r_in_m : i1
+
+        %sc0 = scf.select %ok0, %sc0_c, %neg_inf : f32
+        %sc1 = scf.select %ok1, %sc1_c, %neg_inf : f32
+        %lmax = scalar.maxnumf %sc0, %sc1 : f32
+        %rmax = kernel.subgroup.reduce<maxnumf> %lmax : f32
+        %m_old = view.load %ml_lv[%r, %c0] : view<32x3xf32> -> f32
+        %l_old = view.load %ml_lv[%r, %c1] : view<32x3xf32> -> f32
+        %m_new = scalar.maxnumf %m_old, %rmax : f32
+        %dm = scalar.subf %m_old, %m_new : f32
+        %alpha_raw = scalar.expf<afn> %dm : f32
+        %has_any = scalar.cmpf ogt, %m_new, %neg_inf : f32
+        %alpha = scf.select %has_any, %alpha_raw, %zero : f32
+        %d0_e = scalar.subf %sc0, %m_new : f32
+        %d1_e = scalar.subf %sc1, %m_new : f32
+        %e0_r = scalar.expf<afn> %d0_e : f32
+        %e1_r = scalar.expf<afn> %d1_e : f32
+        %p0 = scf.select %ok0, %e0_r, %zero : f32
+        %p1 = scf.select %ok1, %e1_r, %zero : f32
+        %p01 = scalar.addf %p0, %p1 : f32
+        %rsum = kernel.subgroup.reduce<addf> %p01 : f32
+        %l_sc = scalar.mulf %l_old, %alpha : f32
+        %l_new = scalar.addf %l_sc, %rsum : f32
+
+        %p0_h = scalar.fptrunc %p0 : f32 to f16
+        %p1_h = scalar.fptrunc %p1 : f32 to f16
+        view.store %p0_h, %qp_lv[%r, %lane] : f16, view<32x72xf16>
+        view.store %p1_h, %qp_lv[%r, %l_hi] : f16, view<32x72xf16>
+        scf.if %is_l0 {
+          view.store %m_new, %ml_lv[%r, %c0] : f32, view<32x3xf32>
+          view.store %l_new, %ml_lv[%r, %c1] : f32, view<32x3xf32>
+          view.store %alpha, %ml_lv[%r, %c2] : f32, view<32x3xf32>
+        }
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+      // Phase C: Hoist alpha ONCE (RDNA4 gfx12 Wave32 WMMA D layout: row = wm16 + (lane/16)*8 + j)
+      %al0 = view.load %ml_lv[%r_al_base, %c2] : view<32x3xf32> -> f32
+      %al1 = view.load %ml_lv[%r_al1, %c2] : view<32x3xf32> -> f32
+      %al2 = view.load %ml_lv[%r_al2, %c2] : view<32x3xf32> -> f32
+      %al3 = view.load %ml_lv[%r_al3, %c2] : view<32x3xf32> -> f32
+      %al4 = view.load %ml_lv[%r_al4, %c2] : view<32x3xf32> -> f32
+      %al5 = view.load %ml_lv[%r_al5, %c2] : view<32x3xf32> -> f32
+      %al6 = view.load %ml_lv[%r_al6, %c2] : view<32x3xf32> -> f32
+      %al7 = view.load %ml_lv[%r_al7, %c2] : view<32x3xf32> -> f32
+      %al_v = vector.from_elements %al0, %al1, %al2, %al3, %al4, %al5, %al6, %al7 : vector<8xf32>
+
+      %n0 = func.call @wa_phase_c_step64_f16_frag_vec8(
+          %vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c0,
+          %qp_lv, %kv_lv, %tid, %wm16, %wn16, %al_v, %o0, %no_wrap, %is_full) : (
+          buffer, index, index, index, index, index, index, index, index,
+          view<32x72xf16>, view<64x72xf16>, index, index, index,
+          vector<8xf32>, vector<8xf32>, i1, i1) -> (vector<8xf32>)
+      %n1 = scf.if %is_hd_ge128 -> (vector<8xf32>) {
+        %t1 = func.call @wa_phase_c_step64_f16_frag_vec8(
+            %vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c64,
+            %qp_lv, %kv_lv, %tid, %wm16, %wn16, %al_v, %o1, %no_wrap, %is_full) : (
+            buffer, index, index, index, index, index, index, index, index,
+            view<32x72xf16>, view<64x72xf16>, index, index, index,
+            vector<8xf32>, vector<8xf32>, i1, i1) -> (vector<8xf32>)
+        scf.yield %t1 : vector<8xf32>
+      } else {
+        scf.yield %o1 : vector<8xf32>
+      }
+      %n2, %n3 = scf.if %is_hd256 -> (vector<8xf32>, vector<8xf32>) {
+        %t2 = func.call @wa_phase_c_step64_f16_frag_vec8(
+            %vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c128,
+            %qp_lv, %kv_lv, %tid, %wm16, %wn16, %al_v, %o2, %no_wrap, %is_full) : (
+            buffer, index, index, index, index, index, index, index, index,
+            view<32x72xf16>, view<64x72xf16>, index, index, index,
+            vector<8xf32>, vector<8xf32>, i1, i1) -> (vector<8xf32>)
+        %t3 = func.call @wa_phase_c_step64_f16_frag_vec8(
+            %vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c192,
+            %qp_lv, %kv_lv, %tid, %wm16, %wn16, %al_v, %o3, %no_wrap, %is_full) : (
+            buffer, index, index, index, index, index, index, index, index,
+            view<32x72xf16>, view<64x72xf16>, index, index, index,
+            vector<8xf32>, vector<8xf32>, i1, i1) -> (vector<8xf32>)
+        scf.yield %t2, %t3 : vector<8xf32>, vector<8xf32>
+      } else {
+        scf.yield %o2, %o3 : vector<8xf32>, vector<8xf32>
+      }
+      scf.yield %n0, %n1, %n2, %n3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+    }
+
+    // Epilogue: transpose WMMA fragments once per tile through subgroup-private my_tv
+    %gr0 = index.add %q_base, %row0 : index
+    %gr1 = index.add %q_base, %row1 : index
+    %col0 = index.add %wn16, %lc4 : index
+    %col1 = index.add %c64, %col0 : index
+    %col2 = index.add %c128, %col0 : index
+    %col3 = index.add %c192, %col0 : index
+
+    %ok_r0 = index.cmp ult, %gr0, %ma : index
+    %ok_r1 = index.cmp ult, %gr1, %ma : index
+    %l0 = view.load %ml_lv[%row0, %c1] : view<32x3xf32> -> f32
+    %l1 = view.load %ml_lv[%row1, %c1] : view<32x3xf32> -> f32
+    %inv0 = scalar.divf %one, %l0 : f32
+    %inv1 = scalar.divf %one, %l1 : f32
+    %inv0_v = vector.splat %inv0 : vector<4xf32>
+    %inv1_v = vector.splat %inv1 : vector<4xf32>
+
+    func.call @wa_transpose_and_store_tile_f16(%o_na, %max_m, %nh, %hd, %my_tv, %f0, %gr0, %gr1, %h, %col0, %lr0, %lr1, %lc4, %ok_r0, %ok_r1, %inv0_v, %inv1_v) : (buffer, index, index, index, view<16x16xf32>, vector<8xf32>, index, index, index, index, index, index, index, i1, i1, vector<4xf32>, vector<4xf32>) -> ()
+    scf.if %is_hd_ge128 {
+      func.call @wa_transpose_and_store_tile_f16(%o_na, %max_m, %nh, %hd, %my_tv, %f1, %gr0, %gr1, %h, %col1, %lr0, %lr1, %lc4, %ok_r0, %ok_r1, %inv0_v, %inv1_v) : (buffer, index, index, index, view<16x16xf32>, vector<8xf32>, index, index, index, index, index, index, index, i1, i1, vector<4xf32>, vector<4xf32>) -> ()
+    }
+    scf.if %is_hd256 {
+      func.call @wa_transpose_and_store_tile_f16(%o_na, %max_m, %nh, %hd, %my_tv, %f2, %gr0, %gr1, %h, %col2, %lr0, %lr1, %lc4, %ok_r0, %ok_r1, %inv0_v, %inv1_v) : (buffer, index, index, index, view<16x16xf32>, vector<8xf32>, index, index, index, index, index, index, index, i1, i1, vector<4xf32>, vector<4xf32>) -> ()
+      func.call @wa_transpose_and_store_tile_f16(%o_na, %max_m, %nh, %hd, %my_tv, %f3, %gr0, %gr1, %h, %col3, %lr0, %lr1, %lc4, %ok_r0, %ok_r1, %inv0_v, %inv1_v) : (buffer, index, index, index, view<16x16xf32>, vector<8xf32>, index, index, index, index, index, index, index, i1, i1, vector<4xf32>, vector<4xf32>) -> ()
+    }
+  }
+  func.return
+}
+
 kernel.def target(@rdna4_w32) @wmma_fa2_gqa_causal_f16_f16kv() {
   %u = index.constant 1 : index
   %c31 = index.constant 31 : index
@@ -2440,8 +2924,7 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_causal_f16_f16kv() {
   %gy = index.div %mp31, %c32 : index
   kernel.launch.config workgroups(%nh, %gy, %u) workgroup_size(%c256, %u, %u) : index
 } launch(%q: buffer, %k_cache: buffer, %v_cache: buffer, %out_f16: buffer, %params4: buffer, %meta: buffer) {
-  %m1 = index.constant 1 : index
-  func.call @wa_fa2_gqa_core(%q, %k_cache, %v_cache, %out_f16, %params4, %meta, %m1) : (buffer, buffer, buffer, buffer, buffer, buffer, index) -> ()
+  func.call @wa_fa2_gqa_f16kv_fast(%q, %k_cache, %v_cache, %out_f16, %params4, %meta) : (buffer, buffer, buffer, buffer, buffer, buffer) -> ()
   kernel.return
 }
 

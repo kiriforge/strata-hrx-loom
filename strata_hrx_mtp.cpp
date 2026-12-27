@@ -1572,6 +1572,16 @@ struct Engine {
   hrx_hal_buffer_t* pf_hclo_f16 = nullptr;
   hrx_hal_buffer_t* pf_sh_f16 = nullptr;
   hrx_hal_buffer_t* pf_inter_f16 = nullptr;
+  bool pf_moe_fp8 = false;
+  hrx_hal_buffer_t* b_exp_amax_g[40] = {};
+  hrx_hal_buffer_t* b_exp_amax_u[40] = {};
+  hrx_hal_buffer_t* b_exp_amax_d[40] = {};
+  hrx_hal_buffer_t* pf_mixed_f8 = nullptr;
+  hrx_hal_buffer_t* pf_mixed_f8_scale = nullptr;
+  hrx_hal_buffer_t* pf_inter_f8 = nullptr;
+  hrx_hal_buffer_t* pf_inter_f8_scale = nullptr;
+  hrx_hal_buffer_t* b_amax_meta_gu = nullptr;
+  hrx_hal_buffer_t* b_amax_meta_dn = nullptr;
   hrx_hal_buffer_t* pf_emb = nullptr;
   hrx_hal_buffer_t* pf_R_mtp = nullptr;
   hrx_hal_buffer_t* pf_mtp_e_q8 = nullptr;
@@ -1884,6 +1894,10 @@ struct Engine {
 
   static bool is_kquant_moe(uint32_t t) {
     return t == GGML_IQ4_XS || t == GGML_Q4_K || t == GGML_Q5_K;
+  }
+
+  static bool is_mf8_iq_type(uint32_t t) {
+    return t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_IQ3_XXS || t == GGML_IQ3_S;
   }
 
   hrx_hal_buffer_t* moe_aux_buf(uint32_t t) {
@@ -4192,6 +4206,19 @@ struct Engine {
     return os.str();
   }
 
+  std::string base_mf8_cfg() const {
+    std::ostringstream os;
+    os << "config.def @mf8.n_exp = 256 : index\n"
+       << "config.def @mf8.gu_rows = 512 : index\n"
+       << "config.def @mf8.gu_bpr = 8 : index\n"
+       << "config.def @mf8.dn_rows = 2048 : index\n"
+       << "config.def @mf8.dn_bpr = 2 : index\n"
+       << "config.def @mf8.max_m = " << pf_max_m << " : index\n"
+       << "config.def @mf8.topk = 8 : index\n"
+       << "config.def @mf8.wg = 256 : index\n";
+    return os.str();
+  }
+
   void push_pf_moe_gu(std::vector<DispatchItem>& list, uint32_t gu_type,
                       hrx_hal_buffer_t* wg, hrx_hal_buffer_t* wu) {
     if (use_pf_wmma) {
@@ -4255,10 +4282,12 @@ struct Engine {
     auto is_ro = [&](hrx_hal_buffer_t* b) -> bool {
       if (b == b_iq3s_grid || b == b_iq2s_grid || b == b_iq2xs_grid || b == b_iq2xxs_grid ||
           b == b_iq3xxs_grid || b == b_iq1s_grid || b == b_iq4nl_lut || b == b_iq4xs_pair ||
-          b == b_cos_sin || b == b_pos || b == pf_meta || b == pf_ple_emb || b == pf_emb) return true;
+          b == b_cos_sin || b == b_pos || b == pf_meta || b == pf_ple_emb || b == pf_emb ||
+          b == b_amax_meta_gu || b == b_amax_meta_dn) return true;
       for (const auto& kv : weights) if (kv.second == b) return true;
       for (int l = 0; l < 40; ++l) {
-        if (b == b_hyb_gate_v[l] || b == b_hyb_up_v[l] || b == b_hyb_down_v[l] || b == b_hyb_slot_map[l]) return true;
+        if (b == b_hyb_gate_v[l] || b == b_hyb_up_v[l] || b == b_hyb_down_v[l] || b == b_hyb_slot_map[l] ||
+            b == b_exp_amax_g[l] || b == b_exp_amax_u[l] || b == b_exp_amax_d[l]) return true;
       }
       return false;
     };
@@ -4293,6 +4322,13 @@ struct Engine {
       if (sym == "pq_hc_down_silu_split_f16") return {it.bufs[1], it.bufs[2]};
       if (sym == "pq_hc_mix_f16") return {it.bufs[2], it.bufs[3]};
       if (sym == "pq_shared_swiglu_f16") return {it.bufs[2]};
+      if (sym == "mf8_x_f16_to_f8_kpos" || sym == "mf8_inter_f16_to_f8_kpos") {
+        return {it.bufs[1], it.bufs[2]};
+      }
+      if ((sym.rfind("mf8_moe_gu_swiglu_", 0) == 0 || sym.rfind("mf8_moe_down_", 0) == 0) &&
+          it.bufs.size() >= 2) {
+        return {it.bufs[it.bufs.size() - 2]};
+      }
       if (sym.rfind("wm_moe_gu_swiglu_", 0) == 0 || sym.rfind("pf_moe_gu_swiglu_", 0) == 0 ||
           sym.rfind("wm_moe_down_", 0) == 0 || sym.rfind("pf_moe_down_", 0) == 0) {
         return {it.bufs.back()};
@@ -4397,6 +4433,11 @@ struct Engine {
       b += 256 * 2;     // pf_hclo_f16
       b += 512 * 2;     // pf_sh_f16
       b += 8 * 512 * 2; // pf_inter_f16
+      const char* em = std::getenv("STRATA_HRX_PF_MOE_FP8");
+      if (!em || std::atoi(em) != 0) {
+        b += 2048 + 4;      // pf_mixed_f8, pf_mixed_f8_scale
+        b += 8 * (512 + 4); // pf_inter_f8, pf_inter_f8_scale
+      }
     }
     if (with_mtp) {
       b += 2048 * 4;    // pf_emb
@@ -4465,6 +4506,71 @@ struct Engine {
       pf_hclo_f16 = alloc_buf(M * 256 * 2, false);
       pf_sh_f16 = alloc_buf(M * 512 * 2, false);
       pf_inter_f16 = alloc_buf(MP * 512 * 2, false);
+    }
+    const char* ef8 = std::getenv("STRATA_HRX_PF_MOE_FP8");
+    pf_moe_fp8 = use_pf_wmma && (hrx_hal_runtime_is_gfx12(rt) != 0) && (!ef8 || std::atoi(ef8) != 0);
+    if (pf_moe_fp8) {
+      pf_mixed_f8 = alloc_buf(M * 2048, false);
+      pf_mixed_f8_scale = alloc_buf(M * 4, false);
+      pf_inter_f8 = alloc_buf(MP * 512, false);
+      pf_inter_f8_scale = alloc_buf(MP * 4, false);
+      int32_t amax_gu[4] = {512, 8, 0, 0};
+      int32_t amax_dn[4] = {2048, 2, 0, 0};
+      b_amax_meta_gu = upload_new(amax_gu, sizeof(amax_gu));
+      b_amax_meta_dn = upload_new(amax_dn, sizeof(amax_dn));
+
+      std::string mf8_cfg = base_mf8_cfg();
+      std::vector<DispatchItem> amax_items;
+      std::vector<hrx_hal_dispatch_desc_t> amax_descs;
+      auto try_push_amax = [&](const std::string& tname, hrx_hal_buffer_t*& dst,
+                               hrx_hal_buffer_t* meta_buf) -> bool {
+        auto wm_it = wmeta.find(tname);
+        auto w_it = weights.find(tname);
+        if (wm_it == wmeta.end() || w_it == weights.end() || !w_it->second) return false;
+        uint32_t ty = wm_it->second.type;
+        if (!is_mf8_iq_type(ty)) return false;
+        dst = alloc_buf(256 * sizeof(float), false);
+        auto* k = get_kernel("prefill_moe_fp8_iq_gfx12.loom", mf8_cfg,
+                             "mf8_compute_exp_amax_" + iq_suffix(ty));
+        push(amax_items, k, {w_it->second, iq_grid_buf(ty), dst, meta_buf});
+        return true;
+      };
+      int n_amax_g = 0, n_amax_u = 0, n_amax_d = 0;
+      for (int l = 0; l < 40; ++l) {
+        const bool hybrid_active = (b_hyb_gate_v[l] != nullptr) ||
+                                   (b_hyb_up_v[l] != nullptr) ||
+                                   (b_hyb_down_v[l] != nullptr);
+        if (hybrid_active || moe_loc[l] == MOE_STAGING) continue;
+        std::string pfx = "blk." + std::to_string(l) + ".";
+        if (try_push_amax(pfx + "ffn_gate_exps.weight", b_exp_amax_g[l], b_amax_meta_gu)) n_amax_g++;
+        if (try_push_amax(pfx + "ffn_up_exps.weight", b_exp_amax_u[l], b_amax_meta_gu)) n_amax_u++;
+        if (try_push_amax(pfx + "ffn_down_exps.weight", b_exp_amax_d[l], b_amax_meta_dn)) n_amax_d++;
+      }
+      if (!amax_items.empty()) {
+        amax_descs.resize(amax_items.size());
+        for (size_t i = 0; i < amax_items.size(); ++i) {
+          amax_descs[i] = {amax_items[i].kernel, amax_items[i].bufs.data(),
+                           amax_items[i].bufs.size(), 0, 0, 0, 0};
+        }
+        char aerr[512] = {};
+        hrx_hal_cmdbuf_t* amax_cb = nullptr;
+        double amax_rec_us = 0.0, amax_exec_us = 0.0;
+        if (hrx_hal_cmdbuf_create(rt, amax_descs.data(), amax_descs.size(), 1,
+                                  &amax_cb, &amax_rec_us, aerr, sizeof(aerr)) != 0) {
+          std::fprintf(stderr, "FATAL [PF-MOE-FP8] amax cmdbuf create: %s\n", aerr);
+          std::exit(1);
+        }
+        if (hrx_hal_cmdbuf_execute(rt, amax_cb, &amax_exec_us, aerr, sizeof(aerr)) != 0) {
+          hrx_hal_cmdbuf_destroy(amax_cb);
+          std::fprintf(stderr, "FATAL [PF-MOE-FP8] amax cmdbuf exec: %s\n", aerr);
+          std::exit(1);
+        }
+        hrx_hal_cmdbuf_destroy(amax_cb);
+        std::printf("[PF-MOE-FP8] computed exp_amax (g=%d, u=%d, d=%d) | rec=%.2f ms, exec=%.2f ms\n",
+                    n_amax_g, n_amax_u, n_amax_d, amax_rec_us / 1000.0, amax_exec_us / 1000.0);
+      } else {
+        std::printf("[PF-MOE-FP8] enabled, no eligible IQ2/IQ3 MoE tensors found; falling back to WMMA.\n");
+      }
     }
     pf_emb = alloc_buf(M * 2048 * 4, false);
     if (load_mtp && use_mtp3) {
@@ -4535,6 +4641,9 @@ struct Engine {
     auto* k_sh_act = get_kernel("prefill_qwen4_ops.loom", pq, "pq_shared_swiglu_q8_1");
     auto* k_sh_act_f16 = use_pf_wmma ? get_kernel("prefill_qwen4_ops.loom", pq, "pq_shared_swiglu_f16") : nullptr;
     auto* k_reduce_sh = get_kernel("prefill_qwen4_ops.loom", pq, "pq_moe_reduce_add_shared");
+    std::string mf8_cfg = pf_moe_fp8 ? base_mf8_cfg() : "";
+    hrx_hal_kernel_t* k_mf8_x_q = nullptr;
+    hrx_hal_kernel_t* k_mf8_inter_q = nullptr;
 
     pf_items.clear();
     push(pf_items, get_kernel("prefill_qwen4_ops.loom", pq, "pq_broadcast_emb_to_hc"), {pf_emb, pf_R, pf_meta});
@@ -4657,9 +4766,36 @@ struct Engine {
                                     pf_exp_tok_idx, pf_exp_tok_w, pf_tok_pair_pos, pf_meta});
       uint32_t gu_type = wmeta.at(pfx + "ffn_gate_exps.weight").type;
       uint32_t dn_type = wmeta.at(pfx + "ffn_down_exps.weight").type;
-      push_pf_moe_gu(pf_items, gu_type, weights.at(pfx + "ffn_gate_exps.weight"), weights.at(pfx + "ffn_up_exps.weight"));
+      bool gu_ok = pf_moe_fp8 && is_mf8_iq_type(gu_type) &&
+                   gu_type == wmeta.at(pfx + "ffn_up_exps.weight").type &&
+                   b_exp_amax_g[l] && b_exp_amax_u[l];
+      bool dn_ok = pf_moe_fp8 && is_mf8_iq_type(dn_type) && b_exp_amax_d[l];
+      if (gu_ok) {
+        if (!k_mf8_x_q) k_mf8_x_q = get_kernel("prefill_moe_fp8_iq_gfx12.loom", mf8_cfg, "mf8_x_f16_to_f8_kpos");
+        auto* k_mf8_gu = get_kernel("prefill_moe_fp8_iq_gfx12.loom", mf8_cfg,
+                                    "mf8_moe_gu_swiglu_" + iq_suffix(gu_type));
+        push(pf_items, k_mf8_x_q, {pf_mixed_f16, pf_mixed_f8, pf_mixed_f8_scale, pf_meta});
+        push(pf_items, k_mf8_gu, {weights.at(pfx + "ffn_gate_exps.weight"),
+                                  weights.at(pfx + "ffn_up_exps.weight"),
+                                  b_exp_amax_g[l], b_exp_amax_u[l],
+                                  iq_grid_buf(gu_type), pf_exp_offsets, pf_exp_tok_idx,
+                                  pf_mixed_f8, pf_mixed_f8_scale, pf_inter_f16, pf_meta});
+      } else {
+        push_pf_moe_gu(pf_items, gu_type, weights.at(pfx + "ffn_gate_exps.weight"), weights.at(pfx + "ffn_up_exps.weight"));
+      }
       if (!use_pf_wmma) push(pf_items, k_q_inter, {pf_inter_f32, pf_exp_offsets, pf_inter_q8});
-      push_pf_moe_down(pf_items, dn_type, weights.at(pfx + "ffn_down_exps.weight"));
+      if (dn_ok) {
+        if (!k_mf8_inter_q) k_mf8_inter_q = get_kernel("prefill_moe_fp8_iq_gfx12.loom", mf8_cfg, "mf8_inter_f16_to_f8_kpos");
+        auto* k_mf8_dn = get_kernel("prefill_moe_fp8_iq_gfx12.loom", mf8_cfg,
+                                    "mf8_moe_down_" + iq_suffix(dn_type));
+        push(pf_items, k_mf8_inter_q, {pf_inter_f16, pf_inter_f8, pf_inter_f8_scale, pf_meta});
+        push(pf_items, k_mf8_dn, {weights.at(pfx + "ffn_down_exps.weight"),
+                                  b_exp_amax_d[l], iq_grid_buf(dn_type),
+                                  pf_exp_offsets, pf_inter_f8, pf_inter_f8_scale,
+                                  pf_down_pair_out, pf_meta});
+      } else {
+        push_pf_moe_down(pf_items, dn_type, weights.at(pfx + "ffn_down_exps.weight"));
+      }
       bool sh_dn_w = use_pf_wmma && is_wmma_q4_type(wmeta.at(pfx + "ffn_down_shexp.weight").type);
       if (sh_dn_w) {
         push(pf_items, k_sh_act_f16, {pf_sh_g, pf_sh_u, pf_sh_f16, pf_meta});

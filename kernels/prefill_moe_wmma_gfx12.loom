@@ -7,7 +7,7 @@
 //   - N_TILE = 64 output rows per workgroup (4 Wave32 subgroups, 16 rows per wave)
 //   - K_TILE = 256 elements (8 x block_q8_1) staged once per outer loop iteration
 //     into padded LDS view<16x264xi8> (66 dwords/row => zero bank conflicts on ds_read_b64)
-//     and xd_s view<16x8xf32> (512 B). Only 2 workgroup barriers per K=256 block!
+//     and xd_s view<8x16xf32> (512 B, ib32-major for ds_load_b128 broadcast). Only 2 workgroup barriers per K=256 block!
 //   - Direct-to-WMMA weights: each wave decodes its own 16 rows directly into RHS fragments
 //     (no w_s LDS round-trip) with K=256 header scales hoisted out of the ib32 loop.
 //
@@ -158,7 +158,7 @@ func.def inline @pmw_resolve_tok_xbase(%ssv: view<[%max_slots]xi32>, %t_start: i
 
 func.def inline @pmw_stage_x_k256(%x_na: buffer, %xb: offset, %tok_valid: i1,
                                   %bi: index, %tok_l: index, %ib32: index,
-                                  %x_s: view<16x264xi8>, %xd_s: view<16x8xf32>) {
+                                  %x_s: view<16x264xi8>, %xd_s: view<8x16xf32>) {
   %c0 = index.constant 0 : index
   %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
@@ -186,7 +186,7 @@ func.def inline @pmw_stage_x_k256(%x_na: buffer, %xb: offset, %tok_valid: i1,
   %col1 = index.add %col0, %c16 : index
   vector.store %v0, %x_s[%tok_l, %col0] : vector<16xi8>, view<16x264xi8>
   vector.store %v1, %x_s[%tok_l, %col1] : vector<16xi8>, view<16x264xi8>
-  view.store %d, %xd_s[%tok_l, %ib32] : f32, view<16x8xf32>
+  view.store %d, %xd_s[%ib32, %tok_l] : f32, view<8x16xf32>
   func.return
 }
 
@@ -194,13 +194,14 @@ func.def inline @pmw_stage_x_k256(%x_na: buffer, %xb: offset, %tok_valid: i1,
 // Load LHS fragments from padded LDS x_s and accumulate symmetric / split-16 WMMA
 // ===========================================================================
 func.def inline @pmw_acc_sym_ib32(%acc: vector<8xf32>,
-                                  %x_s: view<16x264xi8>, %xd_s: view<16x8xf32>,
+                                  %x_s: view<16x264xi8>, %xd_s: view<8x16xf32>,
                                   %s_i8: encoding<schema>, %ib32: index,
                                   %ln: index, %kh: index, %mr0: index,
                                   %wb0_r: vector<2xi32>, %wb1_r: vector<2xi32>,
                                   %dw: f32) -> (vector<8xf32>) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
   %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
@@ -220,9 +221,11 @@ func.def inline @pmw_acc_sym_ib32(%acc: vector<8xf32>,
   %ci0 = vector.fragment<init> %zi8 shape [%c16, %c16] : vector<8xi32>
   %p0 = vector.mma %xa0, %wb0, %ci0 : vector<2xi32>, vector<2xi32>, vector<8xi32>
   %p1 = vector.mma %xa1, %wb1, %p0 : vector<2xi32>, vector<2xi32>, vector<8xi32>
-  %out = scf.for %j = [%c0 to %c8 step %c1](%cur = %acc : vector<8xf32>) -> (vector<8xf32>) unroll {
-    %mr = index.add %mr0, %j : index
-    %dx = view.load %xd_s[%mr, %ib32] : view<16x8xf32> -> f32
+  %mr0_4 = index.add %mr0, %c4 : index
+  %d0 = vector.load %xd_s[%ib32, %mr0] : view<8x16xf32> -> vector<4xf32>
+  %d1 = vector.load %xd_s[%ib32, %mr0_4] : view<8x16xf32> -> vector<4xf32>
+  %v0 = scf.for %j = [%c0 to %c4 step %c1](%cur = %acc : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %dx = vector.extract %d0[%j] : vector<4xf32> -> f32
     %sc = scalar.mulf<reassoc|contract> %dw, %dx : f32
     %pi = vector.extract %p1[%j] : vector<8xi32> -> i32
     %pf = scalar.sitofp %pi : i32 to f32
@@ -231,18 +234,30 @@ func.def inline @pmw_acc_sym_ib32(%acc: vector<8xf32>,
     %nxt = vector.insert %nv into %cur[%j] : f32, vector<8xf32>
     scf.yield %nxt : vector<8xf32>
   }
+  %out = scf.for %j = [%c0 to %c4 step %c1](%cur = %v0 : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %j4 = index.add %j, %c4 : index
+    %dx = vector.extract %d1[%j] : vector<4xf32> -> f32
+    %sc = scalar.mulf<reassoc|contract> %dw, %dx : f32
+    %pi = vector.extract %p1[%j4] : vector<8xi32> -> i32
+    %pf = scalar.sitofp %pi : i32 to f32
+    %av = vector.extract %cur[%j4] : vector<8xf32> -> f32
+    %nv = scalar.fmaf<reassoc|contract> %pf, %sc, %av : f32
+    %nxt = vector.insert %nv into %cur[%j4] : f32, vector<8xf32>
+    scf.yield %nxt : vector<8xf32>
+  }
   func.return %out : vector<8xf32>
 }
 
 // Split-16 scale accumulation (for IQ2_S where k=0..15 and k=16..31 have distinct scales)
 func.def inline @pmw_acc_sym2_ib32(%acc: vector<8xf32>,
-                                   %x_s: view<16x264xi8>, %xd_s: view<16x8xf32>,
+                                   %x_s: view<16x264xi8>, %xd_s: view<8x16xf32>,
                                    %s_i8: encoding<schema>, %ib32: index,
                                    %ln: index, %kh: index, %mr0: index,
                                    %wb0_r: vector<2xi32>, %wb1_r: vector<2xi32>,
                                    %dw0: f32, %dw1: f32) -> (vector<8xf32>) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
   %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
@@ -262,9 +277,11 @@ func.def inline @pmw_acc_sym2_ib32(%acc: vector<8xf32>,
   %ci0 = vector.fragment<init> %zi8 shape [%c16, %c16] : vector<8xi32>
   %p0 = vector.mma %xa0, %wb0, %ci0 : vector<2xi32>, vector<2xi32>, vector<8xi32>
   %p1 = vector.mma %xa1, %wb1, %ci0 : vector<2xi32>, vector<2xi32>, vector<8xi32>
-  %out = scf.for %j = [%c0 to %c8 step %c1](%cur = %acc : vector<8xf32>) -> (vector<8xf32>) unroll {
-    %mr = index.add %mr0, %j : index
-    %dx = view.load %xd_s[%mr, %ib32] : view<16x8xf32> -> f32
+  %mr0_4 = index.add %mr0, %c4 : index
+  %d0 = vector.load %xd_s[%ib32, %mr0] : view<8x16xf32> -> vector<4xf32>
+  %d1 = vector.load %xd_s[%ib32, %mr0_4] : view<8x16xf32> -> vector<4xf32>
+  %v0 = scf.for %j = [%c0 to %c4 step %c1](%cur = %acc : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %dx = vector.extract %d0[%j] : vector<4xf32> -> f32
     %sc0 = scalar.mulf<reassoc|contract> %dw0, %dx : f32
     %sc1 = scalar.mulf<reassoc|contract> %dw1, %dx : f32
     %pi0 = vector.extract %p0[%j] : vector<8xi32> -> i32
@@ -275,6 +292,21 @@ func.def inline @pmw_acc_sym2_ib32(%acc: vector<8xf32>,
     %nv0 = scalar.fmaf<reassoc|contract> %pf0, %sc0, %av : f32
     %nv1 = scalar.fmaf<reassoc|contract> %pf1, %sc1, %nv0 : f32
     %nxt = vector.insert %nv1 into %cur[%j] : f32, vector<8xf32>
+    scf.yield %nxt : vector<8xf32>
+  }
+  %out = scf.for %j = [%c0 to %c4 step %c1](%cur = %v0 : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %j4 = index.add %j, %c4 : index
+    %dx = vector.extract %d1[%j] : vector<4xf32> -> f32
+    %sc0 = scalar.mulf<reassoc|contract> %dw0, %dx : f32
+    %sc1 = scalar.mulf<reassoc|contract> %dw1, %dx : f32
+    %pi0 = vector.extract %p0[%j4] : vector<8xi32> -> i32
+    %pi1 = vector.extract %p1[%j4] : vector<8xi32> -> i32
+    %pf0 = scalar.sitofp %pi0 : i32 to f32
+    %pf1 = scalar.sitofp %pi1 : i32 to f32
+    %av = vector.extract %cur[%j4] : vector<8xf32> -> f32
+    %nv0 = scalar.fmaf<reassoc|contract> %pf0, %sc0, %av : f32
+    %nv1 = scalar.fmaf<reassoc|contract> %pf1, %sc1, %nv0 : f32
+    %nxt = vector.insert %nv1 into %cur[%j4] : f32, vector<8xf32>
     scf.yield %nxt : vector<8xf32>
   }
   func.return %out : vector<8xf32>
@@ -597,7 +629,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_proj_iq2_xxs() {
   scf.if %in_t {
     %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
     %x_s = buffer.view %lds[%zero_off] : buffer -> view<16x264xi8>
-    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<16x8xf32>
+    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<8x16xf32>
     %gv = buffer.view %lds[%g_off] : buffer -> view<512xi32>
     func.call @pmw_load_grid_512(%g_na, %gv, %tid, %wg) : (buffer, view<512xi32>, index, index) -> ()
 
@@ -640,7 +672,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_proj_iq2_xxs() {
     %zf8 = vector.splatf 0.0 : vector<8xf32>
     %acc_out = scf.for %bi = [%c0 to %w_stride step %c1](%acc_b = %zf8 : vector<8xf32>) -> (vector<8xf32>) {
       func.call @pmw_stage_x_k256(%x_na, %xb, %tok_valid, %bi, %tok_l, %ib32_ld, %x_s, %xd_s)
-          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<16x8xf32>) -> ()
+          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<8x16xf32>) -> ()
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %acc_next = scf.if %w_ok -> (vector<8xf32>) {
@@ -651,53 +683,104 @@ kernel.def target(@rdna4_w32) @pm_wmma_proj_iq2_xxs() {
         %d = scalar.extf %df : f16 to f32
         %d8 = scalar.mulf %d, %eighth : f32
         %ab0 = index.add %boff, %c2_off : offset
-        %ai = scf.for %ib32 = [%c0 to %c8 step %c1](%ac = %acc_b : vector<8xf32>) -> (vector<8xf32>) {
-          %agr = index.scale %ib32, %c8_off : index, offset -> offset
-          %ao = index.add %ab0, %agr : offset
-          %av = buffer.view %w_na[%ao] : buffer -> view<2xi32, align(2)>
-          %iw = view.load %av[0] : view<2xi32, align(2)> -> i32
-          %aux = view.load %av[1] : view<2xi32, align(2)> -> i32
-          %sc_c = scalar.shrui %aux, %c28_i : i32
-          %sc2 = scalar.addi %sc_c, %sc_c : i32
-          %sco = scalar.addi %sc2, %c1_i : i32
-          %scf = scalar.sitofp %sco : i32 to f32
-          %dw = scalar.mulf %d8, %scf : f32
+        %ai = scf.for %ib32 = [%c0 to %c8 step %c2](%ac = %acc_b : vector<8xf32>) -> (vector<8xf32>) {
+          %ib1 = index.add %ib32, %c1 : index
+          // Issue 2 blocks of w_na loads back-to-back to hide DRAM latency
+          %agr0 = index.scale %ib32, %c8_off : index, offset -> offset
+          %agr1 = index.scale %ib1, %c8_off : index, offset -> offset
+          %ao0 = index.add %ab0, %agr0 : offset
+          %ao1 = index.add %ab0, %agr1 : offset
+          %av0 = buffer.view %w_na[%ao0] : buffer -> view<2xi32, align(2)>
+          %av1 = buffer.view %w_na[%ao1] : buffer -> view<2xi32, align(2)>
+          %iw0_blk = view.load %av0[0] : view<2xi32, align(2)> -> i32
+          %aux0 = view.load %av0[1] : view<2xi32, align(2)> -> i32
+          %iw1_blk = view.load %av1[0] : view<2xi32, align(2)> -> i32
+          %aux1 = view.load %av1[1] : view<2xi32, align(2)> -> i32
 
-          %iw0 = scalar.shrui %iw, %ish0 : i32
-          %ix0 = scalar.andi %iw0, %c255_i : i32
-          %sw0 = scalar.shrui %aux, %ssh0 : i32
-          %sf0 = scalar.andi %sw0, %c127_i : i32
-          %sg0b = func.call @pmw_parity_sign8(%sf0) : (i32) -> (i32)
-          %g0_i = scalar.addi %ix0, %ix0 : i32
-          %g0a = index.cast %g0_i : i32 to index
-          %gp0 = vector.load %gv[%g0a] : view<512xi32> -> vector<2xi32>
-          %gw0a = vector.extract %gp0[0] : vector<2xi32> -> i32
-          %gw0b = vector.extract %gp0[1] : vector<2xi32> -> i32
-          %sn0a = scalar.andi %sg0b, %c15_i : i32
-          %sn0b = scalar.shrui %sg0b, %c4_i : i32
-          %cw0a = func.call @pmw_swar_signed_word(%gw0a, %sn0a) : (i32, i32) -> (i32)
-          %cw0b = func.call @pmw_swar_signed_word(%gw0b, %sn0b) : (i32, i32) -> (i32)
-          %wb0_r = func.call @pmw_pack_i32x2(%cw0a, %cw0b) : (i32, i32) -> (vector<2xi32>)
+          // Block 0
+          %sc_c0 = scalar.shrui %aux0, %c28_i : i32
+          %sc2_0 = scalar.addi %sc_c0, %sc_c0 : i32
+          %sco0 = scalar.addi %sc2_0, %c1_i : i32
+          %scf0 = scalar.sitofp %sco0 : i32 to f32
+          %dw0 = scalar.mulf %d8, %scf0 : f32
 
-          %iw1 = scalar.shrui %iw, %ish1 : i32
-          %ix1 = scalar.andi %iw1, %c255_i : i32
-          %sw1 = scalar.shrui %aux, %ssh1 : i32
-          %sf1 = scalar.andi %sw1, %c127_i : i32
-          %sg1b = func.call @pmw_parity_sign8(%sf1) : (i32) -> (i32)
-          %g1_i = scalar.addi %ix1, %ix1 : i32
-          %g1a = index.cast %g1_i : i32 to index
-          %gp1 = vector.load %gv[%g1a] : view<512xi32> -> vector<2xi32>
-          %gw1a = vector.extract %gp1[0] : vector<2xi32> -> i32
-          %gw1b = vector.extract %gp1[1] : vector<2xi32> -> i32
-          %sn1a = scalar.andi %sg1b, %c15_i : i32
-          %sn1b = scalar.shrui %sg1b, %c4_i : i32
-          %cw1a = func.call @pmw_swar_signed_word(%gw1a, %sn1a) : (i32, i32) -> (i32)
-          %cw1b = func.call @pmw_swar_signed_word(%gw1b, %sn1b) : (i32, i32) -> (i32)
-          %wb1_r = func.call @pmw_pack_i32x2(%cw1a, %cw1b) : (i32, i32) -> (vector<2xi32>)
+          %iw00 = scalar.shrui %iw0_blk, %ish0 : i32
+          %ix00 = scalar.andi %iw00, %c255_i : i32
+          %sw00 = scalar.shrui %aux0, %ssh0 : i32
+          %sf00 = scalar.andi %sw00, %c127_i : i32
+          %sg00b = func.call @pmw_parity_sign8(%sf00) : (i32) -> (i32)
+          %g00_i = scalar.addi %ix00, %ix00 : i32
+          %g00a = index.cast %g00_i : i32 to index
+          %gp00 = vector.load %gv[%g00a] : view<512xi32> -> vector<2xi32>
+          %gw00a = vector.extract %gp00[0] : vector<2xi32> -> i32
+          %gw00b = vector.extract %gp00[1] : vector<2xi32> -> i32
+          %sn00a = scalar.andi %sg00b, %c15_i : i32
+          %sn00b = scalar.shrui %sg00b, %c4_i : i32
+          %cw00a = func.call @pmw_swar_signed_word(%gw00a, %sn00a) : (i32, i32) -> (i32)
+          %cw00b = func.call @pmw_swar_signed_word(%gw00b, %sn00b) : (i32, i32) -> (i32)
+          %wb00_r = func.call @pmw_pack_i32x2(%cw00a, %cw00b) : (i32, i32) -> (vector<2xi32>)
 
-          %an = func.call @pmw_acc_sym_ib32(%ac, %x_s, %xd_s, %s_i8, %ib32, %ln, %kh, %mr0, %wb0_r, %wb1_r, %dw)
-              : (vector<8xf32>, view<16x264xi8>, view<16x8xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
-          scf.yield %an : vector<8xf32>
+          %iw01 = scalar.shrui %iw0_blk, %ish1 : i32
+          %ix01 = scalar.andi %iw01, %c255_i : i32
+          %sw01 = scalar.shrui %aux0, %ssh1 : i32
+          %sf01 = scalar.andi %sw01, %c127_i : i32
+          %sg01b = func.call @pmw_parity_sign8(%sf01) : (i32) -> (i32)
+          %g01_i = scalar.addi %ix01, %ix01 : i32
+          %g01a = index.cast %g01_i : i32 to index
+          %gp01 = vector.load %gv[%g01a] : view<512xi32> -> vector<2xi32>
+          %gw01a = vector.extract %gp01[0] : vector<2xi32> -> i32
+          %gw01b = vector.extract %gp01[1] : vector<2xi32> -> i32
+          %sn01a = scalar.andi %sg01b, %c15_i : i32
+          %sn01b = scalar.shrui %sg01b, %c4_i : i32
+          %cw01a = func.call @pmw_swar_signed_word(%gw01a, %sn01a) : (i32, i32) -> (i32)
+          %cw01b = func.call @pmw_swar_signed_word(%gw01b, %sn01b) : (i32, i32) -> (i32)
+          %wb01_r = func.call @pmw_pack_i32x2(%cw01a, %cw01b) : (i32, i32) -> (vector<2xi32>)
+
+          %ac1 = func.call @pmw_acc_sym_ib32(%ac, %x_s, %xd_s, %s_i8, %ib32, %ln, %kh, %mr0, %wb00_r, %wb01_r, %dw0)
+              : (vector<8xf32>, view<16x264xi8>, view<8x16xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
+
+          // Block 1
+          %sc_c1 = scalar.shrui %aux1, %c28_i : i32
+          %sc2_1 = scalar.addi %sc_c1, %sc_c1 : i32
+          %sco1 = scalar.addi %sc2_1, %c1_i : i32
+          %scf1 = scalar.sitofp %sco1 : i32 to f32
+          %dw1 = scalar.mulf %d8, %scf1 : f32
+
+          %iw10 = scalar.shrui %iw1_blk, %ish0 : i32
+          %ix10 = scalar.andi %iw10, %c255_i : i32
+          %sw10 = scalar.shrui %aux1, %ssh0 : i32
+          %sf10 = scalar.andi %sw10, %c127_i : i32
+          %sg10b = func.call @pmw_parity_sign8(%sf10) : (i32) -> (i32)
+          %g10_i = scalar.addi %ix10, %ix10 : i32
+          %g10a = index.cast %g10_i : i32 to index
+          %gp10 = vector.load %gv[%g10a] : view<512xi32> -> vector<2xi32>
+          %gw10a = vector.extract %gp10[0] : vector<2xi32> -> i32
+          %gw10b = vector.extract %gp10[1] : vector<2xi32> -> i32
+          %sn10a = scalar.andi %sg10b, %c15_i : i32
+          %sn10b = scalar.shrui %sg10b, %c4_i : i32
+          %cw10a = func.call @pmw_swar_signed_word(%gw10a, %sn10a) : (i32, i32) -> (i32)
+          %cw10b = func.call @pmw_swar_signed_word(%gw10b, %sn10b) : (i32, i32) -> (i32)
+          %wb10_r = func.call @pmw_pack_i32x2(%cw10a, %cw10b) : (i32, i32) -> (vector<2xi32>)
+
+          %iw11 = scalar.shrui %iw1_blk, %ish1 : i32
+          %ix11 = scalar.andi %iw11, %c255_i : i32
+          %sw11 = scalar.shrui %aux1, %ssh1 : i32
+          %sf11 = scalar.andi %sw11, %c127_i : i32
+          %sg11b = func.call @pmw_parity_sign8(%sf11) : (i32) -> (i32)
+          %g11_i = scalar.addi %ix11, %ix11 : i32
+          %g11a = index.cast %g11_i : i32 to index
+          %gp11 = vector.load %gv[%g11a] : view<512xi32> -> vector<2xi32>
+          %gw11a = vector.extract %gp11[0] : vector<2xi32> -> i32
+          %gw11b = vector.extract %gp11[1] : vector<2xi32> -> i32
+          %sn11a = scalar.andi %sg11b, %c15_i : i32
+          %sn11b = scalar.shrui %sg11b, %c4_i : i32
+          %cw11a = func.call @pmw_swar_signed_word(%gw11a, %sn11a) : (i32, i32) -> (i32)
+          %cw11b = func.call @pmw_swar_signed_word(%gw11b, %sn11b) : (i32, i32) -> (i32)
+          %wb11_r = func.call @pmw_pack_i32x2(%cw11a, %cw11b) : (i32, i32) -> (vector<2xi32>)
+
+          %ac2 = func.call @pmw_acc_sym_ib32(%ac1, %x_s, %xd_s, %s_i8, %ib1, %ln, %kh, %mr0, %wb10_r, %wb11_r, %dw1)
+              : (vector<8xf32>, view<16x264xi8>, view<8x16xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
+          scf.yield %ac2 : vector<8xf32>
         }
         scf.yield %ai : vector<8xf32>
       } else {
@@ -780,7 +863,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_down_iq3_xxs() {
   scf.if %in_t {
     %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
     %x_s = buffer.view %lds[%zero_off] : buffer -> view<16x264xi8>
-    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<16x8xf32>
+    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<8x16xf32>
     %gv = buffer.view %lds[%g_off] : buffer -> view<256xi32>
     func.call @pmw_load_grid_256(%g_na, %gv, %tid, %wg) : (buffer, view<256xi32>, index, index) -> ()
 
@@ -821,7 +904,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_down_iq3_xxs() {
     %zf8 = vector.splatf 0.0 : vector<8xf32>
     %acc_out = scf.for %bi = [%c0 to %w_stride step %c1](%acc_b = %zf8 : vector<8xf32>) -> (vector<8xf32>) {
       func.call @pmw_stage_x_k256(%x_na, %xb, %tok_valid, %bi, %tok_l, %ib32_ld, %x_s, %xd_s)
-          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<16x8xf32>) -> ()
+          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<8x16xf32>) -> ()
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %acc_next = scf.if %w_ok -> (vector<8xf32>) {
@@ -836,54 +919,107 @@ kernel.def target(@rdna4_w32) @pm_wmma_down_iq3_xxs() {
         %qsv = buffer.view %w_na[%qsa] : buffer -> view<32xi16, align(2)>
         %ssv_w = buffer.view %w_na[%ssa] : buffer -> view<8xi32, align(2)>
 
-        %ai = scf.for %ib32 = [%c0 to %c8 step %c1](%ac = %acc_b : vector<8xf32>) -> (vector<8xf32>) {
-          %aux = view.load %ssv_w[%ib32] : view<8xi32, align(2)> -> i32
-          %ib4 = index.mul %ib32, %c4 : index
-          %qs_w0 = index.add %ib4, %kh : index
-          %qs_w1 = index.add %qs_w0, %c2 : index
-          %q16_0 = view.load %qsv[%qs_w0] : view<32xi16, align(2)> -> i16
-          %q16_1 = view.load %qsv[%qs_w1] : view<32xi16, align(2)> -> i16
-          %sc_c = scalar.shrui %aux, %c28_i : i32
-          %sc2 = scalar.addi %sc_c, %sc_c : i32
-          %sco = scalar.addi %sc2, %c1_i : i32
-          %scf = scalar.sitofp %sco : i32 to f32
-          %dw = scalar.mulf %d4, %scf : f32
+        %ai = scf.for %ib32 = [%c0 to %c8 step %c2](%ac = %acc_b : vector<8xf32>) -> (vector<8xf32>) {
+          %ib1 = index.add %ib32, %c1 : index
+          // Issue 2 blocks of w_na loads back-to-back to hide DRAM latency
+          %aux0 = view.load %ssv_w[%ib32] : view<8xi32, align(2)> -> i32
+          %ib4_0 = index.mul %ib32, %c4 : index
+          %qs0_w0 = index.add %ib4_0, %kh : index
+          %qs0_w1 = index.add %qs0_w0, %c2 : index
+          %q16_00 = view.load %qsv[%qs0_w0] : view<32xi16, align(2)> -> i16
+          %q16_01 = view.load %qsv[%qs0_w1] : view<32xi16, align(2)> -> i16
 
-          %qu0 = scalar.extui %q16_0 : i16 to i32
-          %qu1 = scalar.extui %q16_1 : i16 to i32
-          %i0a_i = scalar.andi %qu0, %c255_i : i32
-          %i0b_i = scalar.shrui %qu0, %c8_i : i32
-          %i1a_i = scalar.andi %qu1, %c255_i : i32
-          %i1b_i = scalar.shrui %qu1, %c8_i : i32
-          %i0a = index.cast %i0a_i : i32 to index
-          %i0b = index.cast %i0b_i : i32 to index
-          %i1a = index.cast %i1a_i : i32 to index
-          %i1b = index.cast %i1b_i : i32 to index
-          %g0a = view.load %gv[%i0a] : view<256xi32> -> i32
-          %g0b = view.load %gv[%i0b] : view<256xi32> -> i32
-          %g1a = view.load %gv[%i1a] : view<256xi32> -> i32
-          %g1b = view.load %gv[%i1b] : view<256xi32> -> i32
+          %aux1 = view.load %ssv_w[%ib1] : view<8xi32, align(2)> -> i32
+          %ib4_1 = index.mul %ib1, %c4 : index
+          %qs1_w0 = index.add %ib4_1, %kh : index
+          %qs1_w1 = index.add %qs1_w0, %c2 : index
+          %q16_10 = view.load %qsv[%qs1_w0] : view<32xi16, align(2)> -> i16
+          %q16_11 = view.load %qsv[%qs1_w1] : view<32xi16, align(2)> -> i16
 
-          %sw0 = scalar.shrui %aux, %ssh0 : i32
-          %sf0 = scalar.andi %sw0, %c127_i : i32
-          %sg0b = func.call @pmw_parity_sign8(%sf0) : (i32) -> (i32)
-          %sw1 = scalar.shrui %aux, %ssh1 : i32
-          %sf1 = scalar.andi %sw1, %c127_i : i32
-          %sg1b = func.call @pmw_parity_sign8(%sf1) : (i32) -> (i32)
-          %sn0a = scalar.andi %sg0b, %c15_i : i32
-          %sn0b = scalar.shrui %sg0b, %c4_i : i32
-          %sn1a = scalar.andi %sg1b, %c15_i : i32
-          %sn1b = scalar.shrui %sg1b, %c4_i : i32
-          %cw0a = func.call @pmw_swar_signed_word(%g0a, %sn0a) : (i32, i32) -> (i32)
-          %cw0b = func.call @pmw_swar_signed_word(%g0b, %sn0b) : (i32, i32) -> (i32)
-          %cw1a = func.call @pmw_swar_signed_word(%g1a, %sn1a) : (i32, i32) -> (i32)
-          %cw1b = func.call @pmw_swar_signed_word(%g1b, %sn1b) : (i32, i32) -> (i32)
-          %wb0_r = func.call @pmw_pack_i32x2(%cw0a, %cw0b) : (i32, i32) -> (vector<2xi32>)
-          %wb1_r = func.call @pmw_pack_i32x2(%cw1a, %cw1b) : (i32, i32) -> (vector<2xi32>)
+          // Block 0
+          %sc_c0 = scalar.shrui %aux0, %c28_i : i32
+          %sc2_0 = scalar.addi %sc_c0, %sc_c0 : i32
+          %sco0 = scalar.addi %sc2_0, %c1_i : i32
+          %scf0 = scalar.sitofp %sco0 : i32 to f32
+          %dw0 = scalar.mulf %d4, %scf0 : f32
 
-          %an = func.call @pmw_acc_sym_ib32(%ac, %x_s, %xd_s, %s_i8, %ib32, %ln, %kh, %mr0, %wb0_r, %wb1_r, %dw)
-              : (vector<8xf32>, view<16x264xi8>, view<16x8xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
-          scf.yield %an : vector<8xf32>
+          %qu00 = scalar.extui %q16_00 : i16 to i32
+          %qu01 = scalar.extui %q16_01 : i16 to i32
+          %i00a_i = scalar.andi %qu00, %c255_i : i32
+          %i00b_i = scalar.shrui %qu00, %c8_i : i32
+          %i01a_i = scalar.andi %qu01, %c255_i : i32
+          %i01b_i = scalar.shrui %qu01, %c8_i : i32
+          %i00a = index.cast %i00a_i : i32 to index
+          %i00b = index.cast %i00b_i : i32 to index
+          %i01a = index.cast %i01a_i : i32 to index
+          %i01b = index.cast %i01b_i : i32 to index
+          %g00a = view.load %gv[%i00a] : view<256xi32> -> i32
+          %g00b = view.load %gv[%i00b] : view<256xi32> -> i32
+          %g01a = view.load %gv[%i01a] : view<256xi32> -> i32
+          %g01b = view.load %gv[%i01b] : view<256xi32> -> i32
+
+          %sw00 = scalar.shrui %aux0, %ssh0 : i32
+          %sf00 = scalar.andi %sw00, %c127_i : i32
+          %sg00b = func.call @pmw_parity_sign8(%sf00) : (i32) -> (i32)
+          %sw01 = scalar.shrui %aux0, %ssh1 : i32
+          %sf01 = scalar.andi %sw01, %c127_i : i32
+          %sg01b = func.call @pmw_parity_sign8(%sf01) : (i32) -> (i32)
+          %sn00a = scalar.andi %sg00b, %c15_i : i32
+          %sn00b = scalar.shrui %sg00b, %c4_i : i32
+          %sn01a = scalar.andi %sg01b, %c15_i : i32
+          %sn01b = scalar.shrui %sg01b, %c4_i : i32
+          %cw00a = func.call @pmw_swar_signed_word(%g00a, %sn00a) : (i32, i32) -> (i32)
+          %cw00b = func.call @pmw_swar_signed_word(%g00b, %sn00b) : (i32, i32) -> (i32)
+          %cw01a = func.call @pmw_swar_signed_word(%g01a, %sn01a) : (i32, i32) -> (i32)
+          %cw01b = func.call @pmw_swar_signed_word(%g01b, %sn01b) : (i32, i32) -> (i32)
+          %wb00_r = func.call @pmw_pack_i32x2(%cw00a, %cw00b) : (i32, i32) -> (vector<2xi32>)
+          %wb01_r = func.call @pmw_pack_i32x2(%cw01a, %cw01b) : (i32, i32) -> (vector<2xi32>)
+
+          %ac1 = func.call @pmw_acc_sym_ib32(%ac, %x_s, %xd_s, %s_i8, %ib32, %ln, %kh, %mr0, %wb00_r, %wb01_r, %dw0)
+              : (vector<8xf32>, view<16x264xi8>, view<8x16xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
+
+          // Block 1
+          %sc_c1 = scalar.shrui %aux1, %c28_i : i32
+          %sc2_1 = scalar.addi %sc_c1, %sc_c1 : i32
+          %sco1 = scalar.addi %sc2_1, %c1_i : i32
+          %scf1 = scalar.sitofp %sco1 : i32 to f32
+          %dw1 = scalar.mulf %d4, %scf1 : f32
+
+          %qu10 = scalar.extui %q16_10 : i16 to i32
+          %qu11 = scalar.extui %q16_11 : i16 to i32
+          %i10a_i = scalar.andi %qu10, %c255_i : i32
+          %i10b_i = scalar.shrui %qu10, %c8_i : i32
+          %i11a_i = scalar.andi %qu11, %c255_i : i32
+          %i11b_i = scalar.shrui %qu11, %c8_i : i32
+          %i10a = index.cast %i10a_i : i32 to index
+          %i10b = index.cast %i10b_i : i32 to index
+          %i11a = index.cast %i11a_i : i32 to index
+          %i11b = index.cast %i11b_i : i32 to index
+          %g10a = view.load %gv[%i10a] : view<256xi32> -> i32
+          %g10b = view.load %gv[%i10b] : view<256xi32> -> i32
+          %g11a = view.load %gv[%i11a] : view<256xi32> -> i32
+          %g11b = view.load %gv[%i11b] : view<256xi32> -> i32
+
+          %sw10 = scalar.shrui %aux1, %ssh0 : i32
+          %sf10 = scalar.andi %sw10, %c127_i : i32
+          %sg10b = func.call @pmw_parity_sign8(%sf10) : (i32) -> (i32)
+          %sw11 = scalar.shrui %aux1, %ssh1 : i32
+          %sf11 = scalar.andi %sw11, %c127_i : i32
+          %sg11b = func.call @pmw_parity_sign8(%sf11) : (i32) -> (i32)
+          %sn10a = scalar.andi %sg10b, %c15_i : i32
+          %sn10b = scalar.shrui %sg10b, %c4_i : i32
+          %sn11a = scalar.andi %sg11b, %c15_i : i32
+          %sn11b = scalar.shrui %sg11b, %c4_i : i32
+          %cw10a = func.call @pmw_swar_signed_word(%g10a, %sn10a) : (i32, i32) -> (i32)
+          %cw10b = func.call @pmw_swar_signed_word(%g10b, %sn10b) : (i32, i32) -> (i32)
+          %cw11a = func.call @pmw_swar_signed_word(%g11a, %sn11a) : (i32, i32) -> (i32)
+          %cw11b = func.call @pmw_swar_signed_word(%g11b, %sn11b) : (i32, i32) -> (i32)
+          %wb10_r = func.call @pmw_pack_i32x2(%cw10a, %cw10b) : (i32, i32) -> (vector<2xi32>)
+          %wb11_r = func.call @pmw_pack_i32x2(%cw11a, %cw11b) : (i32, i32) -> (vector<2xi32>)
+
+          %ac2 = func.call @pmw_acc_sym_ib32(%ac1, %x_s, %xd_s, %s_i8, %ib1, %ln, %kh, %mr0, %wb10_r, %wb11_r, %dw1)
+              : (vector<8xf32>, view<16x264xi8>, view<8x16xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
+          scf.yield %ac2 : vector<8xf32>
         }
         scf.yield %ai : vector<8xf32>
       } else {
@@ -986,7 +1122,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_down_iq4_xs() {
   scf.if %in_t {
     %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
     %x_s = buffer.view %lds[%zero_off] : buffer -> view<16x264xi8>
-    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<16x8xf32>
+    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<8x16xf32>
     %pair_v = buffer.view %lds[%g_off] : buffer -> view<256xi16>
     func.call @pmw_load_pair_lut_256(%g_na, %pair_v, %tid, %wg) : (buffer, view<256xi16>, index, index) -> ()
 
@@ -1024,7 +1160,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_down_iq4_xs() {
     %zf8 = vector.splatf 0.0 : vector<8xf32>
     %acc_out = scf.for %bi = [%c0 to %w_stride step %c1](%acc_b = %zf8 : vector<8xf32>) -> (vector<8xf32>) {
       func.call @pmw_stage_x_k256(%x_na, %xb, %tok_valid, %bi, %tok_l, %ib32_ld, %x_s, %xd_s)
-          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<16x8xf32>) -> ()
+          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<8x16xf32>) -> ()
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %acc_next = scf.if %w_ok -> (vector<8xf32>) {
@@ -1070,7 +1206,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_down_iq4_xs() {
           %wb1_r = func.call @pmw_pack_i32x2(%cw1a, %cw1b) : (i32, i32) -> (vector<2xi32>)
 
           %an = func.call @pmw_acc_sym_ib32(%ac, %x_s, %xd_s, %s_i8, %ib32, %ln, %kh, %mr0, %wb0_r, %wb1_r, %dw)
-              : (vector<8xf32>, view<16x264xi8>, view<16x8xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
+              : (vector<8xf32>, view<16x264xi8>, view<8x16xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
           scf.yield %an : vector<8xf32>
         }
         scf.yield %ai : vector<8xf32>
@@ -1155,7 +1291,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_down_iq3_s() {
   scf.if %in_t {
     %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
     %x_s = buffer.view %lds[%zero_off] : buffer -> view<16x264xi8>
-    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<16x8xf32>
+    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<8x16xf32>
     %gv = buffer.view %lds[%g_off] : buffer -> view<512xi32>
     func.call @pmw_load_grid_512(%g_na, %gv, %tid, %wg) : (buffer, view<512xi32>, index, index) -> ()
 
@@ -1199,7 +1335,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_down_iq3_s() {
     %zf8 = vector.splatf 0.0 : vector<8xf32>
     %acc_out = scf.for %bi = [%c0 to %w_stride step %c1](%acc_b = %zf8 : vector<8xf32>) -> (vector<8xf32>) {
       func.call @pmw_stage_x_k256(%x_na, %xb, %tok_valid, %bi, %tok_l, %ib32_ld, %x_s, %xd_s)
-          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<16x8xf32>) -> ()
+          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<8x16xf32>) -> ()
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %acc_next = scf.if %w_ok -> (vector<8xf32>) {
@@ -1277,7 +1413,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_down_iq3_s() {
           %wb1_r = func.call @pmw_pack_i32x2(%cw1a, %cw1b) : (i32, i32) -> (vector<2xi32>)
 
           %an = func.call @pmw_acc_sym_ib32(%ac, %x_s, %xd_s, %s_i8, %ib32, %ln, %kh, %mr0, %wb0_r, %wb1_r, %dw)
-              : (vector<8xf32>, view<16x264xi8>, view<16x8xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
+              : (vector<8xf32>, view<16x264xi8>, view<8x16xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
           scf.yield %an : vector<8xf32>
         }
         scf.yield %ai : vector<8xf32>
@@ -1360,7 +1496,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_proj_iq2_s() {
   scf.if %in_t {
     %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
     %x_s = buffer.view %lds[%zero_off] : buffer -> view<16x264xi8>
-    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<16x8xf32>
+    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<8x16xf32>
     %gv = buffer.view %lds[%g_off] : buffer -> view<2048xi32>
     func.call @pmw_load_grid_2048(%g_na, %gv, %tid, %wg) : (buffer, view<2048xi32>, index, index) -> ()
 
@@ -1402,7 +1538,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_proj_iq2_s() {
     %zf8 = vector.splatf 0.0 : vector<8xf32>
     %acc_out = scf.for %bi = [%c0 to %w_stride step %c1](%acc_b = %zf8 : vector<8xf32>) -> (vector<8xf32>) {
       func.call @pmw_stage_x_k256(%x_na, %xb, %tok_valid, %bi, %tok_l, %ib32_ld, %x_s, %xd_s)
-          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<16x8xf32>) -> ()
+          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<8x16xf32>) -> ()
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %acc_next = scf.if %w_ok -> (vector<8xf32>) {
@@ -1476,7 +1612,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_proj_iq2_s() {
           %wb1_r = func.call @pmw_pack_i32x2(%cw1a, %cw1b) : (i32, i32) -> (vector<2xi32>)
 
           %an = func.call @pmw_acc_sym2_ib32(%ac, %x_s, %xd_s, %s_i8, %ib32, %ln, %kh, %mr0, %wb0_r, %wb1_r, %dw0, %dw1)
-              : (vector<8xf32>, view<16x264xi8>, view<16x8xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32, f32) -> (vector<8xf32>)
+              : (vector<8xf32>, view<16x264xi8>, view<8x16xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32, f32) -> (vector<8xf32>)
           scf.yield %an : vector<8xf32>
         }
         scf.yield %ai : vector<8xf32>
@@ -1538,7 +1674,7 @@ func.def inline @pmw_mxfp4_e8m0_half(%e_i: i32) -> (f32) {
 
 func.def inline @pmw_stage_x_k256_checked(%x_na: buffer, %xb: offset, %tok_valid: i1,
                                           %bi: index, %x_stride: index, %tok_l: index, %ib32: index,
-                                          %x_s: view<16x264xi8>, %xd_s: view<16x8xf32>) {
+                                          %x_s: view<16x264xi8>, %xd_s: view<8x16xf32>) {
   %c0 = index.constant 0 : index
   %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
@@ -1568,7 +1704,7 @@ func.def inline @pmw_stage_x_k256_checked(%x_na: buffer, %xb: offset, %tok_valid
   %col1 = index.add %col0, %c16 : index
   vector.store %v0, %x_s[%tok_l, %col0] : vector<16xi8>, view<16x264xi8>
   vector.store %v1, %x_s[%tok_l, %col1] : vector<16xi8>, view<16x264xi8>
-  view.store %d, %xd_s[%tok_l, %ib32] : f32, view<16x8xf32>
+  view.store %d, %xd_s[%ib32, %tok_l] : f32, view<8x16xf32>
   func.return
 }
 
@@ -1640,7 +1776,7 @@ func.def inline @pmw_mxfp4_core(%w_buf: buffer, %x_buf: buffer, %sorted_slots: b
   scf.if %in_t {
     %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
     %x_s = buffer.view %lds[%zero_off] : buffer -> view<16x264xi8>
-    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<16x8xf32>
+    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<8x16xf32>
 
     %ssv = buffer.view %ss_na[%zero_off] : buffer -> view<[%max_slots]xi32>
     %tev = buffer.view %te_na[%zero_off] : buffer -> view<[%max_tiles]xi32>
@@ -1680,7 +1816,7 @@ func.def inline @pmw_mxfp4_core(%w_buf: buffer, %x_buf: buffer, %sorted_slots: b
     // Full K=256 blocks: zero inner bounds branches, 2-block prefetched weight loads!
     %acc_full = scf.for %bi = [%c0 to %full_bi step %c1](%acc_b = %zf8 : vector<8xf32>) -> (vector<8xf32>) {
       func.call @pmw_stage_x_k256(%x_na, %xb, %tok_valid, %bi, %tok_l, %ib32_ld, %x_s, %xd_s)
-          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<16x8xf32>) -> ()
+          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<8x16xf32>) -> ()
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %acc_next = scf.if %w_ok -> (vector<8xf32>) {
@@ -1719,7 +1855,7 @@ func.def inline @pmw_mxfp4_core(%w_buf: buffer, %x_buf: buffer, %sorted_slots: b
           %wb00 = func.call @pmw_pack_i32x2(%l00, %l01) : (i32, i32) -> (vector<2xi32>)
           %wb01 = func.call @pmw_pack_i32x2(%h00, %h01) : (i32, i32) -> (vector<2xi32>)
           %ac1 = func.call @pmw_acc_sym_ib32(%ac, %x_s, %xd_s, %s_i8, %ib32, %ln, %kh, %mr0, %wb00, %wb01, %dw0)
-              : (vector<8xf32>, view<16x264xi8>, view<16x8xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
+              : (vector<8xf32>, view<16x264xi8>, view<8x16xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
 
           %ei1 = scalar.extui %eb1 : i8 to i32
           %dw1 = func.call @pmw_mxfp4_e8m0_half(%ei1) : (i32) -> (f32)
@@ -1732,7 +1868,7 @@ func.def inline @pmw_mxfp4_core(%w_buf: buffer, %x_buf: buffer, %sorted_slots: b
           %wb10 = func.call @pmw_pack_i32x2(%l10, %l11) : (i32, i32) -> (vector<2xi32>)
           %wb11 = func.call @pmw_pack_i32x2(%h10, %h11) : (i32, i32) -> (vector<2xi32>)
           %ac2 = func.call @pmw_acc_sym_ib32(%ac1, %x_s, %xd_s, %s_i8, %ib1, %ln, %kh, %mr0, %wb10, %wb11, %dw1)
-              : (vector<8xf32>, view<16x264xi8>, view<16x8xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
+              : (vector<8xf32>, view<16x264xi8>, view<8x16xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
           scf.yield %ac2 : vector<8xf32>
         }
         scf.yield %ai : vector<8xf32>
@@ -1747,7 +1883,7 @@ func.def inline @pmw_mxfp4_core(%w_buf: buffer, %x_buf: buffer, %sorted_slots: b
     %has_rem = index.cmp ne, %rem_bi, %c0 : index
     %acc_out = scf.if %has_rem -> (vector<8xf32>) {
       func.call @pmw_stage_x_k256_checked(%x_na, %xb, %tok_valid, %full_bi, %x_stride, %tok_l, %ib32_ld, %x_s, %xd_s)
-          : (buffer, offset, i1, index, index, index, index, view<16x264xi8>, view<16x8xf32>) -> ()
+          : (buffer, offset, i1, index, index, index, index, view<16x264xi8>, view<8x16xf32>) -> ()
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
       %acc_t = scf.if %w_ok -> (vector<8xf32>) {
         %bi8 = index.mul %full_bi, %c8 : index
@@ -1757,7 +1893,7 @@ func.def inline @pmw_mxfp4_core(%w_buf: buffer, %x_buf: buffer, %sorted_slots: b
           %dw, %wb0_r, %wb1_r = func.call @pmw_mxfp4_load_blk(%w_na, %wb, %kh_off)
               : (buffer, index, offset) -> (f32, vector<2xi32>, vector<2xi32>)
           %ac2 = func.call @pmw_acc_sym_ib32(%ac, %x_s, %xd_s, %s_i8, %ib32, %ln, %kh, %mr0, %wb0_r, %wb1_r, %dw)
-              : (vector<8xf32>, view<16x264xi8>, view<16x8xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
+              : (vector<8xf32>, view<16x264xi8>, view<8x16xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32) -> (vector<8xf32>)
           scf.yield %ac2 : vector<8xf32>
         }
         scf.yield %at : vector<8xf32>
@@ -1880,7 +2016,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_proj_iq2_xs() {
   scf.if %in_t {
     %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
     %x_s = buffer.view %lds[%zero_off] : buffer -> view<16x264xi8>
-    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<16x8xf32>
+    %xd_s = buffer.view %lds[%xd_off] : buffer -> view<8x16xf32>
     %gv = buffer.view %lds[%g_off] : buffer -> view<1024xi32>
     %g_src = buffer.view %g_na[%zero_off] : buffer -> view<1024xi32>
     %t4 = index.mul %tid, %c4 : index
@@ -1923,7 +2059,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_proj_iq2_xs() {
     %zf8 = vector.splatf 0.0 : vector<8xf32>
     %acc_out = scf.for %bi = [%c0 to %w_stride step %c1](%acc_b = %zf8 : vector<8xf32>) -> (vector<8xf32>) {
       func.call @pmw_stage_x_k256(%x_na, %xb, %tok_valid, %bi, %tok_l, %ib32_ld, %x_s, %xd_s)
-          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<16x8xf32>) -> ()
+          : (buffer, offset, i1, index, index, index, view<16x264xi8>, view<8x16xf32>) -> ()
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %acc_next = scf.if %w_ok -> (vector<8xf32>) {
@@ -1985,7 +2121,7 @@ kernel.def target(@rdna4_w32) @pm_wmma_proj_iq2_xs() {
           %wb0_r = func.call @pmw_pack_i32x2(%cw0a, %cw0b) : (i32, i32) -> (vector<2xi32>)
           %wb1_r = func.call @pmw_pack_i32x2(%cw1a, %cw1b) : (i32, i32) -> (vector<2xi32>)
           %an = func.call @pmw_acc_sym2_ib32(%ac, %x_s, %xd_s, %s_i8, %ib32, %ln, %kh, %mr0, %wb0_r, %wb1_r, %dw0, %dw1)
-              : (vector<8xf32>, view<16x264xi8>, view<16x8xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32, f32) -> (vector<8xf32>)
+              : (vector<8xf32>, view<16x264xi8>, view<8x16xf32>, encoding<schema>, index, index, index, index, vector<2xi32>, vector<2xi32>, f32, f32) -> (vector<8xf32>)
           scf.yield %an : vector<8xf32>
         }
         scf.yield %ai : vector<8xf32>

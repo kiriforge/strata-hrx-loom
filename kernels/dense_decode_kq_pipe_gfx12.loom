@@ -654,9 +654,10 @@ kernel.def @gemv_q6_k_dp4a_2row_pipe2() {
 }
 
 // ---------------------------------------------------------------------------
-// Q6_K 4-row/wave, load-first + strength reduction + SGPR row_stride.
+// Q6_K 4-row/wave, 2 blocks/iter staggered (2+2) load-first + strength reduction + SGPR row_stride.
 // Shares Q8_1 load across 4 rows (best for large-row GEMVs like lm_head).
-// No remainder loop needed for any bpr >= 1; requires rows % 4 == 0.
+// Keeps VGPR=96 (Occ=100%, Spill=0/0) for bpr >= 8 by issuing k1 loads interleaved with k0 compute.
+// Safe for any bpr >= 1 (remainder tail reuses loop-carried qo_e/bo0_e); requires rows % 4 == 0.
 // ---------------------------------------------------------------------------
 kernel.def @gemv_q6_k_dp4a_4row_pipe2() {
   %u = index.constant 1 : index
@@ -688,6 +689,7 @@ kernel.def @gemv_q6_k_dp4a_4row_pipe2() {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index
   %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
@@ -738,38 +740,98 @@ kernel.def @gemv_q6_k_dp4a_4row_pipe2() {
   %q8_blk_b = index.constant 36 : offset
   %w_step2 = index.constant 420 : offset
   %q_step2 = index.constant 576 : offset
+  %w_step4 = index.constant 840 : offset
+  %q_step4 = index.constant 1152 : offset
   %row_stride = index.scale %bpr, %blk_b : index, offset -> offset
   %rblk0 = index.mul %row0, %bpr : index
+  %gt2 = index.cmp ugt, %bpr, %c2 : index
+  %bpr_m2_raw = index.sub %bpr, %c2 : index
+  %bpr_main = scf.select %gt2, %bpr_m2_raw, %c0 : index
   %lblk8 = index.mul %lblk, %c8 : index
   %q8b0 = index.add %lblk8, %grp : index
   %qo_init = index.scale %q8b0, %q8_blk_b : index, offset -> offset
   %lb0_0 = index.add %rblk0, %lblk : index
   %bo_init_0 = index.scale %lb0_0, %blk_b : index, offset -> offset
   %sum0, %sum1, %sum2, %sum3 = scf.if %valid -> (f32, f32, f32, f32) {
-    %a0, %a1, %a2, %a3, %qo_e, %bo0_e = scf.for %bi = [%lblk to %bpr step %c2](%x0 = %zero : f32, %x1 = %zero : f32, %x2 = %zero : f32, %x3 = %zero : f32, %qo = %qo_init : offset, %bo0 = %bo_init_0 : offset) -> (f32, f32, f32, f32, offset, offset) {
+    %a0, %a1, %a2, %a3, %qo_e, %bo0_e = scf.for %bi = [%lblk to %bpr_main step %c4](%x0 = %zero : f32, %x1 = %zero : f32, %x2 = %zero : f32, %x3 = %zero : f32, %qo = %qo_init : offset, %bo0 = %bo_init_0 : offset) -> (f32, f32, f32, f32, offset, offset) {
       %bo1 = index.add %bo0, %row_stride : offset
       %bo2 = index.add %bo1, %row_stride : offset
       %bo3 = index.add %bo2, %row_stride : offset
-      %qv4, %qdf = func.call @kqp_load_q8_1_raw(%q_na, %qo, %hi) : (buffer, offset, index) -> (vector<4xi32>, f16)
-      %ql0, %qh0, %sc0, %df0 = func.call @kqp_load_q6k_raw(%w_na, %bo0, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
-      %ql1, %qh1, %sc1, %df1 = func.call @kqp_load_q6k_raw(%w_na, %bo1, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
-      %ql2, %qh2, %sc2, %df2 = func.call @kqp_load_q6k_raw(%w_na, %bo2, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
-      %ql3, %qh3, %sc3, %df3 = func.call @kqp_load_q6k_raw(%w_na, %bo3, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
-      %qv = vector.bitcast %qv4 : vector<4xi32> to vector<16xi8>
-      %qd = scalar.extf %qdf : f16 to f32
-      %d0 = func.call @kqp_q6_k_compute(%ql0, %qh0, %sc0, %df0, %lsh, %hsh, %qv, %qd) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
-      %d1 = func.call @kqp_q6_k_compute(%ql1, %qh1, %sc1, %df1, %lsh, %hsh, %qv, %qd) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
-      %d2 = func.call @kqp_q6_k_compute(%ql2, %qh2, %sc2, %df2, %lsh, %hsh, %qv, %qd) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
-      %d3 = func.call @kqp_q6_k_compute(%ql3, %qh3, %sc3, %df3, %lsh, %hsh, %qv, %qd) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
-      %n0 = scalar.addf<reassoc|contract> %x0, %d0 : f32
-      %n1 = scalar.addf<reassoc|contract> %x1, %d1 : f32
-      %n2 = scalar.addf<reassoc|contract> %x2, %d2 : f32
-      %n3 = scalar.addf<reassoc|contract> %x3, %d3 : f32
-      %nqo = index.add %qo, %q_step2 : offset
-      %nbo0 = index.add %bo0, %w_step2 : offset
-      scf.yield %n0, %n1, %n2, %n3, %nqo, %nbo0 : f32, f32, f32, f32, offset, offset
+      %qo_k1 = index.add %qo, %q_step2 : offset
+      %qv4_0, %qdf_0 = func.call @kqp_load_q8_1_raw(%q_na, %qo, %hi) : (buffer, offset, index) -> (vector<4xi32>, f16)
+      %ql_k0_0, %qh_k0_0, %sc_k0_0, %df_k0_0 = func.call @kqp_load_q6k_raw(%w_na, %bo0, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+      %ql_k0_1, %qh_k0_1, %sc_k0_1, %df_k0_1 = func.call @kqp_load_q6k_raw(%w_na, %bo1, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+      %ql_k0_2, %qh_k0_2, %sc_k0_2, %df_k0_2 = func.call @kqp_load_q6k_raw(%w_na, %bo2, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+      %ql_k0_3, %qh_k0_3, %sc_k0_3, %df_k0_3 = func.call @kqp_load_q6k_raw(%w_na, %bo3, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+      %qv_0 = vector.bitcast %qv4_0 : vector<4xi32> to vector<16xi8>
+      %qd_0 = scalar.extf %qdf_0 : f16 to f32
+      %d_k0_0 = func.call @kqp_q6_k_compute(%ql_k0_0, %qh_k0_0, %sc_k0_0, %df_k0_0, %lsh, %hsh, %qv_0, %qd_0) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
+      %d_k0_1 = func.call @kqp_q6_k_compute(%ql_k0_1, %qh_k0_1, %sc_k0_1, %df_k0_1, %lsh, %hsh, %qv_0, %qd_0) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
+      %qv4_1, %qdf_1 = func.call @kqp_load_q8_1_raw(%q_na, %qo_k1, %hi) : (buffer, offset, index) -> (vector<4xi32>, f16)
+      %bo_k1_0 = index.add %bo0, %w_step2 : offset
+      %bo_k1_1 = index.add %bo1, %w_step2 : offset
+      %ql_k1_0, %qh_k1_0, %sc_k1_0, %df_k1_0 = func.call @kqp_load_q6k_raw(%w_na, %bo_k1_0, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+      %ql_k1_1, %qh_k1_1, %sc_k1_1, %df_k1_1 = func.call @kqp_load_q6k_raw(%w_na, %bo_k1_1, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+      %d_k0_2 = func.call @kqp_q6_k_compute(%ql_k0_2, %qh_k0_2, %sc_k0_2, %df_k0_2, %lsh, %hsh, %qv_0, %qd_0) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
+      %d_k0_3 = func.call @kqp_q6_k_compute(%ql_k0_3, %qh_k0_3, %sc_k0_3, %df_k0_3, %lsh, %hsh, %qv_0, %qd_0) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
+      %bo_k1_2 = index.add %bo2, %w_step2 : offset
+      %bo_k1_3 = index.add %bo3, %w_step2 : offset
+      %ql_k1_2, %qh_k1_2, %sc_k1_2, %df_k1_2 = func.call @kqp_load_q6k_raw(%w_na, %bo_k1_2, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+      %ql_k1_3, %qh_k1_3, %sc_k1_3, %df_k1_3 = func.call @kqp_load_q6k_raw(%w_na, %bo_k1_3, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+      %qv_1 = vector.bitcast %qv4_1 : vector<4xi32> to vector<16xi8>
+      %qd_1 = scalar.extf %qdf_1 : f16 to f32
+      %d_k1_0 = func.call @kqp_q6_k_compute(%ql_k1_0, %qh_k1_0, %sc_k1_0, %df_k1_0, %lsh, %hsh, %qv_1, %qd_1) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
+      %d_k1_1 = func.call @kqp_q6_k_compute(%ql_k1_1, %qh_k1_1, %sc_k1_1, %df_k1_1, %lsh, %hsh, %qv_1, %qd_1) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
+      %d_k1_2 = func.call @kqp_q6_k_compute(%ql_k1_2, %qh_k1_2, %sc_k1_2, %df_k1_2, %lsh, %hsh, %qv_1, %qd_1) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
+      %d_k1_3 = func.call @kqp_q6_k_compute(%ql_k1_3, %qh_k1_3, %sc_k1_3, %df_k1_3, %lsh, %hsh, %qv_1, %qd_1) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
+      %n0_0 = scalar.addf<reassoc|contract> %x0, %d_k0_0 : f32
+      %n1_0 = scalar.addf<reassoc|contract> %n0_0, %d_k1_0 : f32
+      %n0_1 = scalar.addf<reassoc|contract> %x1, %d_k0_1 : f32
+      %n1_1 = scalar.addf<reassoc|contract> %n0_1, %d_k1_1 : f32
+      %n0_2 = scalar.addf<reassoc|contract> %x2, %d_k0_2 : f32
+      %n1_2 = scalar.addf<reassoc|contract> %n0_2, %d_k1_2 : f32
+      %n0_3 = scalar.addf<reassoc|contract> %x3, %d_k0_3 : f32
+      %n1_3 = scalar.addf<reassoc|contract> %n0_3, %d_k1_3 : f32
+      %nqo = index.add %qo, %q_step4 : offset
+      %nbo0 = index.add %bo0, %w_step4 : offset
+      scf.yield %n1_0, %n1_1, %n1_2, %n1_3, %nqo, %nbo0 : f32, f32, f32, f32, offset, offset
     }
-    scf.yield %a0, %a1, %a2, %a3 : f32, f32, f32, f32
+    %has_main = index.cmp ugt, %bpr_main, %lblk : index
+    %rem0 = scf.if %has_main -> (index) {
+      %span = index.sub %bpr_main, %lblk : index
+      %sp = index.add %span, %c3 : index
+      %nfull = index.div %sp, %c4 : index
+      %off = index.mul %nfull, %c4 : index
+      %r0 = index.add %lblk, %off : index
+      scf.yield %r0 : index
+    } else {
+      scf.yield %lblk : index
+    }
+    %has_rem = index.cmp ult, %rem0, %bpr : index
+    %t0, %t1, %t2, %t3 = scf.if %has_rem -> (f32, f32, f32, f32) {
+      %rbo1 = index.add %bo0_e, %row_stride : offset
+      %rbo2 = index.add %rbo1, %row_stride : offset
+      %rbo3 = index.add %rbo2, %row_stride : offset
+      %rqv4, %rqdf = func.call @kqp_load_q8_1_raw(%q_na, %qo_e, %hi) : (buffer, offset, index) -> (vector<4xi32>, f16)
+      %rql0, %rqh0, %rsc0, %rdf0 = func.call @kqp_load_q6k_raw(%w_na, %bo0_e, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+      %rql1, %rqh1, %rsc1, %rdf1 = func.call @kqp_load_q6k_raw(%w_na, %rbo1, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+      %rql2, %rqh2, %rsc2, %rdf2 = func.call @kqp_load_q6k_raw(%w_na, %rbo2, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+      %rql3, %rqh3, %rsc3, %rdf3 = func.call @kqp_load_q6k_raw(%w_na, %rbo3, %sub, %ql_w, %qh_w) : (buffer, offset, index, index, index) -> (vector<4xi32>, vector<4xi32>, i8, f16)
+      %rqv = vector.bitcast %rqv4 : vector<4xi32> to vector<16xi8>
+      %rqd = scalar.extf %rqdf : f16 to f32
+      %rd0 = func.call @kqp_q6_k_compute(%rql0, %rqh0, %rsc0, %rdf0, %lsh, %hsh, %rqv, %rqd) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
+      %rd1 = func.call @kqp_q6_k_compute(%rql1, %rqh1, %rsc1, %rdf1, %lsh, %hsh, %rqv, %rqd) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
+      %rd2 = func.call @kqp_q6_k_compute(%rql2, %rqh2, %rsc2, %rdf2, %lsh, %hsh, %rqv, %rqd) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
+      %rd3 = func.call @kqp_q6_k_compute(%rql3, %rqh3, %rsc3, %rdf3, %lsh, %hsh, %rqv, %rqd) : (vector<4xi32>, vector<4xi32>, i8, f16, i32, i32, vector<16xi8>, f32) -> (f32)
+      %rn0 = scalar.addf<reassoc|contract> %a0, %rd0 : f32
+      %rn1 = scalar.addf<reassoc|contract> %a1, %rd1 : f32
+      %rn2 = scalar.addf<reassoc|contract> %a2, %rd2 : f32
+      %rn3 = scalar.addf<reassoc|contract> %a3, %rd3 : f32
+      scf.yield %rn0, %rn1, %rn2, %rn3 : f32, f32, f32, f32
+    } else {
+      scf.yield %a0, %a1, %a2, %a3 : f32, f32, f32, f32
+    }
+    scf.yield %t0, %t1, %t2, %t3 : f32, f32, f32, f32
   } else {
     scf.yield %zero, %zero, %zero, %zero : f32, f32, f32, f32
   }

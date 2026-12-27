@@ -267,6 +267,28 @@ func.def inline @wat_scale_mask8(
   func.return %ms_vec, %ok_vec, %lmax : vector<8xf32>, vector<8xi1>, f32
 }
 
+// Apply scale only (no softcap, no causal/SWA/q_in_m mask) for guaranteed full 16-key tiles.
+func.def inline @wat_scale_only8(%st: vector<8xf32>, %scale: f32) -> (vector<8xf32>, f32) {
+  %sc_v = vector.splat %scale : vector<8xf32>
+  %scaled = vector.mulf %st, %sc_v : vector<8xf32>
+  %s0 = vector.extract %scaled[0] : vector<8xf32> -> f32
+  %s1 = vector.extract %scaled[1] : vector<8xf32> -> f32
+  %s2 = vector.extract %scaled[2] : vector<8xf32> -> f32
+  %s3 = vector.extract %scaled[3] : vector<8xf32> -> f32
+  %s4 = vector.extract %scaled[4] : vector<8xf32> -> f32
+  %s5 = vector.extract %scaled[5] : vector<8xf32> -> f32
+  %s6 = vector.extract %scaled[6] : vector<8xf32> -> f32
+  %s7 = vector.extract %scaled[7] : vector<8xf32> -> f32
+  %mx01 = scalar.maxnumf %s0, %s1 : f32
+  %mx23 = scalar.maxnumf %s2, %s3 : f32
+  %mx45 = scalar.maxnumf %s4, %s5 : f32
+  %mx67 = scalar.maxnumf %s6, %s7 : f32
+  %mx03 = scalar.maxnumf %mx01, %mx23 : f32
+  %mx47 = scalar.maxnumf %mx45, %mx67 : f32
+  %lmax = scalar.maxnumf %mx03, %mx47 : f32
+  func.return %scaled, %lmax : vector<8xf32>, f32
+}
+
 // Exponentiate masked scores relative to m_new, sum locally, and pack directly into P^T rhs fragment.
 func.def inline @wat_exp_pack_pt8(
     %ms: vector<8xf32>, %ok: vector<8xi1>, %m_new: f32) -> (vector<8xf16>, f32) {
@@ -628,6 +650,25 @@ func.def inline @wat1p_stage_k16x128_f16(
   func.return
 }
 
+// No-wrap, in-bounds variant of @wat1p_stage_k16x128_f16 for guaranteed full 16-key tiles.
+func.def inline @wat1p_stage_k16x128_f16_nowrap(
+    %kc_na: buffer, %max_seq: index, %nkv: index, %hd: index,
+    %kh: index, %kv_base: index,
+    %k_lds: view<16x136xf16>, %tid: index) {
+  %base = index.constant 0 : offset
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %kv_v = buffer.view %kc_na[%base] : buffer -> view<[%max_seq]x[%nkv]x[%hd]xf16>
+  %lr = index.div %tid, %c16 : index
+  %cg = index.rem %tid, %c16 : index
+  %col = index.mul %cg, %c8 : index
+  %gr_r = index.add %kv_base, %lr : index
+  %gr = index.assume %gr_r [ge(%gr_r, 0), lt(%gr_r, %max_seq)] : index
+  %vh = vector.load %kv_v[%gr, %kh, %col] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> vector<8xf16>
+  vector.store %vh, %k_lds[%lr, %col] : vector<8xf16>, view<16x136xf16>
+  func.return
+}
+
 // Cooperatively stage 16 x 128 f16 slice from V[kv_base..kv_base+15, kh, 0..127]
 // transposed into vt_lds[128, 20] f16 (row=d, col=k; 40B pitch -> 2-way lo16/hi16
 // ds_read_b128 reads & 2x fewer write bank conflicts vs unpadded 32B pitch).
@@ -704,6 +745,18 @@ func.def inline @wat1p_load_qt_tile(
   func.return %qt : vector<8xf16>
 }
 
+func.def inline @wat1p_load_qt_tile_inbounds(
+    %q_na: buffer, %max_m: index, %nh: index, %hd: index,
+    %q_row: index, %h: index, %d_col: index) -> (vector<8xf16>) {
+  %base = index.constant 0 : offset
+  %c16 = index.constant 16 : index
+  %qv = buffer.view %q_na[%base] : buffer -> view<[%max_m]x[%nh]x[%hd]xf32>
+  %qf = vector.load %qv[%q_row, %h, %d_col] : view<[%max_m]x[%nh]x[%hd]xf32> -> vector<8xf32>
+  %qh = func.call @wat1p_fptrunc8_rtz(%qf) : (vector<8xf32>) -> (vector<8xf16>)
+  %qt = vector.fragment<rhs> %qh shape [%c16, %c16] : vector<8xf16>
+  func.return %qt : vector<8xf16>
+}
+
 func.def inline @wat1p_exp_pack_pt8(
     %ms: vector<8xf32>, %ok: vector<8xi1>, %m_new: f32) -> (vector<8xf16>, f32) {
   %c16 = index.constant 16 : index
@@ -728,6 +781,33 @@ func.def inline @wat1p_exp_pack_pt8(
   %s47 = scalar.addf %s45, %s67 : f32
   %lsum = scalar.addf %s03, %s47 : f32
   %ph = func.call @wat1p_fptrunc8_rtz(%pv) : (vector<8xf32>) -> (vector<8xf16>)
+  %pt = vector.fragment<rhs> %ph shape [%c16, %c16] : vector<8xf16>
+  func.return %pt, %lsum : vector<8xf16>, f32
+}
+
+// Maskless variant of @wat1p_exp_pack_pt8 for guaranteed full 16-key tiles.
+func.def inline @wat1p_exp_pack_pt8_nomask(
+    %ms: vector<8xf32>, %m_new: f32) -> (vector<8xf16>, f32) {
+  %c16 = index.constant 16 : index
+  %mn_v = vector.splat %m_new : vector<8xf32>
+  %diff = vector.subf %ms, %mn_v : vector<8xf32>
+  %ev = vector.expf<afn> %diff : vector<8xf32>
+  %p0 = vector.extract %ev[0] : vector<8xf32> -> f32
+  %p1 = vector.extract %ev[1] : vector<8xf32> -> f32
+  %p2 = vector.extract %ev[2] : vector<8xf32> -> f32
+  %p3 = vector.extract %ev[3] : vector<8xf32> -> f32
+  %p4 = vector.extract %ev[4] : vector<8xf32> -> f32
+  %p5 = vector.extract %ev[5] : vector<8xf32> -> f32
+  %p6 = vector.extract %ev[6] : vector<8xf32> -> f32
+  %p7 = vector.extract %ev[7] : vector<8xf32> -> f32
+  %s01 = scalar.addf %p0, %p1 : f32
+  %s23 = scalar.addf %p2, %p3 : f32
+  %s45 = scalar.addf %p4, %p5 : f32
+  %s67 = scalar.addf %p6, %p7 : f32
+  %s03 = scalar.addf %s01, %s23 : f32
+  %s47 = scalar.addf %s45, %s67 : f32
+  %lsum = scalar.addf %s03, %s47 : f32
+  %ph = func.call @wat1p_fptrunc8_rtz(%ev) : (vector<8xf32>) -> (vector<8xf16>)
   %pt = vector.fragment<rhs> %ph shape [%c16, %c16] : vector<8xf16>
   func.return %pt, %lsum : vector<8xf16>, f32
 }
@@ -1211,6 +1291,27 @@ func.def inline @wat1p_stage_vt128x16_f16_tr(
   func.return
 }
 
+// No-wrap, in-bounds variant of @wat1p_stage_vt128x16_f16_tr for guaranteed full 16-key tiles.
+func.def inline @wat1p_stage_vt128x16_f16_tr_nowrap(
+    %vc_na: buffer, %max_seq: index, %nkv: index, %hd: index,
+    %kh: index, %kv_base: index,
+    %vt_lds: view<128x24xf16>, %q_local_base: index, %q_local: index, %k_off: index) {
+  %base = index.constant 0 : offset
+  %c16 = index.constant 16 : index
+  %nkv_hd = index.mul %nkv, %hd : index
+  %max_r = index.sub %max_seq, %c16 : index
+  %max_d_off = index.sub %nkv_hd, %c16 : index
+  %kh_off = index.mul %kh, %hd : index
+  %sl = index.assume %kv_base [ge(%kv_base, 0), le(%kv_base, %max_r)] : index
+  %d_abs_r = index.add %kh_off, %q_local_base : index
+  %d_abs = index.assume %d_abs_r [ge(%d_abs_r, 0), le(%d_abs_r, %max_d_off)] : index
+  %vv = buffer.view %vc_na[%base] : buffer -> view<[%max_seq]x[%nkv_hd]xf16>
+  %frag = vector.fragment.load<rhs> %vv[%sl, %d_abs] shape [%c16, %c16]
+      : view<[%max_seq]x[%nkv_hd]xf16> -> vector<8xf16>
+  vector.store %frag, %vt_lds[%q_local, %k_off] : vector<8xf16>, view<128x24xf16>
+  func.return
+}
+
 kernel.def target(@rdna4_w32) @wmma_fa2_gqa_f16kv_hd128_transposed_tr() {
   %u = index.constant 1 : index
   %c127 = index.constant 127 : index
@@ -1579,13 +1680,135 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_f16kv_hd128_transposed_1p_tr() {
     %kv_blk_start = index.div %kv_start_raw, %c16 : index
     %kv_start = index.mul %kv_blk_start, %c16 : index
 
+    // SPLIT_LOOP fast path (workgroup-uniform):
+    // When !use_swa && !use_cap && kv_end <= kv_cap && q_base + 128 <= ma,
+    // kv_start == 0, r_start == 0, q_in_m is true for every lane, and every
+    // tile in [kv_start, full_end) has all 16 keys strictly inside causal and
+    // ring bounds (kv_base + 16 <= bp + q_base + 1 <= kv_end <= kv_cap <= max_seq).
+    %no_cap = scalar.cmpf ole, %softcap, %zero : f32
+    %no_swa = scalar.cmpi sle, %swa_i, %c0_i : i32
+    %q_end_tile = index.add %q_base, %c128 : index
+    %q_tile_full = index.cmp ule, %q_end_tile, %ma : index
+    %no_wrap = index.cmp ule, %kv_end, %kv_cap : index
+    %fast_0 = scalar.andi %no_swa, %no_cap : i1
+    %fast_1 = scalar.andi %no_wrap, %q_tile_full : i1
+    %fast_ok = scalar.andi %fast_0, %fast_1 : i1
+
+    %m_init, %l_init, %io0, %io1, %io2, %io3, %io4, %io5, %io6, %io7, %tail_start =
+        scf.if %fast_ok -> (
+          f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>,
+          vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index
+        ) {
+      %n_full = index.div %min_end, %c16 : index
+      %full_end_raw = index.mul %n_full, %c16 : index
+      %full_le_end = index.cmp ule, %full_end_raw, %kv_end : index
+      %full_end = scf.select %full_le_end, %full_end_raw, %kv_end : index
+
+      %fm, %fl, %fo0_f, %fo1_f, %fo2_f, %fo3_f, %fo4_f, %fo5_f, %fo6_f, %fo7_f =
+          scf.for %kv_base = [%c0 to %full_end step %c16](
+            %m_old = %neg_inf : f32, %l_old = %zero : f32,
+            %o0 = %z8 : vector<8xf32>, %o1 = %z8 : vector<8xf32>,
+            %o2 = %z8 : vector<8xf32>, %o3 = %z8 : vector<8xf32>,
+            %o4 = %z8 : vector<8xf32>, %o5 = %z8 : vector<8xf32>,
+            %o6 = %z8 : vector<8xf32>, %o7 = %z8 : vector<8xf32>
+          ) -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>,
+                vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+        func.call @wat1p_stage_k16x128_f16_nowrap(%kc_na, %max_seq, %nkv, %hd, %kh, %kv_base, %k_lv, %tid)
+            : (buffer, index, index, index, index, index, view<16x136xf16>, index) -> ()
+        func.call @wat1p_stage_vt128x16_f16_tr_nowrap(%vc_na, %max_seq, %nkv, %hd, %kh, %kv_base, %vt_lv, %q_local_base, %q_local, %k_off)
+            : (buffer, index, index, index, index, index, view<128x24xf16>, index, index, index) -> ()
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+        %s_init = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
+        %st0 = scf.for %d_sub = [%c0 to %c128 step %c16](
+          %a0 = %s_init : vector<8xf32>
+        ) -> (vector<8xf32>) unroll {
+          %d_col = index.add %d_sub, %k_off : index
+          %qt = func.call @wat1p_load_qt_tile_inbounds(%q_na, %max_m, %nh, %hd, %q_row, %h, %d_col)
+              : (buffer, index, index, index, index, index, index) -> (vector<8xf16>)
+          %ka0 = vector.fragment.load<lhs> %k_lv[%c0, %d_sub] shape [%c16, %c16] : view<16x136xf16> -> vector<8xf16>
+          %n0 = vector.mma %ka0, %qt, %a0 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+          scf.yield %n0 : vector<8xf32>
+        }
+
+        %ms0, %lmax = func.call @wat_scale_only8(%st0, %scale)
+            : (vector<8xf32>, f32) -> (vector<8xf32>, f32)
+        %lmax_peer, %lmax_vld = kernel.subgroup.shuffle<xor> %lmax, %c16_i, %c32_i : f32, i32, i32
+        %tile_max = scalar.maxnumf %lmax, %lmax_peer : f32
+        %m_new = scalar.maxnumf %m_old, %tile_max : f32
+        %dm = scalar.subf %m_old, %m_new : f32
+        %alpha = scalar.expf<afn> %dm : f32
+        %pt0, %lsum = func.call @wat1p_exp_pack_pt8_nomask(%ms0, %m_new)
+            : (vector<8xf32>, f32) -> (vector<8xf16>, f32)
+        %lsum_peer, %lsum_vld = kernel.subgroup.shuffle<xor> %lsum, %c16_i, %c32_i : f32, i32, i32
+        %tile_sum = scalar.addf %lsum, %lsum_peer : f32
+        %l_sc = scalar.mulf %l_old, %alpha : f32
+        %l_new = scalar.addf %l_sc, %tile_sum : f32
+
+        %al_v = vector.splat %alpha : vector<8xf32>
+        %os0 = vector.mulf<contract> %o0, %al_v : vector<8xf32>
+        %oi0 = vector.fragment<init> %os0 shape [%c16, %c16] : vector<8xf32>
+        %va0 = vector.fragment.load<lhs> %vt_lv[%c0, %c0] shape [%c16, %c16] : view<128x24xf16> -> vector<8xf16>
+        %no0 = vector.mma %va0, %pt0, %oi0 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+
+        %os1 = vector.mulf<contract> %o1, %al_v : vector<8xf32>
+        %oi1 = vector.fragment<init> %os1 shape [%c16, %c16] : vector<8xf32>
+        %va1 = vector.fragment.load<lhs> %vt_lv[%c16, %c0] shape [%c16, %c16] : view<128x24xf16> -> vector<8xf16>
+        %no1 = vector.mma %va1, %pt0, %oi1 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+
+        %os2 = vector.mulf<contract> %o2, %al_v : vector<8xf32>
+        %oi2 = vector.fragment<init> %os2 shape [%c16, %c16] : vector<8xf32>
+        %va2 = vector.fragment.load<lhs> %vt_lv[%c32, %c0] shape [%c16, %c16] : view<128x24xf16> -> vector<8xf16>
+        %no2 = vector.mma %va2, %pt0, %oi2 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+
+        %os3 = vector.mulf<contract> %o3, %al_v : vector<8xf32>
+        %oi3 = vector.fragment<init> %os3 shape [%c16, %c16] : vector<8xf32>
+        %va3 = vector.fragment.load<lhs> %vt_lv[%c48, %c0] shape [%c16, %c16] : view<128x24xf16> -> vector<8xf16>
+        %no3 = vector.mma %va3, %pt0, %oi3 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+
+        %os4 = vector.mulf<contract> %o4, %al_v : vector<8xf32>
+        %oi4 = vector.fragment<init> %os4 shape [%c16, %c16] : vector<8xf32>
+        %va4 = vector.fragment.load<lhs> %vt_lv[%c64, %c0] shape [%c16, %c16] : view<128x24xf16> -> vector<8xf16>
+        %no4 = vector.mma %va4, %pt0, %oi4 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+
+        %os5 = vector.mulf<contract> %o5, %al_v : vector<8xf32>
+        %oi5 = vector.fragment<init> %os5 shape [%c16, %c16] : vector<8xf32>
+        %va5 = vector.fragment.load<lhs> %vt_lv[%c80, %c0] shape [%c16, %c16] : view<128x24xf16> -> vector<8xf16>
+        %no5 = vector.mma %va5, %pt0, %oi5 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+
+        %os6 = vector.mulf<contract> %o6, %al_v : vector<8xf32>
+        %oi6 = vector.fragment<init> %os6 shape [%c16, %c16] : vector<8xf32>
+        %va6 = vector.fragment.load<lhs> %vt_lv[%c96, %c0] shape [%c16, %c16] : view<128x24xf16> -> vector<8xf16>
+        %no6 = vector.mma %va6, %pt0, %oi6 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+
+        %os7 = vector.mulf<contract> %o7, %al_v : vector<8xf32>
+        %oi7 = vector.fragment<init> %os7 shape [%c16, %c16] : vector<8xf32>
+        %va7 = vector.fragment.load<lhs> %vt_lv[%c112, %c0] shape [%c16, %c16] : view<128x24xf16> -> vector<8xf16>
+        %no7 = vector.mma %va7, %pt0, %oi7 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        scf.yield %m_new, %l_new, %no0, %no1, %no2, %no3, %no4, %no5, %no6, %no7
+            : f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>,
+              vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      }
+
+      scf.yield %fm, %fl, %fo0_f, %fo1_f, %fo2_f, %fo3_f, %fo4_f, %fo5_f, %fo6_f, %fo7_f, %full_end
+          : f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>,
+            vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index
+    } else {
+      scf.yield %neg_inf, %zero, %z8, %z8, %z8, %z8, %z8, %z8, %z8, %z8, %kv_start
+          : f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>,
+            vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, index
+    }
+
+    // Boundary tiles [full_end, kv_end) (<= 8 tiles) and general fallback [kv_start, kv_end).
     %f_m, %f_l, %fo0, %fo1, %fo2, %fo3, %fo4, %fo5, %fo6, %fo7 =
-        scf.for %kv_base = [%kv_start to %kv_end step %c16](
-          %m_old = %neg_inf : f32, %l_old = %zero : f32,
-          %o0 = %z8 : vector<8xf32>, %o1 = %z8 : vector<8xf32>,
-          %o2 = %z8 : vector<8xf32>, %o3 = %z8 : vector<8xf32>,
-          %o4 = %z8 : vector<8xf32>, %o5 = %z8 : vector<8xf32>,
-          %o6 = %z8 : vector<8xf32>, %o7 = %z8 : vector<8xf32>
+        scf.for %kv_base = [%tail_start to %kv_end step %c16](
+          %m_old = %m_init : f32, %l_old = %l_init : f32,
+          %o0 = %io0 : vector<8xf32>, %o1 = %io1 : vector<8xf32>,
+          %o2 = %io2 : vector<8xf32>, %o3 = %io3 : vector<8xf32>,
+          %o4 = %io4 : vector<8xf32>, %o5 = %io5 : vector<8xf32>,
+          %o6 = %io6 : vector<8xf32>, %o7 = %io7 : vector<8xf32>
         ) -> (f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>,
               vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
       // Overlap K[16,128] and hardware-transposed V^T[128,16] global loads
@@ -1596,9 +1819,10 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_f16kv_hd128_transposed_1p_tr() {
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %s_init = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
+      // Keep tail d_sub rolled so VGPR stays <= 116 (75% occupancy) alongside the unrolled fast loop.
       %st0 = scf.for %d_sub = [%c0 to %c128 step %c16](
         %a0 = %s_init : vector<8xf32>
-      ) -> (vector<8xf32>) unroll {
+      ) -> (vector<8xf32>) {
         %d_col = index.add %d_sub, %k_off : index
         %qt = func.call @wat1p_load_qt_tile(%q_na, %max_m, %nh, %hd, %q_row, %h, %d_col, %q_in_m)
             : (buffer, index, index, index, index, index, index, i1) -> (vector<8xf16>)

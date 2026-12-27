@@ -1988,6 +1988,7 @@ struct DenseTransformerEngine {
   bool pf_initialized = false;
   bool pf_use_i8 = false;
   bool pf_use_fp8 = false;
+  int pf_stream_unpack = 0;
   int pf_max_m = 0;
   hrx_hal_buffer_t* pf_x = nullptr;
   hrx_hal_buffer_t* pf_xn = nullptr;
@@ -2010,6 +2011,8 @@ struct DenseTransformerEngine {
   hrx_hal_buffer_t* pf_ff_f8 = nullptr;
   hrx_hal_buffer_t* pf_x_scale = nullptr;
   hrx_hal_buffer_t* pf_x_sum32 = nullptr;
+  hrx_hal_buffer_t* pf_w_unpack = nullptr;
+  hrx_hal_buffer_t* pf_w_scale = nullptr;
   hrx_hal_buffer_t* pf_meta = nullptr;
   hrx_hal_cmdbuf_t* pf_full_cmd = nullptr;
   std::vector<DispatchItem> pf_full_items;
@@ -4961,8 +4964,14 @@ struct DenseTransformerEngine {
              {b_x, b_proj_out, lw.ffn_norm, b_xn, b_q8_embd, b_params_res_scale});
       }
     } else if (can_fuse_post_q8_decode_attn(l)) {
-      push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
-           {b_x, b_proj_out, lw.post_attn_norm, b_q8_embd, b_params_post_norm});
+      if (hrx_hal_runtime_is_gfx12(rt) != 0 && env_flag("STRATA_HRX_FAST_NORM", true)) {
+        std::string nc = "config.def @dn.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @dn.wg = 256 : index\n";
+        push(list, get_kernel("dense_decode_norm_gfx12.loom", nc, "dn_postnorm_res_q8_1"),
+             {b_x, b_proj_out, lw.post_attn_norm, b_q8_embd, b_params_post_norm});
+      } else {
+        push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
+             {b_x, b_proj_out, lw.post_attn_norm, b_q8_embd, b_params_post_norm});
+      }
     } else {
       if (lw.post_attn_norm) {
         push(list, k_res_rn, {b_x, b_proj_out, lw.post_attn_norm, b_params_post_norm});
@@ -5102,14 +5111,26 @@ struct DenseTransformerEngine {
       push(list, fast_res_prenorm_kernel(pe_embd_cfg),
            {b_x, b_proj_out, layers[l + 1].attn_norm, b_q8_embd, b_params_res_scale});
     } else if (can_fuse_post_q8_decode_ffn_next(l)) {
-      push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
-           {b_x, b_proj_out, lw.post_ffn_norm, b_q8_embd, b_params_post_norm});
+      if (hrx_hal_runtime_is_gfx12(rt) != 0 && env_flag("STRATA_HRX_FAST_NORM", true)) {
+        std::string nc = "config.def @dn.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @dn.wg = 256 : index\n";
+        push(list, get_kernel("dense_decode_norm_gfx12.loom", nc, "dn_postnorm_res_q8_1"),
+             {b_x, b_proj_out, lw.post_ffn_norm, b_q8_embd, b_params_post_norm});
+      } else {
+        push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
+             {b_x, b_proj_out, lw.post_ffn_norm, b_q8_embd, b_params_post_norm});
+      }
     } else if (ple_res_rn_fused) {
       // Deferred into dt_ple_res_rn_inp_gate_act_f32 below (saves 1 dispatch + 1 barrier per layer).
     } else if (has_layer_ple && lw.post_ffn_norm && (cfg.n_embd % 32) == 0 &&
                is_quant_type(tmeta.at(pfx + "inp_gate.weight").type)) {
-      push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
-           {b_x, b_proj_out, lw.post_ffn_norm, b_q8_embd, b_params_post_norm});
+      if (hrx_hal_runtime_is_gfx12(rt) != 0 && env_flag("STRATA_HRX_FAST_NORM", true)) {
+        std::string nc = "config.def @dn.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @dn.wg = 256 : index\n";
+        push(list, get_kernel("dense_decode_norm_gfx12.loom", nc, "dn_postnorm_res_q8_1"),
+             {b_x, b_proj_out, lw.post_ffn_norm, b_q8_embd, b_params_post_norm});
+      } else {
+        push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
+             {b_x, b_proj_out, lw.post_ffn_norm, b_q8_embd, b_params_post_norm});
+      }
       fused_ple_in_q8 = true;
     } else if (!has_layer_ple && lw.post_ffn_norm && lw.layer_output_scale) {
       push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_res_rn_scale_f32"),
@@ -5520,7 +5541,8 @@ struct DenseTransformerEngine {
       if (sym == "dn_res_rn_scale_prenorm_q8_1") return {it.bufs[0], it.bufs[5]};
       if (sym == "dn_res_rn_scale_prenorm_q8_1_src") return {it.bufs[1], it.bufs[6]};
       if (sym == "dt_res_scaled_prenorm_q8_1" || sym == "dn_res_scaled_prenorm_q8_1" ||
-          sym == "dn_res_scaled_prenorm_q8_1_tail" || sym == "dt_postnorm_res_q8_1") return {it.bufs[0], it.bufs[3]};
+          sym == "dn_res_scaled_prenorm_q8_1_tail" || sym == "dt_postnorm_res_q8_1" ||
+          sym == "dn_postnorm_res_q8_1") return {it.bufs[0], it.bufs[3]};
       if (sym == "dn_res_scaled_prenorm_f32_q8_1" || sym == "dn_res_scaled_prenorm_f32_q8_1_tail")
         return {it.bufs[0], it.bufs[3], it.bufs[4]};
       if (sym == "dn_res_scaled_prenorm_f32_q8_1_tail_bias")
@@ -6234,6 +6256,9 @@ struct DenseTransformerEngine {
     hrx_hal_buffer_t* ff_f8 = nullptr;
     hrx_hal_buffer_t* x_scale = nullptr;
     hrx_hal_buffer_t* x_sum32 = nullptr;
+    hrx_hal_buffer_t* w_unpack = nullptr;
+    hrx_hal_buffer_t* w_scale = nullptr;
+    int stream_unpack = 0;
     hrx_hal_buffer_t* ple_tok = nullptr;
     hrx_hal_buffer_t* ple_proj = nullptr;
     hrx_hal_buffer_t* ple_in = nullptr;
@@ -6347,6 +6372,14 @@ struct DenseTransformerEngine {
                            : (layer_kv_type(l) == KV_Q8_0) ? "wmma_fa2_gqa_hd64_q8kv"
                            : "wmma_fa2_gqa_hd64_fp8kv";
       push(list, get_kernel("prefill_wmma_attn_hd64_gfx12.loom", ac.str(), fa64_sym),
+           {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
+      return;
+    }
+    if ((l_hd == 256 || l_hd == 512) && layer_kv_type(l) == KV_F16 &&
+        l_nkv > 0 && cfg.n_head == 8 * l_nkv &&
+        env_flag("STRATA_HRX_FA2_GQA8", false)) {
+      const char* g8_sym = (l_hd == 512) ? "wmma_fa2_gqa8_hd512_f16kv" : "wmma_fa2_gqa8_hd256_f16kv";
+      push(list, get_kernel("prefill_wmma_attn_gqa8_gfx12.loom", ac.str(), g8_sym),
            {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
       return;
     }
@@ -6682,6 +6715,58 @@ struct DenseTransformerEngine {
       push(list, get_kernel("prefill_wmma_fp8_gfx12.loom", c.str(), std::string("wmma_fp8_gemm_iq3_xxs") + suf),
            {wb, b_iq3xxs_grid, x_f8, x_scale, y_f32, meta_buf});
     }
+  }
+
+  static bool is_stream_unpack_ok(uint32_t type, uint64_t cols, uint64_t rows, int m_cap) {
+    if (m_cap < 128) return false;
+    if (type != 12 && type != 14) return false;
+    if ((cols % 256) != 0 || (rows % 128) != 0) return false;
+    return true;
+  }
+
+  void emit_su_f16_to_f8(std::vector<DispatchItem>& list, uint64_t cols, int max_m,
+                         hrx_hal_buffer_t* x_f16, hrx_hal_buffer_t* x_f8,
+                         hrx_hal_buffer_t* x_scale, hrx_hal_buffer_t* meta_buf) {
+    std::ostringstream c;
+    c << "config.def @su.rows = 128 : index\n"
+      << "config.def @su.cols = " << cols << " : index\n"
+      << "config.def @su.bpr32 = " << std::max<uint64_t>(1, cols / 32) << " : index\n"
+      << "config.def @su.bpr256 = " << std::max<uint64_t>(1, cols / 256) << " : index\n"
+      << "config.def @su.max_m = " << max_m << " : index\n"
+      << "config.def @su.wg = 256 : index\n";
+    push(list, get_kernel("prefill_wmma_stream_unpack_gfx12.loom", c.str(), "su_quant_f16_to_fp8_nosum"),
+         {x_f16, x_f8, x_scale, meta_buf});
+  }
+
+  void emit_su_wmma_gemm(std::vector<DispatchItem>& list, const DenseTensorDesc& ti,
+                         hrx_hal_buffer_t* wb, hrx_hal_buffer_t* w_unpack, hrx_hal_buffer_t* w_scale,
+                         hrx_hal_buffer_t* x_f8, hrx_hal_buffer_t* x_scale,
+                         hrx_hal_buffer_t* y_out, hrx_hal_buffer_t* meta_buf,
+                         int m_cap, int mode, bool f16out) {
+    uint64_t cols = ti.dims[0];
+    uint64_t rows = ti.dims[1];
+    std::ostringstream c;
+    c << "config.def @su.rows = " << rows << " : index\n"
+      << "config.def @su.cols = " << cols << " : index\n"
+      << "config.def @su.bpr32 = " << std::max<uint64_t>(1, cols / 32) << " : index\n"
+      << "config.def @su.bpr256 = " << std::max<uint64_t>(1, cols / 256) << " : index\n"
+      << "config.def @su.max_m = " << m_cap << " : index\n"
+      << "config.def @su.wg = 256 : index\n";
+    const bool is_q6 = (ti.type == 14);
+    const bool use_fast_aux = (mode == 1) && env_flag("STRATA_HRX_SU_FAST_AUX", true);
+    const char* deq_mod = use_fast_aux ? "prefill_su_fast_aux_gfx12.loom"
+                                       : "prefill_wmma_stream_unpack_gfx12.loom";
+    const char* deq_sym = (mode >= 2) ? (is_q6 ? "su_dequant_q6_k_to_fp8_b256" : "su_dequant_q4_k_to_fp8_b256")
+                        : use_fast_aux ? (is_q6 ? "su_dequant_q6_k_to_fp8_row_1p" : "su_dequant_q4_k_to_fp8_row_1p")
+                                       : (is_q6 ? "su_dequant_q6_k_to_fp8_row" : "su_dequant_q4_k_to_fp8_row");
+    const bool use_sb = (mode == 1) && env_flag("STRATA_HRX_SU_SB", true);
+    const char* gemm_sym = (mode >= 2) ? (f16out ? "wmma_gemm_fp8_128x128_su_b256_f16out" : "wmma_gemm_fp8_128x128_su_b256")
+                         : use_sb      ? (f16out ? "wmma_gemm_fp8_128x128_su_sb_f16out" : "wmma_gemm_fp8_128x128_su_sb")
+                                       : (f16out ? "wmma_gemm_fp8_128x128_su_f16out" : "wmma_gemm_fp8_128x128_su");
+    push(list, get_kernel(deq_mod, c.str(), deq_sym),
+         {wb, w_unpack, w_scale, meta_buf});
+    push(list, get_kernel("prefill_wmma_stream_unpack_gfx12.loom", c.str(), gemm_sym),
+         {w_unpack, w_scale, x_f8, x_scale, y_out, meta_buf});
   }
 
   static bool allow_pf_i8_128x128() {
@@ -7350,6 +7435,7 @@ struct DenseTransformerEngine {
     s.x_f16 = pf_x_f16; s.qdim_f16 = pf_qdim_f16; s.ff_f16 = pf_ff_f16;
     s.x_f8 = pf_x_f8; s.qdim_f8 = pf_qdim_f8; s.ff_f8 = pf_ff_f8;
     s.x_scale = pf_x_scale; s.x_sum32 = pf_x_sum32;
+    s.w_unpack = pf_w_unpack; s.w_scale = pf_w_scale; s.stream_unpack = pf_stream_unpack;
     s.ple_tok = pf_ple_tok; s.ple_proj = pf_ple_proj; s.ple_in = pf_ple_in;
     s.ple_gate = pf_ple_gate; s.ple_q8 = pf_ple_q8;
     s.moe_ids = pf_moe_ids; s.moe_wts = pf_moe_wts;
@@ -7813,6 +7899,10 @@ struct DenseTransformerEngine {
       auto fp8_ok = [&](const DenseTensorDesc& d, bool is_rp) {
         return fp8_layer && !is_rp && is_wmma_fp8_ok(d.type, d.dims[0], d.dims[1], s.max_m);
       };
+      bool su_layer = (s.stream_unpack > 0 && s.max_m >= 128 && s.w_unpack && s.w_scale && s.x_f8 && s.qdim_f8 && s.ff_f8 && s.x_scale);
+      auto su_ok = [&](const DenseTensorDesc& d, bool is_rp) {
+        return su_layer && !is_rp && is_stream_unpack_ok(d.type, d.dims[0], d.dims[1], s.max_m);
+      };
       if (!prev_fused_prenorm) {
         emit_f16_pre(lw.attn_norm);
       }
@@ -7820,26 +7910,33 @@ struct DenseTransformerEngine {
       bool rp_k = (wk == lw.wk) && ((lw.rp_mask & (1u << 1)) != 0);
       bool rp_v = (wv == lw.wv) && ((lw.rp_mask & (1u << 2)) != 0);
       bool rp_gt = wgate && (wgate == lw.wgate) && ((lw.rp_mask & (1u << 4)) != 0);
-      bool qkv_any_fp8 = fp8_ok(tq, rp_q) || (tk && fp8_ok(*tk, rp_k)) || (tv && fp8_ok(*tv, rp_v)) ||
-                         (wgate && fp8_ok(tmeta.at(pfx + "attn_gate.weight"), rp_gt));
-      if (qkv_any_fp8) emit_wf_f16_to_f8(list, cfg.n_embd, s.max_m, s.x_f16, s.x_f8, s.x_scale, s.x_sum32, s.meta);
-      if (fp8_ok(tq, rp_q)) emit_pf_wmma_fp8_gemm(list, tq, wq, s.x_f8, s.x_scale, s.x_sum32, s.q, s.meta, s.max_m);
+      bool qkv_any_su = su_ok(tq, rp_q) || (tk && su_ok(*tk, rp_k)) || (tv && su_ok(*tv, rp_v)) ||
+                        (wgate && su_ok(tmeta.at(pfx + "attn_gate.weight"), rp_gt));
+      bool qkv_any_fp8 = !qkv_any_su && (fp8_ok(tq, rp_q) || (tk && fp8_ok(*tk, rp_k)) || (tv && fp8_ok(*tv, rp_v)) ||
+                         (wgate && fp8_ok(tmeta.at(pfx + "attn_gate.weight"), rp_gt)));
+      if (qkv_any_su) emit_su_f16_to_f8(list, cfg.n_embd, s.max_m, s.x_f16, s.x_f8, s.x_scale, s.meta);
+      else if (qkv_any_fp8) emit_wf_f16_to_f8(list, cfg.n_embd, s.max_m, s.x_f16, s.x_f8, s.x_scale, s.x_sum32, s.meta);
+      if (su_ok(tq, rp_q)) emit_su_wmma_gemm(list, tq, wq, s.w_unpack, s.w_scale, s.x_f8, s.x_scale, s.q, s.meta, s.max_m, s.stream_unpack, false);
+      else if (fp8_ok(tq, rp_q)) emit_pf_wmma_fp8_gemm(list, tq, wq, s.x_f8, s.x_scale, s.x_sum32, s.q, s.meta, s.max_m);
       else emit_pf_wmma_gemm_for_m(list, tq, wq, s.x_f16, s.q, s.meta, s.max_m, rp_q, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       if (lw.bq) push(list, get_kernel("prefill_dense_ops.loom", base_pd_cfg_for_layer(s.max_m, l, l_qdim), "pd_add_bias_batch"), {s.q, lw.bq, s.meta});
       if (tk) {
-        if (fp8_ok(*tk, rp_k)) emit_pf_wmma_fp8_gemm(list, *tk, wk, s.x_f8, s.x_scale, s.x_sum32, s.k, s.meta, s.max_m);
+        if (su_ok(*tk, rp_k)) emit_su_wmma_gemm(list, *tk, wk, s.w_unpack, s.w_scale, s.x_f8, s.x_scale, s.k, s.meta, s.max_m, s.stream_unpack, false);
+        else if (fp8_ok(*tk, rp_k)) emit_pf_wmma_fp8_gemm(list, *tk, wk, s.x_f8, s.x_scale, s.x_sum32, s.k, s.meta, s.max_m);
         else emit_pf_wmma_gemm_for_m(list, *tk, wk, s.x_f16, s.k, s.meta, s.max_m, rp_k, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
         if (lw.bk) push(list, get_kernel("prefill_dense_ops.loom", base_pd_cfg_for_layer(s.max_m, l, l_kvdim), "pd_add_bias_batch"), {s.k, lw.bk, s.meta});
       }
       if (tv) {
-        if (fp8_ok(*tv, rp_v)) emit_pf_wmma_fp8_gemm(list, *tv, wv, s.x_f8, s.x_scale, s.x_sum32, s.v, s.meta, s.max_m);
+        if (su_ok(*tv, rp_v)) emit_su_wmma_gemm(list, *tv, wv, s.w_unpack, s.w_scale, s.x_f8, s.x_scale, s.v, s.meta, s.max_m, s.stream_unpack, false);
+        else if (fp8_ok(*tv, rp_v)) emit_pf_wmma_fp8_gemm(list, *tv, wv, s.x_f8, s.x_scale, s.x_sum32, s.v, s.meta, s.max_m);
         else emit_pf_wmma_gemm_for_m(list, *tv, wv, s.x_f16, s.v, s.meta, s.max_m, rp_v, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
         if (lw.bv) push(list, get_kernel("prefill_dense_ops.loom", base_pd_cfg_for_layer(s.max_m, l, l_kvdim), "pd_add_bias_batch"), {s.v, lw.bv, s.meta});
       }
       emit_pf_vnorm();
       if (wgate) {
         const auto& tgate = tmeta.at(pfx + "attn_gate.weight");
-        if (fp8_ok(tgate, rp_gt)) emit_pf_wmma_fp8_gemm(list, tgate, wgate, s.x_f8, s.x_scale, s.x_sum32, s.attn_gate, s.meta, s.max_m);
+        if (su_ok(tgate, rp_gt)) emit_su_wmma_gemm(list, tgate, wgate, s.w_unpack, s.w_scale, s.x_f8, s.x_scale, s.attn_gate, s.meta, s.max_m, s.stream_unpack, false);
+        else if (fp8_ok(tgate, rp_gt)) emit_pf_wmma_fp8_gemm(list, tgate, wgate, s.x_f8, s.x_scale, s.x_sum32, s.attn_gate, s.meta, s.max_m);
         else emit_pf_wmma_gemm_for_m(list, tgate, wgate, s.x_f16, s.attn_gate, s.meta, s.max_m, rp_gt, s.allow_w1, s.splitk_buf, s.w1_meta_fn);
       }
       if (lw.qk_norm_whole) {
@@ -7886,7 +7983,10 @@ struct DenseTransformerEngine {
              {s.qdim_f16, s.attn_gate, s.meta});
       }
       bool rp_o = (wo == lw.wo) && ((lw.rp_mask & (1u << 3)) != 0);
-      if (fp8_ok(to, rp_o)) {
+      if (su_ok(to, rp_o)) {
+        emit_su_f16_to_f8(list, l_qdim, s.max_m, s.qdim_f16, s.qdim_f8, s.x_scale, s.meta);
+        emit_su_wmma_gemm(list, to, wo, s.w_unpack, s.w_scale, s.qdim_f8, s.x_scale, s.proj_out, s.meta, s.max_m, s.stream_unpack, false);
+      } else if (fp8_ok(to, rp_o)) {
         emit_wf_f16_to_f8(list, l_qdim, s.max_m, s.qdim_f16, s.qdim_f8, s.x_scale, s.x_sum32, s.meta);
         emit_pf_wmma_fp8_gemm(list, to, wo, s.qdim_f8, s.x_scale, s.x_sum32, s.proj_out, s.meta, s.max_m);
       } else {
@@ -7926,15 +8026,20 @@ struct DenseTransformerEngine {
         }
         bool rp_g16 = (wg == lw.wg) && ((lw.rp_mask & (1u << 5)) != 0);
         bool rp_u16 = (wu == lw.wu) && ((lw.rp_mask & (1u << 6)) != 0);
+        bool rp_d = (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0);
+        bool fused_geglu_f8 = false;
         if (!emit_vf_gu_fused(list, s, tg, tu, wg, wu, rp_g16, rp_u16, use_vf_gu_fused_for_layer(l))) {
           auto is_f16out_qtype = [](uint32_t t) { return t == 12 || t == 13 || t == 14; };
           const bool pf_fp8_fast_on = env_flag("STRATA_HRX_PF_WMMA_FP8_FAST", false) &&
                                       env_flag("STRATA_HRX_PF_FP8_F16OUT", true);
+          auto gu_f16out_su_ok = [&](const DenseTensorDesc& d, bool is_rp) {
+            return su_ok(d, is_rp);
+          };
           auto gu_f16out_fp8_ok = [&](const DenseTensorDesc& d, bool is_rp) {
-            return fp8_ok(d, is_rp) && (d.type == 12 || d.type == 14) && pf_fp8_fast_on;
+            return !su_ok(d, is_rp) && fp8_ok(d, is_rp) && (d.type == 12 || d.type == 14) && pf_fp8_fast_on;
           };
           auto gu_f16out_ok = [&](const DenseTensorDesc& d, bool is_rp) {
-            return !is_rp && (gu_f16out_fp8_ok(d, is_rp) || (!fp8_ok(d, is_rp) && is_f16out_qtype(d.type)));
+            return !is_rp && (gu_f16out_su_ok(d, is_rp) || gu_f16out_fp8_ok(d, is_rp) || (!fp8_ok(d, is_rp) && is_f16out_qtype(d.type)));
           };
           const bool ffn_f16_inter = env_flag("STRATA_HRX_FFN_F16_INTER", true) &&
                                      !s.allow_w1 &&
@@ -7944,11 +8049,15 @@ struct DenseTransformerEngine {
                                      (cfg.layer_n_ff((int)l) % 8) == 0 && (cfg.n_embd % 256) == 0 &&
                                      ((((uint64_t)s.max_m + 127) / 128) * (((uint64_t)cfg.layer_n_ff((int)l) + 127) / 128)) >= 64;
           if (ffn_f16_inter) {
-            if (gu_f16out_fp8_ok(tg, rp_g16) || gu_f16out_fp8_ok(tu, rp_u16)) {
+            if (gu_f16out_su_ok(tg, rp_g16) || gu_f16out_su_ok(tu, rp_u16)) {
+              emit_su_f16_to_f8(list, cfg.n_embd, s.max_m, s.x_f16, s.x_f8, s.x_scale, s.meta);
+            } else if (gu_f16out_fp8_ok(tg, rp_g16) || gu_f16out_fp8_ok(tu, rp_u16)) {
               emit_wf_f16_to_f8(list, cfg.n_embd, s.max_m, s.x_f16, s.x_f8, s.x_scale, s.x_sum32, s.meta);
             }
             auto emit_f16out_proj = [&](const DenseTensorDesc& d, bool is_rp, hrx_hal_buffer_t* wb, hrx_hal_buffer_t* y_f16) {
-              if (gu_f16out_fp8_ok(d, is_rp)) {
+              if (gu_f16out_su_ok(d, is_rp)) {
+                emit_su_wmma_gemm(list, d, wb, s.w_unpack, s.w_scale, s.x_f8, s.x_scale, y_f16, s.meta, s.max_m, s.stream_unpack, true);
+              } else if (gu_f16out_fp8_ok(d, is_rp)) {
                 std::ostringstream cf;
                 cf << "config.def @wf.rows = " << d.dims[1] << " : index\n"
                    << "config.def @wf.cols = " << d.dims[0] << " : index\n"
@@ -7979,9 +8088,23 @@ struct DenseTransformerEngine {
             };
             emit_f16out_proj(tg, rp_g16, wg, s.ff_gate);
             emit_f16out_proj(tu, rp_u16, wu, s.ff_up);
-            const char* asym = cfg.is_geglu() ? "pd_geglu_f16in_f16out_vec8" : "pd_swiglu_f16in_f16out_vec8";
-            push(list, get_kernel("prefill_wmma_q4k_f16out_gfx12.loom", pc, asym),
-                 {s.ff_gate, s.ff_up, s.ff_f16, s.meta});
+            if (cfg.is_geglu() && su_ok(td, rp_d) && env_flag("STRATA_HRX_SU_FAST_AUX", true)) {
+              uint64_t ff_cols = (uint64_t)cfg.layer_n_ff((int)l);
+              std::ostringstream cs;
+              cs << "config.def @su.rows = 128 : index\n"
+                 << "config.def @su.cols = " << ff_cols << " : index\n"
+                 << "config.def @su.bpr32 = " << std::max<uint64_t>(1, ff_cols / 32) << " : index\n"
+                 << "config.def @su.bpr256 = " << std::max<uint64_t>(1, ff_cols / 256) << " : index\n"
+                 << "config.def @su.max_m = " << s.max_m << " : index\n"
+                 << "config.def @su.wg = 256 : index\n";
+              push(list, get_kernel("prefill_su_fast_aux_gfx12.loom", cs.str(), "su_geglu_f16in_to_fp8_nosum"),
+                   {s.ff_gate, s.ff_up, s.ff_f8, s.x_scale, s.meta});
+              fused_geglu_f8 = true;
+            } else {
+              const char* asym = cfg.is_geglu() ? "pd_geglu_f16in_f16out_vec8" : "pd_swiglu_f16in_f16out_vec8";
+              push(list, get_kernel("prefill_wmma_q4k_f16out_gfx12.loom", pc, asym),
+                   {s.ff_gate, s.ff_up, s.ff_f16, s.meta});
+            }
           } else {
             if (fp8_ok(tg, rp_g16) || fp8_ok(tu, rp_u16)) {
               emit_wf_f16_to_f8(list, cfg.n_embd, s.max_m, s.x_f16, s.x_f8, s.x_scale, s.x_sum32, s.meta);
@@ -7993,8 +8116,12 @@ struct DenseTransformerEngine {
             push(list, k_act_f16, {s.ff_gate, s.ff_up, s.ff_f16, s.meta});
           }
         }
-        bool rp_d = (wd == lw.wd) && ((lw.rp_mask & (1u << 7)) != 0);
-        if (fp8_ok(td, rp_d)) {
+        if (su_ok(td, rp_d)) {
+          if (!fused_geglu_f8) {
+            emit_su_f16_to_f8(list, cfg.layer_n_ff((int)l), s.max_m, s.ff_f16, s.ff_f8, s.x_scale, s.meta);
+          }
+          emit_su_wmma_gemm(list, td, wd, s.w_unpack, s.w_scale, s.ff_f8, s.x_scale, s.proj_out, s.meta, s.max_m, s.stream_unpack, false);
+        } else if (fp8_ok(td, rp_d)) {
           emit_wf_f16_to_f8(list, cfg.layer_n_ff((int)l), s.max_m, s.ff_f16, s.ff_f8, s.x_scale, s.x_sum32, s.meta);
           emit_pf_wmma_fp8_gemm(list, td, wd, s.ff_f8, s.x_scale, s.x_sum32, s.proj_out, s.meta, s.max_m);
         } else {
@@ -8209,6 +8336,7 @@ struct DenseTransformerEngine {
     add_mut(vf_moe_inter); add_mut(vf_moe_q8);
     add_mut(pf_ff_gate); add_mut(pf_ff_up); add_mut(pf_x_f16); add_mut(pf_qdim_f16); add_mut(pf_ff_f16);
     add_mut(pf_x_f8); add_mut(pf_qdim_f8); add_mut(pf_ff_f8); add_mut(pf_x_scale); add_mut(pf_x_sum32);
+    add_mut(pf_w_unpack); add_mut(pf_w_scale);
     add_mut(df_pf_feats_f16); add_mut(df_ver_feats_f16);
     add_mut(vf_x); add_mut(vf_xn); add_mut(vf_q8_embd); add_mut(vf_q8_qdim); add_mut(vf_q8_ff);
     add_mut(vf_attn_out); add_mut(vf_x_f16); add_mut(vf_q); add_mut(vf_k); add_mut(vf_v);
@@ -8258,6 +8386,8 @@ struct DenseTransformerEngine {
           sym == "wmma_fa2_gqa_hd512_fp8kv" ||
           sym == "wmma_fa2_gqa_hd512_q4rot" ||
           sym == "wmma_fa2_gqa_hd256_q4rot" ||
+          sym == "wmma_fa2_gqa8_hd256_f16kv" ||
+          sym == "wmma_fa2_gqa8_hd512_f16kv" ||
           sym == "wmma_fa2_gqa_hd128_q4rot" ||
           sym == "wmma_fa2_gqa_causal_f16_fp8kv" ||
           sym == "wmma_fa2_gqa_hd64_f16kv" || sym == "wmma_fa2_gqa_hd64_q8kv" ||
@@ -8322,6 +8452,13 @@ struct DenseTransformerEngine {
       if (sym == "wmma_ple_f32_64x64") return {it.bufs[2]};
       if (sym == "wmma_ple_f32_64x64_gate_act") return {it.bufs[4]};
       if (sym == "wf_f16_to_f8_batch" || sym == "wf_quant_f16_to_fp8_fast") return {it.bufs[1], it.bufs[2], it.bufs[3]};
+      if (sym == "su_quant_f16_to_fp8_nosum" ||
+          sym == "su_dequant_q4_k_to_fp8_row" || sym == "su_dequant_q6_k_to_fp8_row" ||
+          sym == "su_dequant_q4_k_to_fp8_row_1p" || sym == "su_dequant_q6_k_to_fp8_row_1p" ||
+          sym == "su_dequant_q4_k_to_fp8_b256" || sym == "su_dequant_q6_k_to_fp8_b256") {
+        return {it.bufs[1], it.bufs[2]};
+      }
+      if (sym == "su_geglu_f16in_to_fp8_nosum") return {it.bufs[2], it.bufs[3]};
       if ((sym.rfind("wmma_gemm_", 0) == 0 || sym.rfind("wmma_i8_gemm_", 0) == 0 ||
            sym.rfind("wmma_fp8_gemm_", 0) == 0 || sym.rfind("pf_gemm_", 0) == 0 ||
            sym.rfind("pf_gemm16_", 0) == 0) && it.bufs.size() >= 2) {
@@ -8910,6 +9047,16 @@ struct DenseTransformerEngine {
     }
     pf_use_i8 = (use_pf_wmma && use_pf_wmma_i8() && pf_max_m >= 64 && hrx_hal_runtime_is_gfx12(rt) != 0);
     pf_use_fp8 = (!pf_use_i8 && use_pf_wmma && use_pf_wmma_fp8() && pf_max_m >= 128 && hrx_hal_runtime_is_gfx12(rt) != 0);
+    pf_stream_unpack = 0;
+    if (use_pf_wmma && pf_max_m >= 128 && hrx_hal_runtime_is_gfx12(rt) != 0) {
+      const char* esu = std::getenv("STRATA_HRX_PF_STREAM_UNPACK");
+      int m = (esu && *esu) ? std::atoi(esu) : 1;
+      if (m == 1 || m == 2) pf_stream_unpack = m;
+    }
+    if (pf_stream_unpack > 0 && log_fp) {
+      std::fprintf(log_fp, "[DT-PF] prefill stream_unpack=FP8-%s (M=%d)\n",
+                   (pf_stream_unpack == 2) ? "B256" : "ROW", pf_max_m);
+    }
     if (pf_use_i8 && log_fp) {
       const char* tile = (allow_pf_i8_128x128() && pf_max_m >= 128) ? "128x128" : "128x64";
       std::fprintf(log_fp, "[DT-PF] prefill mode=WMMA-I8-%s (M=%d)\n", tile, pf_max_m);
@@ -8969,7 +9116,7 @@ struct DenseTransformerEngine {
         pf_qdim_f16 = alloc_vram(M * (size_t)cfg.max_q_dim() * 2, false);
         pf_ff_f16 = alloc_vram(M * (size_t)cfg.n_ff * 2, false);
       }
-      if (pf_use_fp8) {
+      if (pf_use_fp8 || pf_stream_unpack > 0) {
         pf_x_f8 = alloc_vram(M * (size_t)cfg.n_embd, false);
         if (pf_alias) {
           pf_ff_f8 = alloc_vram(M * ff_q_dim, false);
@@ -8979,8 +9126,42 @@ struct DenseTransformerEngine {
           pf_ff_f8 = alloc_vram(M * (size_t)cfg.n_ff, false);
         }
         pf_x_scale = alloc_vram(M * 4, false);
-        size_t max_bpr32 = std::max<size_t>({(size_t)cfg.n_embd / 32, (size_t)cfg.max_q_dim() / 32, (size_t)cfg.n_ff / 32, 1ULL});
-        pf_x_sum32 = alloc_vram(M * max_bpr32 * 4, false);
+        if (pf_use_fp8) {
+          size_t max_bpr32 = std::max<size_t>({(size_t)cfg.n_embd / 32, (size_t)cfg.max_q_dim() / 32, (size_t)cfg.n_ff / 32, 1ULL});
+          pf_x_sum32 = alloc_vram(M * max_bpr32 * 4, false);
+        }
+      }
+      if (pf_stream_unpack > 0) {
+        size_t max_elems = 0, max_rows = 0, max_bpr256 = 1;
+        auto scan_su = [&](const std::string& nm) {
+          auto it = tmeta.find(nm);
+          if (it == tmeta.end()) return;
+          const auto& d = it->second;
+          if (!is_stream_unpack_ok(d.type, d.dims[0], d.dims[1], pf_max_m)) return;
+          max_elems = std::max<size_t>(max_elems, (size_t)d.dims[0] * (size_t)d.dims[1]);
+          max_rows = std::max<size_t>(max_rows, (size_t)d.dims[1]);
+          max_bpr256 = std::max<size_t>(max_bpr256, std::max<size_t>(1, (size_t)d.dims[0] / 256));
+        };
+        for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+          std::string pfx = "blk." + std::to_string(l) + ".";
+          scan_su(pfx + "attn_q.weight");
+          scan_su(pfx + "attn_k.weight");
+          scan_su(pfx + "attn_v.weight");
+          scan_su(pfx + "attn_output.weight");
+          scan_su(pfx + "attn_gate.weight");
+          scan_su(pfx + "ffn_gate.weight");
+          scan_su(pfx + "ffn_up.weight");
+          scan_su(pfx + "ffn_down.weight");
+        }
+        if (max_elems > 0) {
+          pf_w_unpack = alloc_vram(max_elems, false);
+          size_t sc_cnt = max_rows * ((pf_stream_unpack >= 2) ? max_bpr256 : 1ULL);
+          pf_w_scale = alloc_vram(sc_cnt * 4ULL, false);
+          if (log_fp) {
+            std::fprintf(log_fp, "[DT-PF] stream_unpack scratch=%.2f MiB scale=%.1f KiB\n",
+                         (double)max_elems / (1024.0 * 1024.0), (double)(sc_cnt * 4ULL) / 1024.0);
+          }
+        }
       }
     }
     if (log_fp) {
@@ -9099,49 +9280,70 @@ struct DenseTransformerEngine {
     while (off < count) {
       size_t chunk = std::min<size_t>((size_t)pf_max_m, count - off);
       prepare_chunk_embeds(tokens + off, chunk, h_flat);
-      if (hrx_hal_buffer_upload_slice(rt, pf_x, 0, h_flat.data(), h_flat.size() * sizeof(float), err, sizeof(err)) != 0) {
-        std::fprintf(stderr, "FATAL [DT-PF] upload pf_x: %s\n", err);
-        std::exit(1);
-      }
+      const void* ple_src = nullptr;
+      size_t ple_bytes = 0;
       if (has_ple) {
         if (pf_ple_q5k_mode) {
           prepare_chunk_ple_embeds_q5k(tokens + off, chunk, h_ple_raw_buf);
-          if (hrx_hal_buffer_upload_slice(rt, pf_ple_tok, 0, h_ple_raw_buf.data(), h_ple_raw_buf.size(), err, sizeof(err)) != 0) {
-            std::fprintf(stderr, "FATAL [DT-PF] upload pf_ple_tok (q5k): %s\n", err);
-            std::exit(1);
-          }
+          ple_src = h_ple_raw_buf.data();
+          ple_bytes = h_ple_raw_buf.size();
         } else {
           prepare_chunk_ple_embeds(tokens + off, chunk, h_ple_chunk_buf);
-          if (hrx_hal_buffer_upload_slice(rt, pf_ple_tok, 0, h_ple_chunk_buf.data(), h_ple_chunk_buf.size() * sizeof(float), err, sizeof(err)) != 0) {
-            std::fprintf(stderr, "FATAL [DT-PF] upload pf_ple_tok: %s\n", err);
-            std::exit(1);
-          }
+          ple_src = h_ple_chunk_buf.data();
+          ple_bytes = h_ple_chunk_buf.size() * sizeof(float);
         }
       }
       int32_t meta[4] = {(int32_t)chunk, start_pos + (int32_t)off, cfg.max_seq, 0};
-      if (hrx_hal_buffer_upload(rt, pf_meta, meta, sizeof(meta), err, sizeof(err)) != 0) {
-        std::fprintf(stderr, "FATAL [DT-PF] upload pf_meta: %s\n", err);
-        std::exit(1);
-      }
-      if (df_enabled) {
-        int32_t n_taps = (int32_t)df_target_layers.size();
-        for (int32_t i = 0; i < n_taps; ++i) {
-          int32_t pm[4] = {(int32_t)chunk, i, n_taps, 0};
-          if (hrx_hal_buffer_upload(rt, df_pack_meta_pf[(size_t)i], pm, sizeof(pm), err, sizeof(err)) != 0) {
-            std::fprintf(stderr, "FATAL [DT-PF] upload df_pack_meta_pf[%d]: %s\n", i, err);
-            std::exit(1);
-          }
+      const bool use_pf_io_multi = (pf_full_cmd != nullptr) && !df_enabled && env_flag("STRATA_HRX_PF_IO_MULTI", true);
+      if (use_pf_io_multi) {
+        hrx_hal_host_write_t writes[3] = {};
+        size_t nw = 0;
+        writes[nw++] = {pf_x, h_flat.data(), h_flat.size() * sizeof(float)};
+        if (has_ple && ple_src && ple_bytes > 0) {
+          writes[nw++] = {pf_ple_tok, ple_src, ple_bytes};
         }
-      }
-      double u = 0.0;
-      if (pf_full_cmd) {
-        if (hrx_hal_cmdbuf_execute(rt, pf_full_cmd, &u, err, sizeof(err)) != 0) {
-          std::fprintf(stderr, "FATAL [DT-PF] pf_full_cmd exec: %s\n", err);
+        writes[nw++] = {pf_meta, meta, sizeof(meta)};
+        double u = 0.0;
+        if (hrx_hal_cmdbuf_execute_io_multi(rt, pf_full_cmd, writes, nw, nullptr, 0, &u, err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [DT-PF] pf_full_cmd execute_io_multi: %s\n", err);
           std::exit(1);
         }
         gpu_us_total += u;
       } else {
-        gpu_us_total += exec_staged_pipeline(pf_prefix_cmd, pf_staging_layer_cmds, pf_staging_layer_cmds_s1, nullptr, "DT-PF");
+        if (hrx_hal_buffer_upload_slice(rt, pf_x, 0, h_flat.data(), h_flat.size() * sizeof(float), err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [DT-PF] upload pf_x: %s\n", err);
+          std::exit(1);
+        }
+        if (has_ple && ple_src && ple_bytes > 0) {
+          if (hrx_hal_buffer_upload_slice(rt, pf_ple_tok, 0, ple_src, ple_bytes, err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL [DT-PF] upload pf_ple_tok: %s\n", err);
+            std::exit(1);
+          }
+        }
+        if (hrx_hal_buffer_upload(rt, pf_meta, meta, sizeof(meta), err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [DT-PF] upload pf_meta: %s\n", err);
+          std::exit(1);
+        }
+        if (df_enabled) {
+          int32_t n_taps = (int32_t)df_target_layers.size();
+          for (int32_t i = 0; i < n_taps; ++i) {
+            int32_t pm[4] = {(int32_t)chunk, i, n_taps, 0};
+            if (hrx_hal_buffer_upload(rt, df_pack_meta_pf[(size_t)i], pm, sizeof(pm), err, sizeof(err)) != 0) {
+              std::fprintf(stderr, "FATAL [DT-PF] upload df_pack_meta_pf[%d]: %s\n", i, err);
+              std::exit(1);
+            }
+          }
+        }
+        double u = 0.0;
+        if (pf_full_cmd) {
+          if (hrx_hal_cmdbuf_execute(rt, pf_full_cmd, &u, err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL [DT-PF] pf_full_cmd exec: %s\n", err);
+            std::exit(1);
+          }
+          gpu_us_total += u;
+        } else {
+          gpu_us_total += exec_staged_pipeline(pf_prefix_cmd, pf_staging_layer_cmds, pf_staging_layer_cmds_s1, nullptr, "DT-PF");
+        }
       }
       if (on_df_chunk && df_pf_feats_f16) {
         on_df_chunk(df_pf_feats_f16, (int)chunk, start_pos + (int32_t)off);

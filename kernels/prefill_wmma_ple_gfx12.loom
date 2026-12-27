@@ -1,7 +1,10 @@
 // RDNA4 (gfx12) Wave32 Native WMMA GEMM for Gemma-4 PLE F32 projections (inp_gate & proj).
 // Stages F32 weights and activations into FP16 LDS tiles (zero extra VRAM buffers, zero extra dispatches).
 // Tile: BM=64, BN=64, BK=64, wg=256 (8 Wave32 = 2x4, 32x16 per wave -> 2x1 WMMA 16x16x16 tiles).
-// LDS: x_lds (64x72xf16 = 9,216 B) + w_lds (64x72xf16 = 9,216 B) = 18,432 B (reused for F32 output staging: 64x64xf32 = 16,384 B).
+// LDS: 32 KiB double-buffered with 16B XOR swizzle (zero padding, bank-conflict-free):
+//   stage 0: x_s[0..1023] (8,192 B) + w_s[1024..2047] (8,192 B) = 16,384 B
+//   stage 1: x_s[2048..3071] (8,192 B) + w_s[3072..4095] (8,192 B) = 16,384 B
+//   (inactive stage reused for F32 output staging o_lds: 64x64xf32 = 16,384 B -> no barrier after final WMMA!)
 //
 // Entries:
 //   1. @wmma_ple_f32_64x64(%w_f32, %x_f32, %out_f32, %meta)
@@ -16,71 +19,201 @@ config.def @wp.max_m = 512 : index
 config.def @wp.wg = 256 : index
 config.def @wp.n_layer = 35 : index
 
-func.def inline @wp_tanh(%x: f32) -> (f32) {
-  %zero = scalar.constant 0.0 : f32
+func.def inline @wp_gelu_tanh_mul(%g: f32, %u: f32) -> (f32) {
+  // Exact identity: 0.5 * (1 + tanh(x)) == 1 / (1 + exp2(-2 * log2(e) * x)).
   %one = scalar.constant 1.0 : f32
-  %neg2 = scalar.constant -2.0 : f32
-  %ax = scalar.absf %x : f32
-  %e_arg = scalar.mulf %neg2, %ax : f32
-  %ex = scalar.expf<afn> %e_arg : f32
-  %num = scalar.subf %one, %ex : f32
-  %den = scalar.addf %one, %ex : f32
-  %t = scalar.divf %num, %den : f32
-  %is_neg = scalar.cmpf olt, %x, %zero : f32
-  %nt = scalar.negf %t : f32
-  %res = scf.select %is_neg, %nt, %t : f32
-  func.return %res : f32
-}
-
-func.def inline @wp_gelu_tanh(%g: f32) -> (f32) {
-  %half = scalar.constant 0.5 : f32
-  %one = scalar.constant 1.0 : f32
-  %k_sqrt_2_pi = scalar.constant 0.7978845608 : f32
+  %k_neg2_s_log2e = scalar.constant -2.302208328 : f32  // -2 * sqrt(2/pi) * log2(e)
   %k_cubic = scalar.constant 0.044715 : f32
+  %gu = scalar.mulf %g, %u : f32
   %g2 = scalar.mulf %g, %g : f32
   %g3 = scalar.mulf %g2, %g : f32
-  %cg3 = scalar.mulf %k_cubic, %g3 : f32
-  %inner = scalar.addf %g, %cg3 : f32
-  %arg = scalar.mulf %k_sqrt_2_pi, %inner : f32
-  %th = func.call @wp_tanh(%arg) : (f32) -> (f32)
-  %one_p = scalar.addf %one, %th : f32
-  %hg = scalar.mulf %half, %g : f32
-  %gelu = scalar.mulf %hg, %one_p : f32
-  func.return %gelu : f32
+  %inner = scalar.fmaf %k_cubic, %g3, %g : f32
+  %arg = scalar.mulf %k_neg2_s_log2e, %inner : f32
+  %ex = scalar.exp2f<afn> %arg : f32
+  %den = scalar.addf %one, %ex : f32
+  %sig = scalar.divf<arcp|afn> %one, %den : f32
+  %p = scalar.mulf %gu, %sig : f32
+  func.return %p : f32
 }
 
-func.def inline @wp_stage_64x64_f32_to_f16(
+// Compute swizzled LDS write base offset (in view<4096x2xi32>, 8B units) for tid in 0..255.
+// Each row has 64 f16 = 8x 16B chunks = 16x 8B half-chunks.
+// Swizzle: c_swz = ch ^ (r0 & 7). Invariant under +16/+32/+48 rows -> 4 stores differ by +256.
+func.def inline @wp_lds_write_base(%tid: index) -> (index, index, index) {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c7 = index.constant 7 : index
+  %c16 = index.constant 16 : index
+  %r0 = index.div %tid, %c16 : index
+  %cg = index.rem %tid, %c16 : index
+  %lc = index.mul %cg, %c4 : index
+  %ch = index.div %cg, %c2 : index
+  %sub = index.rem %cg, %c2 : index
+  %swz = index.andi %r0, %c7 : index
+  %c_swz = index.xori %ch, %swz : index
+  %r_off = index.mul %r0, %c16 : index
+  %c_off = index.mul %c_swz, %c2 : index
+  %rc_off = index.add %r_off, %c_off : index
+  %dst_base = index.add %rc_off, %sub : index
+  func.return %r0, %lc, %dst_base : index, index, index
+}
+
+// Aligned fast-path load: 4x vector<4xf32> issued back-to-back with zero branches.
+func.def inline @wp_load_4_fast(
+    %src_na: buffer, %total_rows: index, %cols: index,
+    %row_base: index, %r0: index, %gc: index)
+    -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+  %base = index.constant 0 : offset
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %sv = buffer.view %src_na[%base] : buffer -> view<[%total_rows]x[%cols]xf32>
+  %gr0 = index.add %row_base, %r0 : index
+  %gr1 = index.add %gr0, %c16 : index
+  %gr2 = index.add %gr0, %c32 : index
+  %gr3 = index.add %gr0, %c48 : index
+  %v0 = vector.load %sv[%gr0, %gc] : view<[%total_rows]x[%cols]xf32> -> vector<4xf32>
+  %v1 = vector.load %sv[%gr1, %gc] : view<[%total_rows]x[%cols]xf32> -> vector<4xf32>
+  %v2 = vector.load %sv[%gr2, %gc] : view<[%total_rows]x[%cols]xf32> -> vector<4xf32>
+  %v3 = vector.load %sv[%gr3, %gc] : view<[%total_rows]x[%cols]xf32> -> vector<4xf32>
+  func.return %v0, %v1, %v2, %v3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+}
+
+// Convert 4x vector<4xf32> -> 4x vector<2xi32> (f16) and store to swizzled DB LDS.
+func.def inline @wp_store_4_lds(
+    %lds_w: view<4096x2xi32>, %dst_off: index,
+    %v0: vector<4xf32>, %v1: vector<4xf32>, %v2: vector<4xf32>, %v3: vector<4xf32>) {
+  %c0 = index.constant 0 : index
+  %c256 = index.constant 256 : index
+  %c512 = index.constant 512 : index
+  %c768 = index.constant 768 : index
+  %h0 = vector.fptrunc %v0 : vector<4xf32> to vector<4xf16>
+  %h1 = vector.fptrunc %v1 : vector<4xf32> to vector<4xf16>
+  %h2 = vector.fptrunc %v2 : vector<4xf32> to vector<4xf16>
+  %h3 = vector.fptrunc %v3 : vector<4xf32> to vector<4xf16>
+  %i0 = vector.bitcast %h0 : vector<4xf16> to vector<2xi32>
+  %i1 = vector.bitcast %h1 : vector<4xf16> to vector<2xi32>
+  %i2 = vector.bitcast %h2 : vector<4xf16> to vector<2xi32>
+  %i3 = vector.bitcast %h3 : vector<4xf16> to vector<2xi32>
+  %d1 = index.add %dst_off, %c256 : index
+  %d2 = index.add %dst_off, %c512 : index
+  %d3 = index.add %dst_off, %c768 : index
+  vector.store %i0, %lds_w[%dst_off, %c0] : vector<2xi32>, view<4096x2xi32>
+  vector.store %i1, %lds_w[%d1, %c0] : vector<2xi32>, view<4096x2xi32>
+  vector.store %i2, %lds_w[%d2, %c0] : vector<2xi32>, view<4096x2xi32>
+  vector.store %i3, %lds_w[%d3, %c0] : vector<2xi32>, view<4096x2xi32>
+  func.return
+}
+
+// Safe bounds-checked staging for tail tiles / unaligned dimensions.
+func.def inline @wp_stage_64x64_safe(
     %src_na: buffer, %total_rows: index, %cols: index,
     %row_base: index, %row_lim: index, %k0: index,
-    %dst_lds: view<64x72xf16>, %tid: index) {
+    %lds_w: view<4096x2xi32>, %st_base: index,
+    %r0: index, %lc: index, %dst_base: index) {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c4 = index.constant 4 : index
   %c16 = index.constant 16 : index
-  %zf4 = vector.splatf 0.0 : vector<4xf16>
+  %c256 = index.constant 256 : index
+  %zi2 = vector.splati 0 : vector<2xi32>
   %sv = buffer.view %src_na[%base] : buffer -> view<[%total_rows]x[%cols]xf32>
-  %r0 = index.div %tid, %c16 : index
-  %cg = index.rem %tid, %c16 : index
-  %lc = index.mul %cg, %c4 : index
   %gc = index.add %k0, %lc : index
   %c_ok = index.cmp ult, %gc, %cols : index
-  scf.for %it = [%c0 to %c4 step %c1] unroll {
+  %dst0 = index.add %st_base, %dst_base : index
+  scf.for %it = [%c0 to %c4 step %c1] {
     %r_add = index.mul %it, %c16 : index
     %lr = index.add %r0, %r_add : index
     %gr = index.add %row_base, %lr : index
     %r_ok = index.cmp ult, %gr, %row_lim : index
     %ok = scalar.andi %r_ok, %c_ok : i1
-    %vh = scf.if %ok -> (vector<4xf16>) {
+    %vi = scf.if %ok -> (vector<2xi32>) {
       %vf = vector.load %sv[%gr, %gc] : view<[%total_rows]x[%cols]xf32> -> vector<4xf32>
       %hf = vector.fptrunc %vf : vector<4xf32> to vector<4xf16>
-      scf.yield %hf : vector<4xf16>
+      %bi = vector.bitcast %hf : vector<4xf16> to vector<2xi32>
+      scf.yield %bi : vector<2xi32>
     } else {
-      scf.yield %zf4 : vector<4xf16>
+      scf.yield %zi2 : vector<2xi32>
     }
-    vector.store %vh, %dst_lds[%lr, %lc] : vector<4xf16>, view<64x72xf16>
+    %d_add = index.mul %it, %c256 : index
+    %d = index.add %dst0, %d_add : index
+    vector.store %vi, %lds_w[%d, %c0] : vector<2xi32>, view<4096x2xi32>
   }
   func.return
+}
+
+// Compute 16B-swizzled LDS read coordinates for WMMA 16x16x16 fragments.
+func.def inline @wp_mma_coords(%sg: index, %lane: index)
+    -> (index, index, index, index, index, index, index, index) {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %sg_m = index.div %sg, %c4 : index
+  %sg_n = index.rem %sg, %c4 : index
+  %wm32 = index.mul %sg_m, %c32 : index
+  %wn16 = index.mul %sg_n, %c16 : index
+  %ln_rc = index.rem %lane, %c16 : index
+  %kh = index.div %lane, %c16 : index
+  %swz = index.andi %ln_rc, %c7 : index
+  %xm0_r = index.add %wm32, %ln_rc : index
+  %xm0_b = index.mul %xm0_r, %c8 : index
+  %wn0_r = index.add %wn16, %ln_rc : index
+  %wn0_b = index.mul %wn0_r, %c8 : index
+  %ck0 = index.xori %kh, %swz : index
+  %ck1 = index.xori %ck0, %c2 : index
+  %ck2 = index.xori %ck0, %c4 : index
+  %ck3 = index.xori %ck0, %c6 : index
+  func.return %wm32, %wn16, %xm0_b, %wn0_b, %ck0, %ck1, %ck2, %ck3
+    : index, index, index, index, index, index, index, index
+}
+
+// Execute 2x1 WMMA step for one k_sub=16 slice from swizzled LDS.
+func.def inline @wp_mma_k16(
+    %lds_r: view<2048x4xi32>, %st_x: index, %st_w: index,
+    %xm0_b: index, %wn0_b: index, %ck: index,
+    %acc0: vector<8xf32>, %acc1: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %c128 = index.constant 128 : index
+  %x_base = index.add %st_x, %xm0_b : index
+  %xi0 = index.add %x_base, %ck : index
+  %xi1 = index.add %xi0, %c128 : index
+  %w_base = index.add %st_w, %wn0_b : index
+  %wi0 = index.add %w_base, %ck : index
+  %xa0_w = vector.load %lds_r[%xi0, %c0] : view<2048x4xi32> -> vector<4xi32>
+  %xa1_w = vector.load %lds_r[%xi1, %c0] : view<2048x4xi32> -> vector<4xi32>
+  %wb0_w = vector.load %lds_r[%wi0, %c0] : view<2048x4xi32> -> vector<4xi32>
+  %xa0_h = vector.bitcast %xa0_w : vector<4xi32> to vector<8xf16>
+  %xa1_h = vector.bitcast %xa1_w : vector<4xi32> to vector<8xf16>
+  %wb0_h = vector.bitcast %wb0_w : vector<4xi32> to vector<8xf16>
+  %xa0 = vector.fragment<lhs> %xa0_h shape [%c16, %c16] : vector<8xf16>
+  %xa1 = vector.fragment<lhs> %xa1_h shape [%c16, %c16] : vector<8xf16>
+  %wb0 = vector.fragment<rhs> %wb0_h shape [%c16, %c16] : vector<8xf16>
+  %p = vector.mma %xa0, %wb0, %acc0 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+  %q = vector.mma %xa1, %wb0, %acc1 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+  func.return %p, %q : vector<8xf32>, vector<8xf32>
+}
+
+// Execute full K=64 WMMA (4x k_sub=16).
+func.def inline @wp_mma_k64(
+    %lds_r: view<2048x4xi32>, %st_x: index, %st_w: index,
+    %xm0_b: index, %wn0_b: index,
+    %ck0: index, %ck1: index, %ck2: index, %ck3: index,
+    %acc0: vector<8xf32>, %acc1: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+  %p0, %q0 = func.call @wp_mma_k16(%lds_r, %st_x, %st_w, %xm0_b, %wn0_b, %ck0, %acc0, %acc1)
+    : (view<2048x4xi32>, index, index, index, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+  %p1, %q1 = func.call @wp_mma_k16(%lds_r, %st_x, %st_w, %xm0_b, %wn0_b, %ck1, %p0, %q0)
+    : (view<2048x4xi32>, index, index, index, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+  %p2, %q2 = func.call @wp_mma_k16(%lds_r, %st_x, %st_w, %xm0_b, %wn0_b, %ck2, %p1, %q1)
+    : (view<2048x4xi32>, index, index, index, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+  %p3, %q3 = func.call @wp_mma_k16(%lds_r, %st_x, %st_w, %xm0_b, %wn0_b, %ck3, %p2, %q2)
+    : (view<2048x4xi32>, index, index, index, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+  func.return %p3, %q3 : vector<8xf32>, vector<8xf32>
 }
 
 // ---------------------------------------------------------------------------
@@ -100,14 +233,19 @@ kernel.def target(@rdna4_w32) @wmma_ple_f32_64x64() {
   kernel.launch.config workgroups(%gx, %gy, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%w_f32: buffer, %x_f32: buffer, %out_f32: buffer, %meta: buffer) {
   %base = index.constant 0 : offset
+  %off_s1 = index.constant 16384 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c4 = index.constant 4 : index
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
+  %c48 = index.constant 48 : index
+  %c63 = index.constant 63 : index
   %c64 = index.constant 64 : index
-  %lds_b = index.constant 18432 : offset
-  %off_w = index.constant 9216 : offset
+  %c512 = index.constant 512 : index
+  %c1024 = index.constant 1024 : index
+  %c2048 = index.constant 2048 : index
+  %lds_b = index.constant 32768 : offset
   %rows = config.get @wp.rows : index
   %cols = config.get @wp.cols : index
   %max_m = config.get @wp.max_m : index
@@ -116,6 +254,7 @@ kernel.def target(@rdna4_w32) @wmma_ple_f32_64x64() {
   %tid = kernel.workitem.id<x> : index
   %sg0 = kernel.subgroup.id : index
   %sg = index.assume %sg0 [range(%sg0, 0, 7)] : index
+  %lane = kernel.subgroup.lane.id : index
 
   %w_na, %x_na, %o_na, %mt_na = buffer.assume.noalias %w_f32, %x_f32, %out_f32, %meta : buffer, buffer, buffer, buffer
   %mtv = buffer.view %mt_na[%base] : buffer -> view<4xi32>
@@ -127,74 +266,174 @@ kernel.def target(@rdna4_w32) @wmma_ple_f32_64x64() {
   scf.if %wg_ok {
     %n_base = index.mul %bn, %c64 : index
     %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
-    %x_lds = buffer.view %lds[%base] : buffer -> view<64x72xf16>
-    %w_lds = buffer.view %lds[%off_w] : buffer -> view<64x72xf16>
-    %wt_layout = encoding.layout.strided [1, 72] : encoding<layout>
-    %wt_lds = buffer.view %lds[%off_w] : buffer -> view<72x64xf16, %wt_layout>
-    %o_lds = buffer.view %lds[%base] : buffer -> view<64x64xf32>
+    %lds_w = buffer.view %lds[%base] : buffer -> view<4096x2xi32>
+    %lds_r = buffer.view %lds[%base] : buffer -> view<2048x4xi32>
+    %o_lds0 = buffer.view %lds[%base] : buffer -> view<64x64xf32>
+    %o_lds1 = buffer.view %lds[%off_s1] : buffer -> view<64x64xf32>
 
-    %sg_m = index.div %sg, %c4 : index
-    %sg_n = index.rem %sg, %c4 : index
-    %wm32 = index.mul %sg_m, %c32 : index
-    %wn16 = index.mul %sg_n, %c16 : index
+    %r0, %lc, %dst_base = func.call @wp_lds_write_base(%tid) : (index) -> (index, index, index)
+    %wm32, %wn16, %xm0_b, %wn0_b, %ck0, %ck1, %ck2, %ck3 = func.call @wp_mma_coords(%sg, %lane)
+      : (index, index) -> (index, index, index, index, index, index, index, index)
     %wm16_1 = index.add %wm32, %c16 : index
+
+    %colsp63 = index.add %cols, %c63 : index
+    %nsteps = index.div %colsp63, %c64 : index
+    %nsteps_m1 = index.sub %nsteps, %c1 : index
+    %last_s = index.andi %nsteps_m1, %c1 : index
+
+    %m_end = index.add %m_base, %c64 : index
+    %n_end = index.add %n_base, %c64 : index
+    %m_full = index.cmp ule, %m_end, %ma : index
+    %r_full = index.cmp ule, %n_end, %rows : index
+    %k_rem = index.rem %cols, %c64 : index
+    %c_full = index.cmp eq, %k_rem, %c0 : index
+    %mr_full = scalar.andi %m_full, %r_full : i1
+    %tile_full = scalar.andi %mr_full, %c_full : i1
 
     %z8 = vector.splatf 0.0 : vector<8xf32>
     %a0_init = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
     %a1_init = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
-    %f0, %f1 = scf.for %k0 = [%c0 to %cols step %c64](%acc0 = %a0_init : vector<8xf32>, %acc1 = %a1_init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
-      func.call @wp_stage_64x64_f32_to_f16(%x_na, %max_m, %cols, %m_base, %ma, %k0, %x_lds, %tid) : (buffer, index, index, index, index, index, view<64x72xf16>, index) -> ()
-      func.call @wp_stage_64x64_f32_to_f16(%w_na, %rows, %cols, %n_base, %rows, %k0, %w_lds, %tid) : (buffer, index, index, index, index, index, view<64x72xf16>, index) -> ()
+
+    %f0, %f1 = scf.if %tile_full -> (vector<8xf32>, vector<8xf32>) {
+      // Prolog: stage 0 (x and w) with branchless vector<4xf32> loads.
+      %px0, %px1, %px2, %px3 = func.call @wp_load_4_fast(%x_na, %max_m, %cols, %m_base, %r0, %lc)
+        : (buffer, index, index, index, index, index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
+      %pw0, %pw1, %pw2, %pw3 = func.call @wp_load_4_fast(%w_na, %rows, %cols, %n_base, %r0, %lc)
+        : (buffer, index, index, index, index, index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
+      func.call @wp_store_4_lds(%lds_w, %dst_base, %px0, %px1, %px2, %px3)
+        : (view<4096x2xi32>, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> ()
+      %dw_init = index.add %dst_base, %c1024 : index
+      func.call @wp_store_4_lds(%lds_w, %dw_init, %pw0, %pw1, %pw2, %pw3)
+        : (view<4096x2xi32>, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> ()
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
-      %c48 = index.constant 48 : index
-      %xa0 = vector.fragment.load<lhs> %x_lds[%wm32, %c0] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %xb0 = vector.fragment.load<lhs> %x_lds[%wm16_1, %c0] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %wb0 = vector.fragment.load<rhs> %wt_lds[%c0, %wn16] shape [%c16, %c16] : view<72x64xf16, %wt_layout> -> vector<8xf16>
-      %p0 = vector.mma %xa0, %wb0, %acc0 : vector<8xf16>, vector<8xf16>, vector<8xf32>
-      %q0 = vector.mma %xb0, %wb0, %acc1 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+      // Steady-state double-buffered loop: 0 .. nsteps - 2 (1 barrier/iter, zero branches).
+      // Issue all 8 next-tile global loads (x0..x3, w0..w3) up front to fully overlap with all 4 WMMA steps.
+      %l0, %l1 = scf.for %s = [%c0 to %nsteps_m1 step %c1](%acc0 = %a0_init : vector<8xf32>, %acc1 = %a1_init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+        %cur_s = index.andi %s, %c1 : index
+        %nxt_s = index.xori %cur_s, %c1 : index
+        %s_nxt = index.add %s, %c1 : index
+        %k_nxt = index.mul %s_nxt, %c64 : index
+        %gc_nxt = index.add %k_nxt, %lc : index
+        %st_x = index.mul %cur_s, %c1024 : index
+        %st_w = index.add %st_x, %c512 : index
+        %nst_x = index.mul %nxt_s, %c2048 : index
+        %nst_w = index.add %nst_x, %c1024 : index
 
-      %xa1 = vector.fragment.load<lhs> %x_lds[%wm32, %c16] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %xb1 = vector.fragment.load<lhs> %x_lds[%wm16_1, %c16] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %wb1 = vector.fragment.load<rhs> %wt_lds[%c16, %wn16] shape [%c16, %c16] : view<72x64xf16, %wt_layout> -> vector<8xf16>
-      %p1 = vector.mma %xa1, %wb1, %p0 : vector<8xf16>, vector<8xf16>, vector<8xf32>
-      %q1 = vector.mma %xb1, %wb1, %q0 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+        %nx0, %nx1, %nx2, %nx3 = func.call @wp_load_4_fast(%x_na, %max_m, %cols, %m_base, %r0, %gc_nxt)
+          : (buffer, index, index, index, index, index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
+        %nw0, %nw1, %nw2, %nw3 = func.call @wp_load_4_fast(%w_na, %rows, %cols, %n_base, %r0, %gc_nxt)
+          : (buffer, index, index, index, index, index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
+        %p3, %q3 = func.call @wp_mma_k64(%lds_r, %st_x, %st_w, %xm0_b, %wn0_b, %ck0, %ck1, %ck2, %ck3, %acc0, %acc1)
+          : (view<2048x4xi32>, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+        %dx = index.add %nst_x, %dst_base : index
+        func.call @wp_store_4_lds(%lds_w, %dx, %nx0, %nx1, %nx2, %nx3)
+          : (view<4096x2xi32>, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> ()
+        %dw = index.add %nst_w, %dst_base : index
+        func.call @wp_store_4_lds(%lds_w, %dw, %nw0, %nw1, %nw2, %nw3)
+          : (view<4096x2xi32>, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> ()
 
-      %xa2 = vector.fragment.load<lhs> %x_lds[%wm32, %c32] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %xb2 = vector.fragment.load<lhs> %x_lds[%wm16_1, %c32] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %wb2 = vector.fragment.load<rhs> %wt_lds[%c32, %wn16] shape [%c16, %c16] : view<72x64xf16, %wt_layout> -> vector<8xf16>
-      %p2 = vector.mma %xa2, %wb2, %p1 : vector<8xf16>, vector<8xf16>, vector<8xf32>
-      %q2 = vector.mma %xb2, %wb2, %q1 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        scf.yield %p3, %q3 : vector<8xf32>, vector<8xf32>
+      }
 
-      %xa3 = vector.fragment.load<lhs> %x_lds[%wm32, %c48] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %xb3 = vector.fragment.load<lhs> %x_lds[%wm16_1, %c48] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %wb3 = vector.fragment.load<rhs> %wt_lds[%c48, %wn16] shape [%c16, %c16] : view<72x64xf16, %wt_layout> -> vector<8xf16>
-      %p3 = vector.mma %xa3, %wb3, %p2 : vector<8xf16>, vector<8xf16>, vector<8xf32>
-      %q3 = vector.mma %xb3, %wb3, %q2 : vector<8xf16>, vector<8xf16>, vector<8xf32>
-
+      // Final iteration: no prefetch, no trailing barrier (output writes into opposite half of LDS).
+      %lst_x = index.mul %last_s, %c1024 : index
+      %lst_w = index.add %lst_x, %c512 : index
+      %e0, %e1 = func.call @wp_mma_k64(%lds_r, %lst_x, %lst_w, %xm0_b, %wn0_b, %ck0, %ck1, %ck2, %ck3, %l0, %l1)
+        : (view<2048x4xi32>, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+      scf.yield %e0, %e1 : vector<8xf32>, vector<8xf32>
+    } else {
+      // Safe tail / unaligned path (double-buffered, bounds-checked).
+      func.call @wp_stage_64x64_safe(%x_na, %max_m, %cols, %m_base, %ma, %c0, %lds_w, %c0, %r0, %lc, %dst_base)
+        : (buffer, index, index, index, index, index, view<4096x2xi32>, index, index, index, index) -> ()
+      func.call @wp_stage_64x64_safe(%w_na, %rows, %cols, %n_base, %rows, %c0, %lds_w, %c1024, %r0, %lc, %dst_base)
+        : (buffer, index, index, index, index, index, view<4096x2xi32>, index, index, index, index) -> ()
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      scf.yield %p3, %q3 : vector<8xf32>, vector<8xf32>
+
+      %l0, %l1 = scf.for %s = [%c0 to %nsteps_m1 step %c1](%acc0 = %a0_init : vector<8xf32>, %acc1 = %a1_init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+        %cur_s = index.andi %s, %c1 : index
+        %nxt_s = index.xori %cur_s, %c1 : index
+        %s_nxt = index.add %s, %c1 : index
+        %k_nxt = index.mul %s_nxt, %c64 : index
+        %st_x = index.mul %cur_s, %c1024 : index
+        %st_w = index.add %st_x, %c512 : index
+        %nst_x = index.mul %nxt_s, %c2048 : index
+        %nst_w = index.add %nst_x, %c1024 : index
+
+        %p3, %q3 = func.call @wp_mma_k64(%lds_r, %st_x, %st_w, %xm0_b, %wn0_b, %ck0, %ck1, %ck2, %ck3, %acc0, %acc1)
+          : (view<2048x4xi32>, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+        func.call @wp_stage_64x64_safe(%x_na, %max_m, %cols, %m_base, %ma, %k_nxt, %lds_w, %nst_x, %r0, %lc, %dst_base)
+          : (buffer, index, index, index, index, index, view<4096x2xi32>, index, index, index, index) -> ()
+        func.call @wp_stage_64x64_safe(%w_na, %rows, %cols, %n_base, %rows, %k_nxt, %lds_w, %nst_w, %r0, %lc, %dst_base)
+          : (buffer, index, index, index, index, index, view<4096x2xi32>, index, index, index, index) -> ()
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        scf.yield %p3, %q3 : vector<8xf32>, vector<8xf32>
+      }
+
+      %lst_x = index.mul %last_s, %c1024 : index
+      %lst_w = index.add %lst_x, %c512 : index
+      %e0, %e1 = func.call @wp_mma_k64(%lds_r, %lst_x, %lst_w, %xm0_b, %wn0_b, %ck0, %ck1, %ck2, %ck3, %l0, %l1)
+        : (view<2048x4xi32>, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+      scf.yield %e0, %e1 : vector<8xf32>, vector<8xf32>
     }
 
-    vector.fragment.store<result> %f0, %o_lds[%wm32, %wn16] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
-    vector.fragment.store<result> %f1, %o_lds[%wm16_1, %wn16] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
+    // Write result fragments to the opposite 16 KiB half (no barrier needed before store!).
+    %o_in_s0 = index.cmp eq, %last_s, %c1 : index
+    scf.if %o_in_s0 {
+      vector.fragment.store<result> %f0, %o_lds0[%wm32, %wn16] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
+      vector.fragment.store<result> %f1, %o_lds0[%wm16_1, %wn16] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
+    } else {
+      vector.fragment.store<result> %f0, %o_lds1[%wm32, %wn16] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
+      vector.fragment.store<result> %f1, %o_lds1[%wm16_1, %wn16] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
+    }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
     %ov = buffer.view %o_na[%base] : buffer -> view<[%max_m]x[%rows]xf32>
-    %r0 = index.div %tid, %c16 : index
-    %cg = index.rem %tid, %c16 : index
-    %lc = index.mul %cg, %c4 : index
     %gc = index.add %n_base, %lc : index
-    %c_ok = index.cmp ult, %gc, %rows : index
-    scf.for %it = [%c0 to %c4 step %c1] {
-      %r_add = index.mul %it, %c16 : index
-      %lr = index.add %r0, %r_add : index
-      %gr = index.add %m_base, %lr : index
-      %r_ok = index.cmp ult, %gr, %ma : index
-      %ok = scalar.andi %r_ok, %c_ok : i1
-      scf.if %ok {
-        %vf = vector.load %o_lds[%lr, %lc] : view<64x64xf32> -> vector<4xf32>
-        vector.store %vf, %ov[%gr, %gc] : vector<4xf32>, view<[%max_m]x[%rows]xf32>
+    scf.if %mr_full {
+      %r1 = index.add %r0, %c16 : index
+      %r2 = index.add %r0, %c32 : index
+      %r3 = index.add %r0, %c48 : index
+      %gr0 = index.add %m_base, %r0 : index
+      %gr1 = index.add %gr0, %c16 : index
+      %gr2 = index.add %gr0, %c32 : index
+      %gr3 = index.add %gr0, %c48 : index
+      %vf0, %vf1, %vf2, %vf3 = scf.if %o_in_s0 -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+        %t0 = vector.load %o_lds0[%r0, %lc] : view<64x64xf32> -> vector<4xf32>
+        %t1 = vector.load %o_lds0[%r1, %lc] : view<64x64xf32> -> vector<4xf32>
+        %t2 = vector.load %o_lds0[%r2, %lc] : view<64x64xf32> -> vector<4xf32>
+        %t3 = vector.load %o_lds0[%r3, %lc] : view<64x64xf32> -> vector<4xf32>
+        scf.yield %t0, %t1, %t2, %t3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+      } else {
+        %t0 = vector.load %o_lds1[%r0, %lc] : view<64x64xf32> -> vector<4xf32>
+        %t1 = vector.load %o_lds1[%r1, %lc] : view<64x64xf32> -> vector<4xf32>
+        %t2 = vector.load %o_lds1[%r2, %lc] : view<64x64xf32> -> vector<4xf32>
+        %t3 = vector.load %o_lds1[%r3, %lc] : view<64x64xf32> -> vector<4xf32>
+        scf.yield %t0, %t1, %t2, %t3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+      }
+      vector.store %vf0, %ov[%gr0, %gc] : vector<4xf32>, view<[%max_m]x[%rows]xf32>
+      vector.store %vf1, %ov[%gr1, %gc] : vector<4xf32>, view<[%max_m]x[%rows]xf32>
+      vector.store %vf2, %ov[%gr2, %gc] : vector<4xf32>, view<[%max_m]x[%rows]xf32>
+      vector.store %vf3, %ov[%gr3, %gc] : vector<4xf32>, view<[%max_m]x[%rows]xf32>
+    } else {
+      %c_ok = index.cmp ult, %gc, %rows : index
+      scf.for %it = [%c0 to %c4 step %c1] {
+        %r_add = index.mul %it, %c16 : index
+        %lr = index.add %r0, %r_add : index
+        %gr = index.add %m_base, %lr : index
+        %r_ok = index.cmp ult, %gr, %ma : index
+        %ok = scalar.andi %r_ok, %c_ok : i1
+        scf.if %ok {
+          %vf = scf.if %o_in_s0 -> (vector<4xf32>) {
+            %t = vector.load %o_lds0[%lr, %lc] : view<64x64xf32> -> vector<4xf32>
+            scf.yield %t : vector<4xf32>
+          } else {
+            %t = vector.load %o_lds1[%lr, %lc] : view<64x64xf32> -> vector<4xf32>
+            scf.yield %t : vector<4xf32>
+          }
+          vector.store %vf, %ov[%gr, %gc] : vector<4xf32>, view<[%max_m]x[%rows]xf32>
+        }
       }
     }
   }
@@ -219,15 +458,19 @@ kernel.def target(@rdna4_w32) @wmma_ple_f32_64x64_gate_act() {
   kernel.launch.config workgroups(%gx, %gy, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%w_f32: buffer, %x_f32: buffer, %ple_in: buffer, %lidx: buffer, %out_f32: buffer, %meta: buffer) {
   %base = index.constant 0 : offset
+  %off_s1 = index.constant 16384 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c4 = index.constant 4 : index
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
   %c48 = index.constant 48 : index
+  %c63 = index.constant 63 : index
   %c64 = index.constant 64 : index
-  %lds_b = index.constant 18432 : offset
-  %off_w = index.constant 9216 : offset
+  %c512 = index.constant 512 : index
+  %c1024 = index.constant 1024 : index
+  %c2048 = index.constant 2048 : index
+  %lds_b = index.constant 32768 : offset
   %rows = config.get @wp.rows : index
   %cols = config.get @wp.cols : index
   %max_m = config.get @wp.max_m : index
@@ -237,6 +480,7 @@ kernel.def target(@rdna4_w32) @wmma_ple_f32_64x64_gate_act() {
   %tid = kernel.workitem.id<x> : index
   %sg0 = kernel.subgroup.id : index
   %sg = index.assume %sg0 [range(%sg0, 0, 7)] : index
+  %lane = kernel.subgroup.lane.id : index
 
   %w_na, %x_na, %p_na, %l_na, %o_na, %mt_na = buffer.assume.noalias %w_f32, %x_f32, %ple_in, %lidx, %out_f32, %meta : buffer, buffer, buffer, buffer, buffer, buffer
   %mtv = buffer.view %mt_na[%base] : buffer -> view<4xi32>
@@ -248,57 +492,125 @@ kernel.def target(@rdna4_w32) @wmma_ple_f32_64x64_gate_act() {
   scf.if %wg_ok {
     %n_base = index.mul %bn, %c64 : index
     %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
-    %x_lds = buffer.view %lds[%base] : buffer -> view<64x72xf16>
-    %w_lds = buffer.view %lds[%off_w] : buffer -> view<64x72xf16>
-    %wt_layout = encoding.layout.strided [1, 72] : encoding<layout>
-    %wt_lds = buffer.view %lds[%off_w] : buffer -> view<72x64xf16, %wt_layout>
-    %o_lds = buffer.view %lds[%base] : buffer -> view<64x64xf32>
+    %lds_w = buffer.view %lds[%base] : buffer -> view<4096x2xi32>
+    %lds_r = buffer.view %lds[%base] : buffer -> view<2048x4xi32>
+    %o_lds0 = buffer.view %lds[%base] : buffer -> view<64x64xf32>
+    %o_lds1 = buffer.view %lds[%off_s1] : buffer -> view<64x64xf32>
 
-    %sg_m = index.div %sg, %c4 : index
-    %sg_n = index.rem %sg, %c4 : index
-    %wm32 = index.mul %sg_m, %c32 : index
-    %wn16 = index.mul %sg_n, %c16 : index
+    %r0, %lc, %dst_base = func.call @wp_lds_write_base(%tid) : (index) -> (index, index, index)
+    %wm32, %wn16, %xm0_b, %wn0_b, %ck0, %ck1, %ck2, %ck3 = func.call @wp_mma_coords(%sg, %lane)
+      : (index, index) -> (index, index, index, index, index, index, index, index)
     %wm16_1 = index.add %wm32, %c16 : index
+
+    %colsp63 = index.add %cols, %c63 : index
+    %nsteps = index.div %colsp63, %c64 : index
+    %nsteps_m1 = index.sub %nsteps, %c1 : index
+    %last_s = index.andi %nsteps_m1, %c1 : index
+
+    %m_end = index.add %m_base, %c64 : index
+    %n_end = index.add %n_base, %c64 : index
+    %m_full = index.cmp ule, %m_end, %ma : index
+    %r_full = index.cmp ule, %n_end, %rows : index
+    %k_rem = index.rem %cols, %c64 : index
+    %c_full = index.cmp eq, %k_rem, %c0 : index
+    %mr_full = scalar.andi %m_full, %r_full : i1
+    %tile_full = scalar.andi %mr_full, %c_full : i1
 
     %z8 = vector.splatf 0.0 : vector<8xf32>
     %a0_init = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
     %a1_init = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
-    %f0, %f1 = scf.for %k0 = [%c0 to %cols step %c64](%acc0 = %a0_init : vector<8xf32>, %acc1 = %a1_init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
-      func.call @wp_stage_64x64_f32_to_f16(%x_na, %max_m, %cols, %m_base, %ma, %k0, %x_lds, %tid) : (buffer, index, index, index, index, index, view<64x72xf16>, index) -> ()
-      func.call @wp_stage_64x64_f32_to_f16(%w_na, %rows, %cols, %n_base, %rows, %k0, %w_lds, %tid) : (buffer, index, index, index, index, index, view<64x72xf16>, index) -> ()
+
+    %f0, %f1 = scf.if %tile_full -> (vector<8xf32>, vector<8xf32>) {
+      // Prolog: stage 0 (x and w) with branchless vector<4xf32> loads.
+      %px0, %px1, %px2, %px3 = func.call @wp_load_4_fast(%x_na, %max_m, %cols, %m_base, %r0, %lc)
+        : (buffer, index, index, index, index, index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
+      %pw0, %pw1, %pw2, %pw3 = func.call @wp_load_4_fast(%w_na, %rows, %cols, %n_base, %r0, %lc)
+        : (buffer, index, index, index, index, index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
+      func.call @wp_store_4_lds(%lds_w, %dst_base, %px0, %px1, %px2, %px3)
+        : (view<4096x2xi32>, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> ()
+      %dw_init = index.add %dst_base, %c1024 : index
+      func.call @wp_store_4_lds(%lds_w, %dw_init, %pw0, %pw1, %pw2, %pw3)
+        : (view<4096x2xi32>, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> ()
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
-      %xa0 = vector.fragment.load<lhs> %x_lds[%wm32, %c0] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %xb0 = vector.fragment.load<lhs> %x_lds[%wm16_1, %c0] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %wb0 = vector.fragment.load<rhs> %wt_lds[%c0, %wn16] shape [%c16, %c16] : view<72x64xf16, %wt_layout> -> vector<8xf16>
-      %p0 = vector.mma %xa0, %wb0, %acc0 : vector<8xf16>, vector<8xf16>, vector<8xf32>
-      %q0 = vector.mma %xb0, %wb0, %acc1 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+      // Steady-state double-buffered loop: 0 .. nsteps - 2 (1 barrier/iter, zero branches).
+      // Issue all 8 next-tile global loads (x0..x3, w0..w3) up front to fully overlap with all 4 WMMA steps.
+      %l0, %l1 = scf.for %s = [%c0 to %nsteps_m1 step %c1](%acc0 = %a0_init : vector<8xf32>, %acc1 = %a1_init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+        %cur_s = index.andi %s, %c1 : index
+        %nxt_s = index.xori %cur_s, %c1 : index
+        %s_nxt = index.add %s, %c1 : index
+        %k_nxt = index.mul %s_nxt, %c64 : index
+        %gc_nxt = index.add %k_nxt, %lc : index
+        %st_x = index.mul %cur_s, %c1024 : index
+        %st_w = index.add %st_x, %c512 : index
+        %nst_x = index.mul %nxt_s, %c2048 : index
+        %nst_w = index.add %nst_x, %c1024 : index
 
-      %xa1 = vector.fragment.load<lhs> %x_lds[%wm32, %c16] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %xb1 = vector.fragment.load<lhs> %x_lds[%wm16_1, %c16] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %wb1 = vector.fragment.load<rhs> %wt_lds[%c16, %wn16] shape [%c16, %c16] : view<72x64xf16, %wt_layout> -> vector<8xf16>
-      %p1 = vector.mma %xa1, %wb1, %p0 : vector<8xf16>, vector<8xf16>, vector<8xf32>
-      %q1 = vector.mma %xb1, %wb1, %q0 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+        %nx0, %nx1, %nx2, %nx3 = func.call @wp_load_4_fast(%x_na, %max_m, %cols, %m_base, %r0, %gc_nxt)
+          : (buffer, index, index, index, index, index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
+        %nw0, %nw1, %nw2, %nw3 = func.call @wp_load_4_fast(%w_na, %rows, %cols, %n_base, %r0, %gc_nxt)
+          : (buffer, index, index, index, index, index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
+        %p3, %q3 = func.call @wp_mma_k64(%lds_r, %st_x, %st_w, %xm0_b, %wn0_b, %ck0, %ck1, %ck2, %ck3, %acc0, %acc1)
+          : (view<2048x4xi32>, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+        %dx = index.add %nst_x, %dst_base : index
+        func.call @wp_store_4_lds(%lds_w, %dx, %nx0, %nx1, %nx2, %nx3)
+          : (view<4096x2xi32>, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> ()
+        %dw = index.add %nst_w, %dst_base : index
+        func.call @wp_store_4_lds(%lds_w, %dw, %nw0, %nw1, %nw2, %nw3)
+          : (view<4096x2xi32>, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> ()
 
-      %xa2 = vector.fragment.load<lhs> %x_lds[%wm32, %c32] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %xb2 = vector.fragment.load<lhs> %x_lds[%wm16_1, %c32] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %wb2 = vector.fragment.load<rhs> %wt_lds[%c32, %wn16] shape [%c16, %c16] : view<72x64xf16, %wt_layout> -> vector<8xf16>
-      %p2 = vector.mma %xa2, %wb2, %p1 : vector<8xf16>, vector<8xf16>, vector<8xf32>
-      %q2 = vector.mma %xb2, %wb2, %q1 : vector<8xf16>, vector<8xf16>, vector<8xf32>
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        scf.yield %p3, %q3 : vector<8xf32>, vector<8xf32>
+      }
 
-      %xa3 = vector.fragment.load<lhs> %x_lds[%wm32, %c48] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %xb3 = vector.fragment.load<lhs> %x_lds[%wm16_1, %c48] shape [%c16, %c16] : view<64x72xf16> -> vector<8xf16>
-      %wb3 = vector.fragment.load<rhs> %wt_lds[%c48, %wn16] shape [%c16, %c16] : view<72x64xf16, %wt_layout> -> vector<8xf16>
-      %p3 = vector.mma %xa3, %wb3, %p2 : vector<8xf16>, vector<8xf16>, vector<8xf32>
-      %q3 = vector.mma %xb3, %wb3, %q2 : vector<8xf16>, vector<8xf16>, vector<8xf32>
-
+      %lst_x = index.mul %last_s, %c1024 : index
+      %lst_w = index.add %lst_x, %c512 : index
+      %e0, %e1 = func.call @wp_mma_k64(%lds_r, %lst_x, %lst_w, %xm0_b, %wn0_b, %ck0, %ck1, %ck2, %ck3, %l0, %l1)
+        : (view<2048x4xi32>, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+      scf.yield %e0, %e1 : vector<8xf32>, vector<8xf32>
+    } else {
+      func.call @wp_stage_64x64_safe(%x_na, %max_m, %cols, %m_base, %ma, %c0, %lds_w, %c0, %r0, %lc, %dst_base)
+        : (buffer, index, index, index, index, index, view<4096x2xi32>, index, index, index, index) -> ()
+      func.call @wp_stage_64x64_safe(%w_na, %rows, %cols, %n_base, %rows, %c0, %lds_w, %c1024, %r0, %lc, %dst_base)
+        : (buffer, index, index, index, index, index, view<4096x2xi32>, index, index, index, index) -> ()
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      scf.yield %p3, %q3 : vector<8xf32>, vector<8xf32>
+
+      %l0, %l1 = scf.for %s = [%c0 to %nsteps_m1 step %c1](%acc0 = %a0_init : vector<8xf32>, %acc1 = %a1_init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+        %cur_s = index.andi %s, %c1 : index
+        %nxt_s = index.xori %cur_s, %c1 : index
+        %s_nxt = index.add %s, %c1 : index
+        %k_nxt = index.mul %s_nxt, %c64 : index
+        %st_x = index.mul %cur_s, %c1024 : index
+        %st_w = index.add %st_x, %c512 : index
+        %nst_x = index.mul %nxt_s, %c2048 : index
+        %nst_w = index.add %nst_x, %c1024 : index
+
+        %p3, %q3 = func.call @wp_mma_k64(%lds_r, %st_x, %st_w, %xm0_b, %wn0_b, %ck0, %ck1, %ck2, %ck3, %acc0, %acc1)
+          : (view<2048x4xi32>, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+        func.call @wp_stage_64x64_safe(%x_na, %max_m, %cols, %m_base, %ma, %k_nxt, %lds_w, %nst_x, %r0, %lc, %dst_base)
+          : (buffer, index, index, index, index, index, view<4096x2xi32>, index, index, index, index) -> ()
+        func.call @wp_stage_64x64_safe(%w_na, %rows, %cols, %n_base, %rows, %k_nxt, %lds_w, %nst_w, %r0, %lc, %dst_base)
+          : (buffer, index, index, index, index, index, view<4096x2xi32>, index, index, index, index) -> ()
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        scf.yield %p3, %q3 : vector<8xf32>, vector<8xf32>
+      }
+
+      %lst_x = index.mul %last_s, %c1024 : index
+      %lst_w = index.add %lst_x, %c512 : index
+      %e0, %e1 = func.call @wp_mma_k64(%lds_r, %lst_x, %lst_w, %xm0_b, %wn0_b, %ck0, %ck1, %ck2, %ck3, %l0, %l1)
+        : (view<2048x4xi32>, index, index, index, index, index, index, index, index, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>)
+      scf.yield %e0, %e1 : vector<8xf32>, vector<8xf32>
     }
 
-    vector.fragment.store<result> %f0, %o_lds[%wm32, %wn16] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
-    vector.fragment.store<result> %f1, %o_lds[%wm16_1, %wn16] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    // Write result fragments to the opposite 16 KiB half (no barrier needed before store!).
+    %o_in_s0 = index.cmp eq, %last_s, %c1 : index
+    scf.if %o_in_s0 {
+      vector.fragment.store<result> %f0, %o_lds0[%wm32, %wn16] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
+      vector.fragment.store<result> %f1, %o_lds0[%wm16_1, %wn16] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
+    } else {
+      vector.fragment.store<result> %f0, %o_lds1[%wm32, %wn16] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
+      vector.fragment.store<result> %f1, %o_lds1[%wm16_1, %wn16] shape [%c16, %c16] : vector<8xf32>, view<64x64xf32>
+    }
 
     %lv = buffer.view %l_na[%base] : buffer -> view<1xi32>
     %l_i = view.load %lv[%c0] : view<1xi32> -> i32
@@ -307,41 +619,139 @@ kernel.def target(@rdna4_w32) @wmma_ple_f32_64x64_gate_act() {
     %tot_p = index.mul %max_m, %nl : index
     %pv = buffer.view %p_na[%base] : buffer -> view<[%tot_p]x[%rows]xf32>
     %ov = buffer.view %o_na[%base] : buffer -> view<[%max_m]x[%rows]xf32>
-    %r0 = index.div %tid, %c16 : index
-    %cg = index.rem %tid, %c16 : index
-    %lc = index.mul %cg, %c4 : index
     %gc = index.add %n_base, %lc : index
-    %c_ok = index.cmp ult, %gc, %rows : index
-    %cl_ok = scalar.andi %c_ok, %l_ok : i1
-    scf.for %it = [%c0 to %c4 step %c1] {
-      %r_add = index.mul %it, %c16 : index
-      %lr = index.add %r0, %r_add : index
-      %gr = index.add %m_base, %lr : index
-      %r_ok = index.cmp ult, %gr, %ma : index
-      %ok = scalar.andi %r_ok, %cl_ok : i1
-      scf.if %ok {
-        %p_row0 = index.mul %gr, %nl : index
-        %p_row = index.add %p_row0, %l : index
-        %vf = vector.load %o_lds[%lr, %lc] : view<64x64xf32> -> vector<4xf32>
-        %uv = vector.load %pv[%p_row, %gc] : view<[%tot_p]x[%rows]xf32> -> vector<4xf32>
-        %g0 = vector.extract %vf[0] : vector<4xf32> -> f32
-        %g1 = vector.extract %vf[1] : vector<4xf32> -> f32
-        %g2 = vector.extract %vf[2] : vector<4xf32> -> f32
-        %g3 = vector.extract %vf[3] : vector<4xf32> -> f32
-        %u0 = vector.extract %uv[0] : vector<4xf32> -> f32
-        %u1 = vector.extract %uv[1] : vector<4xf32> -> f32
-        %u2 = vector.extract %uv[2] : vector<4xf32> -> f32
-        %u3 = vector.extract %uv[3] : vector<4xf32> -> f32
-        %a0 = func.call @wp_gelu_tanh(%g0) : (f32) -> (f32)
-        %a1 = func.call @wp_gelu_tanh(%g1) : (f32) -> (f32)
-        %a2 = func.call @wp_gelu_tanh(%g2) : (f32) -> (f32)
-        %a3 = func.call @wp_gelu_tanh(%g3) : (f32) -> (f32)
-        %y0 = scalar.mulf %a0, %u0 : f32
-        %y1 = scalar.mulf %a1, %u1 : f32
-        %y2 = scalar.mulf %a2, %u2 : f32
-        %y3 = scalar.mulf %a3, %u3 : f32
-        %yv = vector.from_elements %y0, %y1, %y2, %y3 : vector<4xf32>
-        vector.store %yv, %ov[%gr, %gc] : vector<4xf32>, view<[%max_m]x[%rows]xf32>
+    %mrl_full = scalar.andi %mr_full, %l_ok : i1
+
+    scf.if %mrl_full {
+      // Prefetch all 4 ple_in vectors BEFORE the final barrier to hide DRAM/L2 latency!
+      %gr0 = index.add %m_base, %r0 : index
+      %gr1 = index.add %gr0, %c16 : index
+      %gr2 = index.add %gr0, %c32 : index
+      %gr3 = index.add %gr0, %c48 : index
+      %p_step = index.mul %c16, %nl : index
+      %pr0_m = index.mul %gr0, %nl : index
+      %pr0 = index.add %pr0_m, %l : index
+      %pr1 = index.add %pr0, %p_step : index
+      %pr2 = index.add %pr1, %p_step : index
+      %pr3 = index.add %pr2, %p_step : index
+      %uv0 = vector.load %pv[%pr0, %gc] : view<[%tot_p]x[%rows]xf32> -> vector<4xf32>
+      %uv1 = vector.load %pv[%pr1, %gc] : view<[%tot_p]x[%rows]xf32> -> vector<4xf32>
+      %uv2 = vector.load %pv[%pr2, %gc] : view<[%tot_p]x[%rows]xf32> -> vector<4xf32>
+      %uv3 = vector.load %pv[%pr3, %gc] : view<[%tot_p]x[%rows]xf32> -> vector<4xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+      %r1 = index.add %r0, %c16 : index
+      %r2 = index.add %r0, %c32 : index
+      %r3 = index.add %r0, %c48 : index
+      %vf0, %vf1, %vf2, %vf3 = scf.if %o_in_s0 -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+        %t0 = vector.load %o_lds0[%r0, %lc] : view<64x64xf32> -> vector<4xf32>
+        %t1 = vector.load %o_lds0[%r1, %lc] : view<64x64xf32> -> vector<4xf32>
+        %t2 = vector.load %o_lds0[%r2, %lc] : view<64x64xf32> -> vector<4xf32>
+        %t3 = vector.load %o_lds0[%r3, %lc] : view<64x64xf32> -> vector<4xf32>
+        scf.yield %t0, %t1, %t2, %t3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+      } else {
+        %t0 = vector.load %o_lds1[%r0, %lc] : view<64x64xf32> -> vector<4xf32>
+        %t1 = vector.load %o_lds1[%r1, %lc] : view<64x64xf32> -> vector<4xf32>
+        %t2 = vector.load %o_lds1[%r2, %lc] : view<64x64xf32> -> vector<4xf32>
+        %t3 = vector.load %o_lds1[%r3, %lc] : view<64x64xf32> -> vector<4xf32>
+        scf.yield %t0, %t1, %t2, %t3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+      }
+
+      %g00 = vector.extract %vf0[0] : vector<4xf32> -> f32
+      %g01 = vector.extract %vf0[1] : vector<4xf32> -> f32
+      %g02 = vector.extract %vf0[2] : vector<4xf32> -> f32
+      %g03 = vector.extract %vf0[3] : vector<4xf32> -> f32
+      %u00 = vector.extract %uv0[0] : vector<4xf32> -> f32
+      %u01 = vector.extract %uv0[1] : vector<4xf32> -> f32
+      %u02 = vector.extract %uv0[2] : vector<4xf32> -> f32
+      %u03 = vector.extract %uv0[3] : vector<4xf32> -> f32
+      %y00 = func.call @wp_gelu_tanh_mul(%g00, %u00) : (f32, f32) -> (f32)
+      %y01 = func.call @wp_gelu_tanh_mul(%g01, %u01) : (f32, f32) -> (f32)
+      %y02 = func.call @wp_gelu_tanh_mul(%g02, %u02) : (f32, f32) -> (f32)
+      %y03 = func.call @wp_gelu_tanh_mul(%g03, %u03) : (f32, f32) -> (f32)
+      %yv0 = vector.from_elements %y00, %y01, %y02, %y03 : vector<4xf32>
+      vector.store %yv0, %ov[%gr0, %gc] : vector<4xf32>, view<[%max_m]x[%rows]xf32>
+
+      %g10 = vector.extract %vf1[0] : vector<4xf32> -> f32
+      %g11 = vector.extract %vf1[1] : vector<4xf32> -> f32
+      %g12 = vector.extract %vf1[2] : vector<4xf32> -> f32
+      %g13 = vector.extract %vf1[3] : vector<4xf32> -> f32
+      %u10 = vector.extract %uv1[0] : vector<4xf32> -> f32
+      %u11 = vector.extract %uv1[1] : vector<4xf32> -> f32
+      %u12 = vector.extract %uv1[2] : vector<4xf32> -> f32
+      %u13 = vector.extract %uv1[3] : vector<4xf32> -> f32
+      %y10 = func.call @wp_gelu_tanh_mul(%g10, %u10) : (f32, f32) -> (f32)
+      %y11 = func.call @wp_gelu_tanh_mul(%g11, %u11) : (f32, f32) -> (f32)
+      %y12 = func.call @wp_gelu_tanh_mul(%g12, %u12) : (f32, f32) -> (f32)
+      %y13 = func.call @wp_gelu_tanh_mul(%g13, %u13) : (f32, f32) -> (f32)
+      %yv1 = vector.from_elements %y10, %y11, %y12, %y13 : vector<4xf32>
+      vector.store %yv1, %ov[%gr1, %gc] : vector<4xf32>, view<[%max_m]x[%rows]xf32>
+
+      %g20 = vector.extract %vf2[0] : vector<4xf32> -> f32
+      %g21 = vector.extract %vf2[1] : vector<4xf32> -> f32
+      %g22 = vector.extract %vf2[2] : vector<4xf32> -> f32
+      %g23 = vector.extract %vf2[3] : vector<4xf32> -> f32
+      %u20 = vector.extract %uv2[0] : vector<4xf32> -> f32
+      %u21 = vector.extract %uv2[1] : vector<4xf32> -> f32
+      %u22 = vector.extract %uv2[2] : vector<4xf32> -> f32
+      %u23 = vector.extract %uv2[3] : vector<4xf32> -> f32
+      %y20 = func.call @wp_gelu_tanh_mul(%g20, %u20) : (f32, f32) -> (f32)
+      %y21 = func.call @wp_gelu_tanh_mul(%g21, %u21) : (f32, f32) -> (f32)
+      %y22 = func.call @wp_gelu_tanh_mul(%g22, %u22) : (f32, f32) -> (f32)
+      %y23 = func.call @wp_gelu_tanh_mul(%g23, %u23) : (f32, f32) -> (f32)
+      %yv2 = vector.from_elements %y20, %y21, %y22, %y23 : vector<4xf32>
+      vector.store %yv2, %ov[%gr2, %gc] : vector<4xf32>, view<[%max_m]x[%rows]xf32>
+
+      %g30 = vector.extract %vf3[0] : vector<4xf32> -> f32
+      %g31 = vector.extract %vf3[1] : vector<4xf32> -> f32
+      %g32 = vector.extract %vf3[2] : vector<4xf32> -> f32
+      %g33 = vector.extract %vf3[3] : vector<4xf32> -> f32
+      %u30 = vector.extract %uv3[0] : vector<4xf32> -> f32
+      %u31 = vector.extract %uv3[1] : vector<4xf32> -> f32
+      %u32 = vector.extract %uv3[2] : vector<4xf32> -> f32
+      %u33 = vector.extract %uv3[3] : vector<4xf32> -> f32
+      %y30 = func.call @wp_gelu_tanh_mul(%g30, %u30) : (f32, f32) -> (f32)
+      %y31 = func.call @wp_gelu_tanh_mul(%g31, %u31) : (f32, f32) -> (f32)
+      %y32 = func.call @wp_gelu_tanh_mul(%g32, %u32) : (f32, f32) -> (f32)
+      %y33 = func.call @wp_gelu_tanh_mul(%g33, %u33) : (f32, f32) -> (f32)
+      %yv3 = vector.from_elements %y30, %y31, %y32, %y33 : vector<4xf32>
+      vector.store %yv3, %ov[%gr3, %gc] : vector<4xf32>, view<[%max_m]x[%rows]xf32>
+    } else {
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %c_ok = index.cmp ult, %gc, %rows : index
+      %cl_ok = scalar.andi %c_ok, %l_ok : i1
+      scf.for %it = [%c0 to %c4 step %c1] {
+        %r_add = index.mul %it, %c16 : index
+        %lr = index.add %r0, %r_add : index
+        %gr = index.add %m_base, %lr : index
+        %r_ok = index.cmp ult, %gr, %ma : index
+        %ok = scalar.andi %r_ok, %cl_ok : i1
+        scf.if %ok {
+          %p_row0 = index.mul %gr, %nl : index
+          %p_row = index.add %p_row0, %l : index
+          %vf = scf.if %o_in_s0 -> (vector<4xf32>) {
+            %t = vector.load %o_lds0[%lr, %lc] : view<64x64xf32> -> vector<4xf32>
+            scf.yield %t : vector<4xf32>
+          } else {
+            %t = vector.load %o_lds1[%lr, %lc] : view<64x64xf32> -> vector<4xf32>
+            scf.yield %t : vector<4xf32>
+          }
+          %uv = vector.load %pv[%p_row, %gc] : view<[%tot_p]x[%rows]xf32> -> vector<4xf32>
+          %g0 = vector.extract %vf[0] : vector<4xf32> -> f32
+          %g1 = vector.extract %vf[1] : vector<4xf32> -> f32
+          %g2 = vector.extract %vf[2] : vector<4xf32> -> f32
+          %g3 = vector.extract %vf[3] : vector<4xf32> -> f32
+          %u0 = vector.extract %uv[0] : vector<4xf32> -> f32
+          %u1 = vector.extract %uv[1] : vector<4xf32> -> f32
+          %u2 = vector.extract %uv[2] : vector<4xf32> -> f32
+          %u3 = vector.extract %uv[3] : vector<4xf32> -> f32
+          %y0 = func.call @wp_gelu_tanh_mul(%g0, %u0) : (f32, f32) -> (f32)
+          %y1 = func.call @wp_gelu_tanh_mul(%g1, %u1) : (f32, f32) -> (f32)
+          %y2 = func.call @wp_gelu_tanh_mul(%g2, %u2) : (f32, f32) -> (f32)
+          %y3 = func.call @wp_gelu_tanh_mul(%g3, %u3) : (f32, f32) -> (f32)
+          %yv = vector.from_elements %y0, %y1, %y2, %y3 : vector<4xf32>
+          vector.store %yv, %ov[%gr, %gc] : vector<4xf32>, view<[%max_m]x[%rows]xf32>
+        }
       }
     }
   }
