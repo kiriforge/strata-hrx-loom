@@ -352,7 +352,7 @@ inline size_t dt_type_block_elems(uint32_t t) {
   switch (t) {
     case 0: case 1: case 30: return 1;            // F32, F16, BF16
     case 2: case 3: case 6: case 7: case 8: case 20: case 39: return 32; // Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4
-    case 11: case 12: case 13: case 14:           // Q3_K, Q4_K, Q5_K, Q6_K
+    case 10: case 11: case 12: case 13: case 14:           // Q2_K, Q3_K, Q4_K, Q5_K, Q6_K
     case 16: case 17: case 18: case 21: case 22: case 23: return 256; // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS
     default: return 0;
   }
@@ -368,6 +368,7 @@ inline size_t dt_type_block_bytes(uint32_t t) {
     case 7: return 24;  // Q5_1
     case 8: return 34;  // Q8_0
     case 20: return 18; // IQ4_NL
+    case 10: return 84;  // Q2_K
     case 11: return 110; // Q3_K
     case 12: return 144; // Q4_K
     case 13: return 176; // Q5_K

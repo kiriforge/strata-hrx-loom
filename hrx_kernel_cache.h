@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -106,7 +107,7 @@ static inline int hrx_kcache_mkdir_single(const char* dir) {
   if (_mkdir(dir) == 0 || errno == EEXIST) return 0;
   return -1;
 #else
-  if (mkdir(dir, 0755) == 0 || errno == EEXIST) return 0;
+  if (mkdir(dir, 0700) == 0 || errno == EEXIST) return 0;
   return -1;
 #endif
 }
@@ -282,6 +283,46 @@ static inline int hrx_kcache_read(const char* path, uint32_t* out_gx,
   *out_hsaco = buf;
   *out_hsaco_size = sz;
   return 0;
+}
+
+static inline int hrx_kcache_cleanup_stale_tmp(const char* dir) {
+  if (!dir || !dir[0]) return 0;
+  int removed = 0;
+  size_t dlen = strlen(dir);
+#ifdef _WIN32
+  char pat[1080];
+  int pn = (dir[dlen - 1] == '\\' || dir[dlen - 1] == '/')
+               ? snprintf(pat, sizeof(pat), "%s*.tmp", dir)
+               : snprintf(pat, sizeof(pat), "%s\\*.tmp", dir);
+  if (pn <= 0 || (size_t)pn >= sizeof(pat)) return 0;
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  do {
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    char full[1100];
+    int fn = (dir[dlen - 1] == '\\' || dir[dlen - 1] == '/')
+                 ? snprintf(full, sizeof(full), "%s%s", dir, fd.cFileName)
+                 : snprintf(full, sizeof(full), "%s\\%s", dir, fd.cFileName);
+    if (fn > 0 && (size_t)fn < sizeof(full) && remove(full) == 0) ++removed;
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+#else
+  DIR* d = opendir(dir);
+  if (!d) return 0;
+  struct dirent* ent;
+  while ((ent = readdir(d)) != NULL) {
+    size_t nlen = strlen(ent->d_name);
+    if (nlen < 5 || strcmp(ent->d_name + nlen - 4, ".tmp") != 0) continue;
+    char full[1100];
+    int fn = (dir[dlen - 1] == '/')
+                 ? snprintf(full, sizeof(full), "%s%s", dir, ent->d_name)
+                 : snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
+    if (fn > 0 && (size_t)fn < sizeof(full) && remove(full) == 0) ++removed;
+  }
+  closedir(d);
+#endif
+  return removed;
 }
 
 static inline int hrx_kcache_write_atomic(const char* dir, const char* path,

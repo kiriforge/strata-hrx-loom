@@ -428,6 +428,10 @@ static void test_decode_quant_row_f32() {
   assert(dt_row_bytes(8, 2048, rb) && rb == 64ULL * 34ULL);  // Q8_0 = 2176 B
   assert(!dt_row_bytes(13, 200, rb)); // unaligned cols rejected
   assert(!dt_row_bytes(999, 256, rb)); // unknown type rejected
+  assert(dt_row_bytes(10, 256, rb) && rb == 84);  // Q2_K
+  assert(dt_row_bytes(16, 256, rb) && rb == 66);  // IQ2_XXS
+  assert(dt_row_bytes(17, 256, rb) && rb == 74);  // IQ2_XS
+  assert(dt_row_bytes(39, 32, rb) && rb == 17);   // MXFP4
 
   std::vector<float> out(256, 0.0f);
   constexpr uint16_t kFp16One = 0x3C00u;
