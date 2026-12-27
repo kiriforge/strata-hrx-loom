@@ -1542,7 +1542,8 @@ int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
     free(c);
     return fail_status(st, "reusable_sem_create", err_buf, err_cap);
   }
-  // STRATA_HRX_BARRIER_SCOPE: 1 = dispatch-only barriers inside the command buffer (default),
+  // STRATA_HRX_BARRIER_SCOPE: 2 = execution-only (CS_PARTIAL_FLUSH, no ACQUIRE_MEM; opt-in test),
+  // 1 = dispatch-only + shader cache barriers inside the command buffer (default),
   // 0 = system-scope barrier (whole L2 writeback + invalidate) between dispatches.
   int bscope = 1;
   const char* env_bs = getenv("STRATA_HRX_BARRIER_SCOPE");
@@ -1560,18 +1561,19 @@ int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
       .target_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
       .flags = IREE_HAL_BARRIER_FLAG_NONE,
       .effects = {0},
-      .memory_barrier_count = 1,
-      .memory_barriers = &mem_barrier,
+      .memory_barrier_count = (bscope == 2) ? 0 : 1,
+      .memory_barriers = (bscope == 2) ? NULL : &mem_barrier,
       .buffer_barrier_count = 0,
       .buffer_barriers = NULL,
   };
   iree_hal_barrier_t system_barrier = exec_barrier;
+  system_barrier.memory_barrier_count = 1;
   system_barrier.memory_barriers = &system_mem_barrier;
   double tr0 = now_us();
   st = iree_hal_command_buffer_begin(c->cmd);
   // Dispatch-only barriers never touch L2, and queue_execute adds no visibility of its own (iree/hal/queue.h),
   // so bracket the command buffer: drop L2 lines that predate host/transfer uploads, publish results for downloads.
-  if (iree_status_is_ok(st) && bscope == 1) {
+  if (iree_status_is_ok(st) && (bscope == 1 || bscope == 2)) {
     st = iree_hal_command_buffer_barrier(c->cmd, &system_barrier);
   }
   for (size_t i = 0; i < count && iree_status_is_ok(st); ++i) {
@@ -1607,7 +1609,7 @@ int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
       st = iree_hal_command_buffer_barrier(c->cmd, &exec_barrier);
     }
   }
-  if (iree_status_is_ok(st) && bscope == 1) {
+  if (iree_status_is_ok(st) && (bscope == 1 || bscope == 2)) {
     st = iree_hal_command_buffer_barrier(c->cmd, &system_barrier);
   }
   if (iree_status_is_ok(st)) {

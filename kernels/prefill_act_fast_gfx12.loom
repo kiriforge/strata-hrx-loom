@@ -1,0 +1,171 @@
+// Fast vectorized F32x2 -> F16 batched activation kernels (4 elements/thread, 1/4 WG count).
+// Drop-in config and binding compatibility with pd_geglu_f16_batch / pd_swiglu_f16_batch
+// in prefill_dense_ops.loom. Requires @pd.ff_dim % 4 == 0.
+// Uses identical math (overflow-safe tanh / sigmoid) for bit-identical outputs.
+// Portable across Wave32 (gfx1201, gfx11-generic) and Wave64 (gfx942).
+
+config.def @pd.ff_dim = 12288 : index
+config.def @pd.m = 2048 : index
+config.def @pd.wg = 256 : index
+
+func.def inline @paf_sigmoid(%x: f32) -> (f32) {
+  %one = scalar.constant 1.0 : f32
+  %nx = scalar.negf %x : f32
+  %ex = scalar.expf<afn> %nx : f32
+  %dn = scalar.addf %one, %ex : f32
+  %res = scalar.divf %one, %dn : f32
+  func.return %res : f32
+}
+
+func.def inline @paf_tanh(%x: f32) -> (f32) {
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %neg2 = scalar.constant -2.0 : f32
+  %ax = scalar.absf %x : f32
+  %e_arg = scalar.mulf %neg2, %ax : f32
+  %ex = scalar.expf<afn> %e_arg : f32
+  %num = scalar.subf %one, %ex : f32
+  %den = scalar.addf %one, %ex : f32
+  %t = scalar.divf %num, %den : f32
+  %is_neg = scalar.cmpf olt, %x, %zero : f32
+  %nt = scalar.negf %t : f32
+  %res = scf.select %is_neg, %nt, %t : f32
+  func.return %res : f32
+}
+
+func.def inline @paf_gelu_mul(%g: f32, %u: f32) -> (f32) {
+  %half = scalar.constant 0.5 : f32
+  %one = scalar.constant 1.0 : f32
+  %k_sqrt_2_pi = scalar.constant 0.7978845608 : f32
+  %k_cubic = scalar.constant 0.044715 : f32
+  %g2 = scalar.mulf %g, %g : f32
+  %g3 = scalar.mulf %g2, %g : f32
+  %cg3 = scalar.mulf %k_cubic, %g3 : f32
+  %inner = scalar.addf %g, %cg3 : f32
+  %arg = scalar.mulf %k_sqrt_2_pi, %inner : f32
+  %th = func.call @paf_tanh(%arg) : (f32) -> (f32)
+  %one_p = scalar.addf %one, %th : f32
+  %hg = scalar.mulf %half, %g : f32
+  %gelu = scalar.mulf %hg, %one_p : f32
+  %p = scalar.mulf %gelu, %u : f32
+  func.return %p : f32
+}
+
+func.def inline @paf_silu_mul(%g: f32, %u: f32) -> (f32) {
+  %sg = func.call @paf_sigmoid(%g) : (f32) -> (f32)
+  %si = scalar.mulf %g, %sg : f32
+  %p = scalar.mulf %si, %u : f32
+  func.return %p : f32
+}
+
+kernel.def @pd_geglu_f16_batch_vec4() {
+  %u = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %ff = config.get @pd.ff_dim : index
+  %wg = config.get @pd.wg : index
+  %m = config.get @pd.m : index
+  %ff4 = index.div %ff, %c4 : index
+  %wgm1 = index.sub %wg, %u : index
+  %fp = index.add %ff4, %wgm1 : index
+  %gx = index.div %fp, %wg : index
+  kernel.launch.config workgroups(%gx, %m, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%gate: buffer, %up: buffer, %out_f16: buffer, %meta: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %ff = config.get @pd.ff_dim : index
+  %wg = config.get @pd.wg : index
+  %m = config.get @pd.m : index
+  %bx = kernel.workgroup.id<x> : index
+  %bi = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %g_na, %u_na, %o_na, %mt_na = buffer.assume.noalias %gate, %up, %out_f16, %meta : buffer, buffer, buffer, buffer
+  %mtv = buffer.view %mt_na[%base] : buffer -> view<4xi32>
+  %ma_i = view.load %mtv[%c0] : view<4xi32> -> i32
+  %ma = index.cast %ma_i : i32 to index
+  %i0 = index.mul %bx, %wg : index
+  %i4 = index.add %i0, %tid : index
+  %i = index.mul %i4, %c4 : index
+  %ok_t = index.cmp ult, %bi, %ma : index
+  %ok_i = index.cmp ult, %i, %ff : index
+  %ok = scalar.andi %ok_t, %ok_i : i1
+  scf.if %ok {
+    %gv = buffer.view %g_na[%base] : buffer -> view<[%m]x[%ff]xf32>
+    %uv = buffer.view %u_na[%base] : buffer -> view<[%m]x[%ff]xf32>
+    %ov = buffer.view %o_na[%base] : buffer -> view<[%m]x[%ff]xf16>
+    %g4 = vector.load %gv[%bi, %i] : view<[%m]x[%ff]xf32> -> vector<4xf32>
+    %u4 = vector.load %uv[%bi, %i] : view<[%m]x[%ff]xf32> -> vector<4xf32>
+    %g0 = vector.extract %g4[0] : vector<4xf32> -> f32
+    %g1 = vector.extract %g4[1] : vector<4xf32> -> f32
+    %g2 = vector.extract %g4[2] : vector<4xf32> -> f32
+    %g3 = vector.extract %g4[3] : vector<4xf32> -> f32
+    %u0 = vector.extract %u4[0] : vector<4xf32> -> f32
+    %u1 = vector.extract %u4[1] : vector<4xf32> -> f32
+    %u2 = vector.extract %u4[2] : vector<4xf32> -> f32
+    %u3 = vector.extract %u4[3] : vector<4xf32> -> f32
+    %p0 = func.call @paf_gelu_mul(%g0, %u0) : (f32, f32) -> (f32)
+    %p1 = func.call @paf_gelu_mul(%g1, %u1) : (f32, f32) -> (f32)
+    %p2 = func.call @paf_gelu_mul(%g2, %u2) : (f32, f32) -> (f32)
+    %p3 = func.call @paf_gelu_mul(%g3, %u3) : (f32, f32) -> (f32)
+    %p4 = vector.from_elements %p0, %p1, %p2, %p3 : vector<4xf32>
+    %h4 = vector.fptrunc %p4 : vector<4xf32> to vector<4xf16>
+    vector.store %h4, %ov[%bi, %i] : vector<4xf16>, view<[%m]x[%ff]xf16>
+  }
+  kernel.return
+}
+
+kernel.def @pd_swiglu_f16_batch_vec4() {
+  %u = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %ff = config.get @pd.ff_dim : index
+  %wg = config.get @pd.wg : index
+  %m = config.get @pd.m : index
+  %ff4 = index.div %ff, %c4 : index
+  %wgm1 = index.sub %wg, %u : index
+  %fp = index.add %ff4, %wgm1 : index
+  %gx = index.div %fp, %wg : index
+  kernel.launch.config workgroups(%gx, %m, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%gate: buffer, %up: buffer, %out_f16: buffer, %meta: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %ff = config.get @pd.ff_dim : index
+  %wg = config.get @pd.wg : index
+  %m = config.get @pd.m : index
+  %bx = kernel.workgroup.id<x> : index
+  %bi = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %g_na, %u_na, %o_na, %mt_na = buffer.assume.noalias %gate, %up, %out_f16, %meta : buffer, buffer, buffer, buffer
+  %mtv = buffer.view %mt_na[%base] : buffer -> view<4xi32>
+  %ma_i = view.load %mtv[%c0] : view<4xi32> -> i32
+  %ma = index.cast %ma_i : i32 to index
+  %i0 = index.mul %bx, %wg : index
+  %i4 = index.add %i0, %tid : index
+  %i = index.mul %i4, %c4 : index
+  %ok_t = index.cmp ult, %bi, %ma : index
+  %ok_i = index.cmp ult, %i, %ff : index
+  %ok = scalar.andi %ok_t, %ok_i : i1
+  scf.if %ok {
+    %gv = buffer.view %g_na[%base] : buffer -> view<[%m]x[%ff]xf32>
+    %uv = buffer.view %u_na[%base] : buffer -> view<[%m]x[%ff]xf32>
+    %ov = buffer.view %o_na[%base] : buffer -> view<[%m]x[%ff]xf16>
+    %g4 = vector.load %gv[%bi, %i] : view<[%m]x[%ff]xf32> -> vector<4xf32>
+    %u4 = vector.load %uv[%bi, %i] : view<[%m]x[%ff]xf32> -> vector<4xf32>
+    %g0 = vector.extract %g4[0] : vector<4xf32> -> f32
+    %g1 = vector.extract %g4[1] : vector<4xf32> -> f32
+    %g2 = vector.extract %g4[2] : vector<4xf32> -> f32
+    %g3 = vector.extract %g4[3] : vector<4xf32> -> f32
+    %u0 = vector.extract %u4[0] : vector<4xf32> -> f32
+    %u1 = vector.extract %u4[1] : vector<4xf32> -> f32
+    %u2 = vector.extract %u4[2] : vector<4xf32> -> f32
+    %u3 = vector.extract %u4[3] : vector<4xf32> -> f32
+    %p0 = func.call @paf_silu_mul(%g0, %u0) : (f32, f32) -> (f32)
+    %p1 = func.call @paf_silu_mul(%g1, %u1) : (f32, f32) -> (f32)
+    %p2 = func.call @paf_silu_mul(%g2, %u2) : (f32, f32) -> (f32)
+    %p3 = func.call @paf_silu_mul(%g3, %u3) : (f32, f32) -> (f32)
+    %p4 = vector.from_elements %p0, %p1, %p2, %p3 : vector<4xf32>
+    %h4 = vector.fptrunc %p4 : vector<4xf32> to vector<4xf16>
+    vector.store %h4, %ov[%bi, %i] : vector<4xf16>, view<[%m]x[%ff]xf16>
+  }
+  kernel.return
+}

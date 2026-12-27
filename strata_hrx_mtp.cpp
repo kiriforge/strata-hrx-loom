@@ -4169,28 +4169,49 @@ struct Engine {
 #ifdef _WIN32
   HANDLE h_mfile = INVALID_HANDLE_VALUE, h_mmap = nullptr;
   HANDLE h_nfile = INVALID_HANDLE_VALUE, h_nmap = nullptr;
-  void init_mmap(const std::string& mp, const std::string& np) {
-    // Opt-in via STRATA_HRX_MMAP=1 (default off: 20 GiB ngram mmap thrashes 32 GiB RAM working set!)
+  void init_mmap(const std::string& mp, const std::string& np, uint64_t ngram_file_size = 0) {
+    // Auto-enable ngram mmap when ngram fits comfortably within 45% of physical RAM
+    // (explicit STRATA_HRX_MMAP=0/1 always takes precedence).
     const char* em = std::getenv("STRATA_HRX_MMAP");
-    if (!em || std::string(em) != "1") {
-      std::printf("[IO] direct fread mode (ngram type=%s, id=%u)\n", ggml_type_name(ngram_type), ngram_type);
+    int mode = -1;
+    if (em && em[0] != '\0') mode = (std::string(em) == "1") ? 1 : 0;
+    uint64_t phys_ram = 0ULL;
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) phys_ram = (uint64_t)ms.ullTotalPhys;
+    bool auto_on = (phys_ram > 0ULL && ngram_file_size > 0ULL &&
+                    ngram_file_size <= (phys_ram * 45ULL) / 100ULL);
+    bool do_ngram = (mode == 1) || (mode == -1 && auto_on);
+    bool do_model = (mode == 1) || (mode == -1 && auto_on);
+    if (!do_ngram && !do_model) {
+      std::printf("[IO] direct fread mode (ngram type=%s, id=%u, size=%.2f GiB, ram=%.2f GiB)\n",
+                  ggml_type_name(ngram_type), ngram_type,
+                  (double)ngram_file_size / (1024.0 * 1024.0 * 1024.0),
+                  (double)phys_ram / (1024.0 * 1024.0 * 1024.0));
       return;
     }
-    std::wstring wmp = utf8_to_wide(mp);
-    std::wstring wnp = utf8_to_wide(np);
-    h_mfile = CreateFileW(wmp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
-    if (h_mfile != INVALID_HANDLE_VALUE) {
-      h_mmap = CreateFileMappingW(h_mfile, nullptr, PAGE_READONLY, 0, 0, nullptr);
-      if (h_mmap) model_mmap = (const uint8_t*)MapViewOfFile(h_mmap, FILE_MAP_READ, 0, 0, 0);
+    if (do_model) {
+      std::wstring wmp = utf8_to_wide(mp);
+      h_mfile = CreateFileW(wmp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+      if (h_mfile != INVALID_HANDLE_VALUE) {
+        h_mmap = CreateFileMappingW(h_mfile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (h_mmap) model_mmap = (const uint8_t*)MapViewOfFile(h_mmap, FILE_MAP_READ, 0, 0, 0);
+      }
     }
-    h_nfile = CreateFileW(wnp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
-    if (h_nfile != INVALID_HANDLE_VALUE) {
-      h_nmap = CreateFileMappingW(h_nfile, nullptr, PAGE_READONLY, 0, 0, nullptr);
-      if (h_nmap) ngram_mmap = (const uint8_t*)MapViewOfFile(h_nmap, FILE_MAP_READ, 0, 0, 0);
+    if (do_ngram) {
+      std::wstring wnp = utf8_to_wide(np);
+      h_nfile = CreateFileW(wnp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+      if (h_nfile != INVALID_HANDLE_VALUE) {
+        h_nmap = CreateFileMappingW(h_nfile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (h_nmap) ngram_mmap = (const uint8_t*)MapViewOfFile(h_nmap, FILE_MAP_READ, 0, 0, 0);
+      }
     }
-    std::printf("[MMAP] model=%s, ngram=%s (type=%s, id=%u)\n",
+    std::printf("[MMAP] model=%s, ngram=%s (type=%s, id=%u, mode=%s, ngram=%.2f GiB, ram=%.2f GiB)\n",
                 model_mmap ? "OK" : "FALLBACK", ngram_mmap ? "OK" : "FALLBACK",
-                ggml_type_name(ngram_type), ngram_type);
+                ggml_type_name(ngram_type), ngram_type,
+                (mode == -1) ? "auto" : "env",
+                (double)ngram_file_size / (1024.0 * 1024.0 * 1024.0),
+                (double)phys_ram / (1024.0 * 1024.0 * 1024.0));
   }
   void close_mmap() {
     if (model_mmap) { UnmapViewOfFile(model_mmap); model_mmap = nullptr; }
@@ -4225,18 +4246,32 @@ struct Engine {
     out_sz = sz;
     return (const uint8_t*)ptr;
   }
-  void init_mmap(const std::string& mp, const std::string& np) {
-    // Opt-in via STRATA_HRX_MMAP=1 (default off: 20 GiB ngram mmap can pressure 32 GiB RAM working set)
+  void init_mmap(const std::string& mp, const std::string& np, uint64_t ngram_file_size = 0) {
+    // Auto-enable ngram mmap when ngram fits comfortably within 45% of physical RAM
+    // (explicit STRATA_HRX_MMAP=0/1 always takes precedence).
     const char* em = std::getenv("STRATA_HRX_MMAP");
-    if (!em || std::string(em) != "1") {
-      std::printf("[IO] direct fread mode (ngram type=%s, id=%u)\n", ggml_type_name(ngram_type), ngram_type);
+    int mode = -1;
+    if (em && em[0] != '\0') mode = (std::string(em) == "1") ? 1 : 0;
+    uint64_t phys_ram = 0ULL;
+    long pages = ::sysconf(_SC_PHYS_PAGES);
+    long psize = ::sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && psize > 0) phys_ram = (uint64_t)pages * (uint64_t)psize;
+    bool auto_on = (phys_ram > 0ULL && ngram_file_size > 0ULL &&
+                    ngram_file_size <= (phys_ram * 45ULL) / 100ULL);
+    bool do_mmap = (mode == 1) || (mode == -1 && auto_on);
+    if (!do_mmap) {
+      std::printf("[IO] direct fread mode (ngram type=%s, id=%u, size=%.2f GiB, ram=%.2f GiB)\n",
+                  ggml_type_name(ngram_type), ngram_type,
+                  (double)ngram_file_size / (1024.0 * 1024.0 * 1024.0),
+                  (double)phys_ram / (1024.0 * 1024.0 * 1024.0));
       return;
     }
     model_mmap = posix_mmap_ro(mp, fd_mfile, model_mmap_sz);
     ngram_mmap = posix_mmap_ro(np, fd_nfile, ngram_mmap_sz);
-    std::printf("[MMAP] model=%s, ngram=%s (type=%s, id=%u, posix madvise=RANDOM)\n",
+    std::printf("[MMAP] model=%s, ngram=%s (type=%s, id=%u, mode=%s, posix madvise=RANDOM)\n",
                 model_mmap ? "OK" : "FALLBACK", ngram_mmap ? "OK" : "FALLBACK",
-                ggml_type_name(ngram_type), ngram_type);
+                ggml_type_name(ngram_type), ngram_type,
+                (mode == -1) ? "auto" : "env");
   }
   void close_mmap() {
     if (model_mmap) {
@@ -4344,7 +4379,29 @@ struct Engine {
     prev[0] = prev[1];
     prev[1] = tok;
 
-    // 3. Upload R, ple_emb, pos
+    // 3. Fast path: upload R/ple_emb/pos + execute step_cmd + download b_out_id in ONE submission.
+    if (!debug_layers && !use_moe_staging && use_reusable_cmd) {
+      hrx_hal_host_write_t writes[3] = {
+          {b_R, r_host, sizeof(r_host)},
+          {b_ple_emb, ple_emb, sizeof(ple_emb)},
+          {b_pos, &pos, sizeof(pos)},
+      };
+      int32_t out_id = -1;
+      double io_us = 0.0;
+      if (hrx_hal_cmdbuf_execute_io(rt, step_cmd, writes, 3,
+                                    b_out_id, &out_id, sizeof(out_id),
+                                    &io_us, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL forward_token execute_io: %s\n", err);
+        std::exit(1);
+      }
+      double th1 = now_ms();
+      double cpu_us = (th1 - th0) * 1000.0 - io_us;
+      if (out_host_us) *out_host_us = (cpu_us > 0.0) ? cpu_us : 0.0;
+      if (out_gpu_us) *out_gpu_us = io_us;
+      return out_id;
+    }
+
+    // Fallback: Upload R, ple_emb, pos separately
     if (hrx_hal_buffer_upload(rt, b_R, r_host, sizeof(r_host), err, sizeof(err)) != 0 ||
         hrx_hal_buffer_upload(rt, b_ple_emb, ple_emb, sizeof(ple_emb), err, sizeof(err)) != 0 ||
         hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err)) != 0) {
@@ -5018,7 +5075,13 @@ static int run_dense_transformer(GgufFile& model,
     int dt_offloaded = (int)(eng.n_layers_gtt + eng.n_layers_staging);
     bool is_dt_offloaded = dt_offloaded > 0;
     eng.use_pf_wmma = resolve_use_pf_wmma(rt, prefill_wmma_mode, log_fp);
-    int def_dt_chunk = (eng.use_pf_wmma && !is_dt_offloaded) ? 512 : 128;
+    int def_dt_chunk = 128;
+    if (eng.use_pf_wmma && !is_dt_offloaded) {
+      def_dt_chunk = (!dc.is_moe() && dc.n_embd <= 2048) ? 2048 : 512;
+    }
+    if (bench_pp > 0 && prefill_chunk_req <= 0 && def_dt_chunk > bench_pp) {
+      def_dt_chunk = std::max(16, bench_pp);
+    }
     const uint64_t pf_ws_per_tok = eng.calc_pf_workspace_bytes_per_tok(/*with_dflash=*/want_dflash && bench_pp == 0, 5);
     eng.prefill_chunk = strata::dt::resolve_prefill_chunk(rt, prefill_chunk_req, def_dt_chunk, is_dt_offloaded, pf_ws_per_tok);
     bool keep_wmma_for_dflash = (want_dflash && bench_pp == 0 && hrx_hal_runtime_is_gfx12(rt) != 0);
@@ -6772,7 +6835,7 @@ int main(int argc, char** argv) {
       eng.use_dp4a = eng.use_dp4a_all = eng.use_fuse_v2 = eng.use_fuse_v3 = true;
     }
   }
-  eng.init_mmap(model_path, ngram_path);
+  eng.init_mmap(model_path, ngram_path, ngram.file_size);
   char err[512] = {};
   if (hrx_hal_runtime_create(device_uri.c_str(), &eng.rt, err, sizeof(err)) != 0) {
     std::fprintf(stderr, "FATAL runtime_create: %s\n", err);

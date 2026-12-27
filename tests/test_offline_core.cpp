@@ -101,6 +101,7 @@ extern "C" int hrx_hal_cmdbuf_execute(hrx_hal_runtime_t*, hrx_hal_cmdbuf_t*, dou
 extern "C" void hrx_hal_cmdbuf_destroy(hrx_hal_cmdbuf_t*) {}
 extern "C" void hrx_hal_buffer_destroy(hrx_hal_buffer_t*) {}
 extern "C" void hrx_hal_kernel_destroy(hrx_hal_kernel_t*) {}
+extern "C" void hrx_hal_sem_destroy(hrx_hal_sem_t*) {}
 
 namespace {
 
@@ -2518,10 +2519,10 @@ static void test_fast_gemv_selection() {
     return std::string(f ? f->sym : "");
   };
   // Shapes measured to be faster
-  assert(pick(12, 6656, 256, false) == "gemv_q4_k_dp4a_pipe");
-  assert(pick(12, 6656, 4096, false) == "gemv_q4_k_dp4a_pipe");
-  assert(pick(12, 4096, 6656, false) == "gemv_q4_k_dp4a_2row");
-  assert(pick(12, 19968, 6656, false) == "gemv_q4_k_dp4a_2row");
+  assert(pick(12, 6656, 256, false).empty());
+  assert(pick(12, 6656, 4096, false).empty());
+  assert(pick(12, 4096, 6656, false).empty());
+  assert(pick(12, 19968, 6656, false).empty());
   assert(pick(21, 6656, 4096, false) == "gemv_iq3_s_dp4a_2row_pipe");
   assert(pick(21, 4096, 6656, false) == "gemv_iq3_s_dp4a_2row_x2");
   assert(pick(21, 19968, 6656, false) == "gemv_iq3_s_dp4a_pipe2");
@@ -2530,11 +2531,12 @@ static void test_fast_gemv_selection() {
   assert(pick(22, 6656, 19968, true) == "gemv_gu_act_iq2_s_q8_1_2row_x2");
   assert(pick(18, 6656, 19968, true) == "gemv_gu_act_iq3_xxs_q8_1_pipe");
   assert(pick(12, 6656, 19968, true) == "gemv_gu_act_q4_k_q8_1_pipe");
-  // LM head: even row counts only
-  assert(pick(12, 6656, 202048, false) == "gemv_q4_k_dp4a_pipe" && pick(12, 6656, 202047, false).empty());
+  assert(pick(12, 1536, 6144, true) == "gemv_gu_act_q4_k_q8_1_pipe");
+  // LM head: not in kFastGemvs after Q4_K moved to 2-row generic path
+  assert(pick(12, 6656, 202048, false).empty() && pick(12, 6656, 202047, false).empty());
   assert(std::string(E::select_fast_gemv(12, 6656, 19968, true, true)->mod) == "dense_decode_q4k_gu_gfx12.loom");
   // Everything else keeps the existing kernel
-  assert(pick(12, 6656, 4096, false, false).empty());  // disabled / not gfx12 / repacked
+  assert(pick(21, 6656, 4096, false, false).empty());  // disabled / not gfx12 / repacked
   assert(pick(12, 6656, 257, false).empty());          // odd row count
   assert(pick(12, 6656, 128, false).empty());          // below the measured range
   assert(pick(12, 6600, 4096, false).empty());         // cols % 256 != 0
@@ -2544,8 +2546,8 @@ static void test_fast_gemv_selection() {
   // STRATA_HRX_FAST_GEMV_SKIP: exact names only, a skipped shape falls back to the existing kernel
   assert(pick(21, 19968, 6656, false, true, "gemv_iq3_s_dp4a_pipe2").empty());
   assert(pick(21, 4096, 6656, false, true, "gemv_iq3_s_dp4a_pipe2, gemv_iq3_s_dp4a_2row_x2").empty());
-  assert(pick(12, 6656, 4096, false, true, "gemv_q4_k_dp4a") == "gemv_q4_k_dp4a_pipe");  // no substring match
-  assert(E::fast_gemv_unknown_skip("gemv_q4_k_dp4a_pipe,, gemv_typo ,") == "gemv_typo");
+  assert(pick(21, 6656, 4096, false, true, "gemv_iq3_s_dp4a") == "gemv_iq3_s_dp4a_2row_pipe");  // no substring match
+  assert(E::fast_gemv_unknown_skip("gemv_iq3_s_dp4a_pipe2,, gemv_typo ,") == "gemv_typo");
   // The output must stay the last binding of a "gemv_*" kernel (barrier planner) and the config must name every @fg.* value
   const std::string c = E::fast_gemv_cfg(19968, 6656, 1);
   assert(c.find("@fg.rows = 19968 ") != std::string::npos && c.find("@fg.bpr = 26 ") != std::string::npos &&
