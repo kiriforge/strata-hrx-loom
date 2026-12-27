@@ -52,6 +52,9 @@ int hrx_hal_buffer_create_spill(hrx_hal_runtime_t* rt, size_t byte_size,
 int hrx_hal_query_vram_info(hrx_hal_runtime_t* rt,
                             uint64_t* out_total, uint64_t* out_avail,
                             char* err_buf, size_t err_cap);
+// Returns non-zero if the last hrx_hal_query_vram_info() measured other processes'
+// Dedicated VRAM via OS telemetry (e.g. Win32 PDH), and writes that estimate if requested.
+int hrx_hal_last_vram_other_used(uint64_t* out_other_bytes);
 // Return non-zero if the selected HAL executable target key belongs to the gfx12 (RDNA4) family.
 int hrx_hal_runtime_is_gfx12(const hrx_hal_runtime_t* rt);
 // Copy the selected HAL executable target key into out_buf (empty string if unavailable).

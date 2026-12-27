@@ -20,6 +20,18 @@
 #include "loomc/target/amdgpu.h"
 #include "loomc/target/amdgpu/iree_hal.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef COBJMACROS
+#define COBJMACROS
+#endif
+#include <windows.h>
+#include <dxgi1_4.h>
+#include <pdh.h>
+#endif
+
 static double now_us(void) {
   struct timespec ts;
   timespec_get(&ts, TIME_UTC);
@@ -958,11 +970,134 @@ int hrx_hal_buffer_create_spill(hrx_hal_runtime_t* rt, size_t byte_size,
   return 0;
 }
 
+#ifdef _WIN32
+// Query system-wide Dedicated VRAM usage for a specific adapter LUID via PDH.
+// Unlike DXGI QueryVideoMemoryInfo at startup (when self usage is 0), this captures
+// VRAM already occupied by other processes before WDDM shrinks our process Budget.
+static int query_win32_pdh_adapter_dedicated_usage(LUID luid, uint64_t* out_used) {
+  if (out_used) *out_used = 0;
+  PDH_HQUERY query = NULL;
+  if (PdhOpenQueryA(NULL, 0, &query) != ERROR_SUCCESS || !query) return 0;
+  char path[160];
+  snprintf(path, sizeof(path),
+           "\\GPU Adapter Memory(luid_0x%08x_0x%08x_phys_0)\\Dedicated Usage",
+           (unsigned int)(uint32_t)luid.HighPart,
+           (unsigned int)luid.LowPart);
+  PDH_HCOUNTER counter = NULL;
+  int ok = 0;
+  if (PdhAddEnglishCounterA(query, path, 0, &counter) == ERROR_SUCCESS &&
+      PdhCollectQueryData(query) == ERROR_SUCCESS) {
+    PDH_FMT_COUNTERVALUE val;
+    memset(&val, 0, sizeof(val));
+    if (PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, NULL, &val) == ERROR_SUCCESS &&
+        val.largeValue >= 0) {
+      if (out_used) *out_used = (uint64_t)val.largeValue;
+      ok = 1;
+    }
+  }
+  PdhCloseQuery(query);
+  return ok;
+}
+
+// Query real per-process OS-enforced local VRAM budget and current usage via DXGI 1.4.
+// Returns 1 on success and fills out_avail = max(0, Budget - CurrentUsage).
+static int query_win32_dxgi_local_vram(uint64_t hint_total,
+                                       uint64_t* out_dedicated,
+                                       uint64_t* out_budget,
+                                       uint64_t* out_usage,
+                                       uint64_t* out_avail,
+                                       LUID* out_luid) {
+  if (out_dedicated) *out_dedicated = 0;
+  if (out_budget) *out_budget = 0;
+  if (out_usage) *out_usage = 0;
+  if (out_avail) *out_avail = 0;
+  if (out_luid) memset(out_luid, 0, sizeof(*out_luid));
+  IDXGIFactory1* factory = NULL;
+  if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void**)&factory)) || !factory) {
+    return 0;
+  }
+  IDXGIAdapter1* best = NULL;
+  DXGI_ADAPTER_DESC1 best_desc;
+  memset(&best_desc, 0, sizeof(best_desc));
+  uint64_t best_diff = UINT64_MAX;
+  UINT idx = 0;
+  for (;; ++idx) {
+    IDXGIAdapter1* ad = NULL;
+    if (FAILED(IDXGIFactory1_EnumAdapters1(factory, idx, &ad)) || !ad) break;
+    DXGI_ADAPTER_DESC1 desc;
+    if (SUCCEEDED(IDXGIAdapter1_GetDesc1(ad, &desc)) &&
+        !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+        desc.DedicatedVideoMemory > 0) {
+      uint64_t ded = (uint64_t)desc.DedicatedVideoMemory;
+      uint64_t diff = 0;
+      if (hint_total > 0) {
+        diff = (ded > hint_total) ? (ded - hint_total) : (hint_total - ded);
+      } else {
+        diff = UINT64_MAX - ded;
+      }
+      int is_amd = (desc.VendorId == 0x1002);
+      int best_is_amd = (best != NULL && best_desc.VendorId == 0x1002);
+      int take = 0;
+      if (!best) {
+        take = 1;
+      } else if (hint_total > 0) {
+        if (diff < best_diff || (diff == best_diff && is_amd && !best_is_amd)) take = 1;
+      } else {
+        if ((is_amd && !best_is_amd) || (is_amd == best_is_amd && ded > (uint64_t)best_desc.DedicatedVideoMemory)) take = 1;
+      }
+      if (take) {
+        if (best) IDXGIAdapter1_Release(best);
+        best = ad;
+        best_desc = desc;
+        best_diff = diff;
+        continue;
+      }
+    }
+    IDXGIAdapter1_Release(ad);
+  }
+  int ok = 0;
+  if (best) {
+    IDXGIAdapter3* ad3 = NULL;
+    if (SUCCEEDED(IDXGIAdapter1_QueryInterface(best, &IID_IDXGIAdapter3, (void**)&ad3)) && ad3) {
+      DXGI_QUERY_VIDEO_MEMORY_INFO info;
+      memset(&info, 0, sizeof(info));
+      if (SUCCEEDED(IDXGIAdapter3_QueryVideoMemoryInfo(
+              ad3, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+        uint64_t ded = (uint64_t)best_desc.DedicatedVideoMemory;
+        uint64_t budget = (uint64_t)info.Budget;
+        uint64_t usage = (uint64_t)info.CurrentUsage;
+        uint64_t avail = (budget > usage) ? (budget - usage) : 0ULL;
+        if (out_dedicated) *out_dedicated = ded;
+        if (out_budget) *out_budget = budget;
+        if (out_usage) *out_usage = usage;
+        if (out_avail) *out_avail = avail;
+        if (out_luid) *out_luid = best_desc.AdapterLuid;
+        ok = (budget > 0);
+      }
+      IDXGIAdapter3_Release(ad3);
+    }
+    IDXGIAdapter1_Release(best);
+  }
+  IDXGIFactory1_Release(factory);
+  return ok;
+}
+#endif
+
+static int g_last_vram_has_other = 0;
+static uint64_t g_last_vram_other_bytes = 0;
+
+int hrx_hal_last_vram_other_used(uint64_t* out_other_bytes) {
+  if (out_other_bytes) *out_other_bytes = g_last_vram_other_bytes;
+  return g_last_vram_has_other;
+}
+
 int hrx_hal_query_vram_info(hrx_hal_runtime_t* rt,
                             uint64_t* out_total, uint64_t* out_avail,
                             char* err_buf, size_t err_cap) {
   if (out_total) *out_total = 0;
   if (out_avail) *out_avail = 0;
+  g_last_vram_has_other = 0;
+  g_last_vram_other_bytes = 0;
   if (!rt || !rt->device) {
     write_err(err_buf, err_cap, "hrx_hal_query_vram_info: runtime not initialized");
     return -1;
@@ -974,14 +1109,65 @@ int hrx_hal_query_vram_info(hrx_hal_runtime_t* rt,
   if (!iree_status_is_ok(st)) {
     return fail_status(st, "device_sample_observation", err_buf, err_cap);
   }
+  uint64_t hal_total = 0;
+  uint64_t hal_avail = 0;
   if (obs.provided_flags & IREE_HAL_DEVICE_OBSERVATION_FLAG_MEMORY) {
-    if (out_total && (obs.memory.flags & IREE_HAL_DEVICE_MEMORY_OBSERVATION_FLAG_TOTAL_BYTES)) {
-      *out_total = (uint64_t)obs.memory.total_bytes;
+    if (obs.memory.flags & IREE_HAL_DEVICE_MEMORY_OBSERVATION_FLAG_TOTAL_BYTES) {
+      hal_total = (uint64_t)obs.memory.total_bytes;
     }
-    if (out_avail && (obs.memory.flags & IREE_HAL_DEVICE_MEMORY_OBSERVATION_FLAG_AVAILABLE_BYTES)) {
-      *out_avail = (uint64_t)obs.memory.available_bytes;
+    if (obs.memory.flags & IREE_HAL_DEVICE_MEMORY_OBSERVATION_FLAG_AVAILABLE_BYTES) {
+      hal_avail = (uint64_t)obs.memory.available_bytes;
     }
   }
+#ifdef _WIN32
+  const char* dxgi_env = getenv("STRATA_HRX_DXGI_VRAM");
+  const int use_dxgi = (!dxgi_env || dxgi_env[0] == '\0' || strcmp(dxgi_env, "0") != 0);
+  if (use_dxgi) {
+    uint64_t d_ded = 0, d_budget = 0, d_usage = 0, d_avail = 0;
+    LUID luid;
+    memset(&luid, 0, sizeof(luid));
+    if (query_win32_dxgi_local_vram(hal_total, &d_ded, &d_budget, &d_usage, &d_avail, &luid)) {
+      const uint64_t raw_hal_avail = hal_avail;
+      uint64_t pdh_used = 0, pdh_avail = d_avail;
+      int has_pdh = 0;
+      const char* pdh_env = getenv("STRATA_HRX_VRAM_PDH");
+      const int use_pdh = (!pdh_env || pdh_env[0] == '\0' || strcmp(pdh_env, "0") != 0);
+      if (use_pdh && query_win32_pdh_adapter_dedicated_usage(luid, &pdh_used)) {
+        has_pdh = 1;
+        pdh_avail = (d_ded > pdh_used) ? (d_ded - pdh_used) : 0ULL;
+      }
+      uint64_t eff_avail = d_avail;
+      if (has_pdh && pdh_avail < eff_avail) eff_avail = pdh_avail;
+      uint64_t other_used = (has_pdh && pdh_used > d_usage) ? (pdh_used - d_usage) : 0ULL;
+      if (has_pdh) {
+        g_last_vram_has_other = 1;
+        g_last_vram_other_bytes = other_used;
+      }
+
+      static int s_logged = 0;
+      const char* dbg = getenv("STRATA_HRX_VRAM_DEBUG");
+      const int want_dbg = (dbg && dbg[0] != '\0' && strcmp(dbg, "0") != 0);
+      const int tightened = (raw_hal_avail > 0 && eff_avail + (256ULL * 1024ULL * 1024ULL) < raw_hal_avail);
+      if (want_dbg || (!s_logged && (tightened || other_used >= (256ULL * 1024ULL * 1024ULL)))) {
+        s_logged = 1;
+        fprintf(stderr,
+                "[VRAM-WIN] ded=%.3f GiB budget=%.3f GiB self=%.3f GiB pdh_total=%.3f GiB other=%.3f GiB -> avail=%.3f GiB (HAL=%.3f GiB)%s\n",
+                d_ded / (1024.0 * 1024.0 * 1024.0),
+                d_budget / (1024.0 * 1024.0 * 1024.0),
+                d_usage / (1024.0 * 1024.0 * 1024.0),
+                pdh_used / (1024.0 * 1024.0 * 1024.0),
+                other_used / (1024.0 * 1024.0 * 1024.0),
+                eff_avail / (1024.0 * 1024.0 * 1024.0),
+                raw_hal_avail / (1024.0 * 1024.0 * 1024.0),
+                tightened ? " [TIGHTENED]" : "");
+      }
+      if (hal_total == 0) hal_total = d_ded;
+      if (hal_avail == 0 || eff_avail < hal_avail) hal_avail = eff_avail;
+    }
+  }
+#endif
+  if (out_total) *out_total = hal_total;
+  if (out_avail) *out_avail = hal_avail;
   return 0;
 }
 

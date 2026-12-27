@@ -4717,12 +4717,17 @@ static uint64_t resolve_vram_budget_bytes(hrx_hal_runtime_t* rt, int budget_mb, 
   }
 #endif
   if (ok) {
+    uint64_t other_used = 0;
+    const bool has_other = (hrx_hal_last_vram_other_used(&other_used) != 0);
 #ifdef __linux__
     // Linux KFD has no WDDM display-manager reserve: tighten default margin (384 MiB on >=12 GiB).
     uint64_t margin_mb = (avail >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 384ULL : 512ULL;
 #else
-    // Round 10c: tighten default margin on >=12 GiB GPUs (768 MiB vs 1536 MiB) to reduce GTT offload.
-    uint64_t margin_mb = (avail >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 768ULL : 1024ULL;
+    // On Windows, when PDH already subtracted other processes' Dedicated VRAM,
+    // use 384 MiB for residual WDDM/driver reserve to avoid double-subtracting.
+    uint64_t margin_mb = has_other
+        ? ((avail >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 384ULL : 512ULL)
+        : ((avail >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 768ULL : 1024ULL);
 #endif
     if (const char* em = std::getenv("STRATA_HRX_VRAM_MARGIN_MB")) {
       int v = std::atoi(em);
@@ -4731,9 +4736,17 @@ static uint64_t resolve_vram_budget_bytes(hrx_hal_runtime_t* rt, int budget_mb, 
     const uint64_t kMargin = margin_mb * 1024ULL * 1024ULL;
     uint64_t b = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
     if (log_fp) {
-      std::fprintf(log_fp, "[VRAM] %s observed total=%.3f GiB, avail=%.3f GiB (margin=%llu MiB) -> auto budget=%.3f GiB\n",
-                   src_tag, tot / (1024.0 * 1024.0 * 1024.0), avail / (1024.0 * 1024.0 * 1024.0),
-                   (unsigned long long)margin_mb, b / (1024.0 * 1024.0 * 1024.0));
+      if (has_other) {
+        std::fprintf(log_fp,
+                     "[VRAM] %s+DXGI+PDH observed total=%.3f GiB, avail=%.3f GiB (other_procs=%.3f GiB, margin=%llu MiB) -> auto budget=%.3f GiB\n",
+                     src_tag, tot / (1024.0 * 1024.0 * 1024.0), avail / (1024.0 * 1024.0 * 1024.0),
+                     other_used / (1024.0 * 1024.0 * 1024.0),
+                     (unsigned long long)margin_mb, b / (1024.0 * 1024.0 * 1024.0));
+      } else {
+        std::fprintf(log_fp, "[VRAM] %s observed total=%.3f GiB, avail=%.3f GiB (margin=%llu MiB) -> auto budget=%.3f GiB\n",
+                     src_tag, tot / (1024.0 * 1024.0 * 1024.0), avail / (1024.0 * 1024.0 * 1024.0),
+                     (unsigned long long)margin_mb, b / (1024.0 * 1024.0 * 1024.0));
+      }
     }
     return b;
   }
