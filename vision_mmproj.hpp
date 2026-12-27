@@ -133,7 +133,8 @@ inline bool read_gguf_str(FILE* fp, std::string& out) {
   return true;
 }
 
-inline bool skip_gguf_val(FILE* fp, uint32_t vtype) {
+inline bool skip_gguf_val(FILE* fp, uint32_t vtype, int depth = 0) {
+  if (depth > 8) return false;
   switch (vtype) {
     case 0: case 1: case 7: { uint8_t v; return read_pod(fp, v); }
     case 2: case 3: { uint16_t v; return read_pod(fp, v); }
@@ -144,8 +145,10 @@ inline bool skip_gguf_val(FILE* fp, uint32_t vtype) {
       uint32_t elem_t = 0;
       uint64_t n = 0;
       if (!read_pod(fp, elem_t) || !read_pod(fp, n)) return false;
+      if (elem_t == 9 && depth >= 7) return false;
+      if (n > (1ULL << 26)) return false;
       for (uint64_t i = 0; i < n; ++i) {
-        if (!skip_gguf_val(fp, elem_t)) return false;
+        if (!skip_gguf_val(fp, elem_t, depth + 1)) return false;
       }
       return true;
     }
@@ -2247,9 +2250,9 @@ struct VisionMmprojEngine {
     for (uint64_t i = 0; i < n_tensors; ++i) {
       GgufTensorInfo ti;
       uint32_t nd = 0;
-      if (!read_gguf_str(fp, ti.name) || !read_pod(fp, nd)) {
+      if (!read_gguf_str(fp, ti.name) || !read_pod(fp, nd) || nd > 4u) {
         std::fclose(fp);
-        err = "Failed reading mmproj tensor header";
+        err = "Failed reading mmproj tensor header (or nd > 4)";
         return false;
       }
       ti.dims.resize(nd);
@@ -2265,7 +2268,26 @@ struct VisionMmprojEngine {
     uint64_t pos = tell64(fp);
     uint64_t align = (alignment > 0) ? static_cast<uint64_t>(alignment) : 32ULL;
     data_offset = ((pos + align - 1ULL) / align) * align;
+    seek64(fp, 0);
+    uint64_t fsz = 0;
+#ifdef _WIN32
+    _fseeki64(fp, 0, SEEK_END);
+    long long endp = _ftelli64(fp);
+    fsz = endp > 0 ? static_cast<uint64_t>(endp) : 0ULL;
+#else
+    fseeko(fp, 0, SEEK_END);
+    off_t endp = ftello(fp);
+    fsz = endp > 0 ? static_cast<uint64_t>(endp) : 0ULL;
+#endif
     std::fclose(fp);
+    for (const auto& kv : tmeta) {
+      const auto& ti = kv.second;
+      uint64_t nb = ti.nbytes();
+      if (data_offset > fsz || ti.offset > fsz - data_offset || nb > fsz - data_offset - ti.offset) {
+        err = "mmproj tensor out of file bounds: " + kv.first;
+        return false;
+      }
+    }
 
     cfg.has_class_embd = (tmeta.find("v.class_embd") != tmeta.end());
     cfg.has_pre_ln = (tmeta.find("v.pre_ln.weight") != tmeta.end());

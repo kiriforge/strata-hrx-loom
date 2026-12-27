@@ -9,7 +9,7 @@ This project interacts with or references the following third-party software and
    - Linux runtime requirements noted by upstream `hrx-loom`: `x86-64`, `glibc >= 2.39`, `libstdc++` providing `GLIBCXX_3.4.31` (e.g., Ubuntu 24.04+).
 
 2. **GGUF / ggml quantization formats and lookup tables (`ggml_quant_tables_all.h`)**
-   - Standard block layouts and i-quant lookup tables (`Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `IQ1_M`) compatible with `ggml` / `llama.cpp`.
+   - Standard block layouts and i-quant lookup tables (`Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q3_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `IQ1_M`, `MXFP4`) compatible with `ggml` / `llama.cpp`.
    - Upstream: `ggml-org/llama.cpp` (MIT License).
    - Upstream copyright & license notice:
 

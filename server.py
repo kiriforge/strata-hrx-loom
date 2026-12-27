@@ -62,7 +62,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.3.1"
 OPEN_THINK_TAG = "<think>"
 CLOSE_THINK_TAG = "</think>"
 MUSE_BOS_TAG = "<|begin_of_text|>"
@@ -3047,7 +3047,7 @@ def _run_self_test() -> int:
         m_httpd.server_close()
 
     # 9. v0.1.0 alias, auto-unload, /api/unload, tools/tool_calls, reasoning_effort, timings, Anthropic /v1/messages
-    assert SERVER_VERSION == "0.3.0"
+    assert SERVER_VERSION == "0.3.1"
     assert _parse_reasoning_effort({"reasoning_effort": "off"}) == "off"
     assert _parse_reasoning_effort({"reasoning_effort": "HIGH"}) == "high"
     p_eff_off = format_chat_prompt([{"role": "user", "content": "hi"}], arch="qwen4exp", reasoning_effort="off")

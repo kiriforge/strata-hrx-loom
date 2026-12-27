@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <direct.h>
@@ -15,6 +16,7 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -315,8 +317,14 @@ static inline int hrx_kcache_cleanup_stale_tmp(const char* dir) {
   WIN32_FIND_DATAA fd;
   HANDLE h = FindFirstFileA(pat, &fd);
   if (h == INVALID_HANDLE_VALUE) return 0;
+  FILETIME now_ft;
+  GetSystemTimeAsFileTime(&now_ft);
+  uint64_t now_100ns = ((uint64_t)now_ft.dwHighDateTime << 32) | (uint64_t)now_ft.dwLowDateTime;
+  const uint64_t stale_100ns = 300ULL * 10000000ULL;
   do {
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    uint64_t mtime_100ns = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)fd.ftLastWriteTime.dwLowDateTime;
+    if (now_100ns > mtime_100ns && (now_100ns - mtime_100ns) < stale_100ns) continue;
     char full[1100];
     int fn = (dir[dlen - 1] == '\\' || dir[dlen - 1] == '/')
                  ? snprintf(full, sizeof(full), "%s%s", dir, fd.cFileName)
@@ -327,6 +335,7 @@ static inline int hrx_kcache_cleanup_stale_tmp(const char* dir) {
 #else
   DIR* d = opendir(dir);
   if (!d) return 0;
+  time_t now_t = time(NULL);
   struct dirent* ent;
   while ((ent = readdir(d)) != NULL) {
     size_t nlen = strlen(ent->d_name);
@@ -335,7 +344,11 @@ static inline int hrx_kcache_cleanup_stale_tmp(const char* dir) {
     int fn = (dir[dlen - 1] == '/')
                  ? snprintf(full, sizeof(full), "%s%s", dir, ent->d_name)
                  : snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
-    if (fn > 0 && (size_t)fn < sizeof(full) && remove(full) == 0) ++removed;
+    if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+    struct stat st;
+    if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    if (now_t > 0 && st.st_mtime <= now_t && (now_t - st.st_mtime) < 300) continue;
+    if (remove(full) == 0) ++removed;
   }
   closedir(d);
 #endif
@@ -451,12 +464,16 @@ static inline int hrx_kcache_write_atomic_no_mkdir(const char* path,
   }
 
 #ifdef _WIN32
+  static volatile LONG s_tmp_seq = 0;
   unsigned long pid_val = (unsigned long)_getpid();
+  unsigned long seq_val = (unsigned long)InterlockedIncrement(&s_tmp_seq);
 #else
+  static unsigned long s_tmp_seq = 0;
   unsigned long pid_val = (unsigned long)getpid();
+  unsigned long seq_val = __atomic_add_fetch(&s_tmp_seq, 1UL, __ATOMIC_RELAXED);
 #endif
   char tmp_path[1100];
-  int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.%lu.tmp", path, pid_val);
+  int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.%lu.%lu.tmp", path, pid_val, seq_val);
   if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
     errno = EINVAL;
     return -1;
@@ -472,7 +489,18 @@ static inline int hrx_kcache_write_atomic_no_mkdir(const char* path,
   fnv = hrx_kcache_fnv64_update(fnv, hsaco, hsaco_size);
   hrx_kcache_put_u64_le(hdr + 24, fnv);
 
+#ifdef _WIN32
   FILE* f = fopen(tmp_path, "wb");
+#else
+  int tfd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+  FILE* f = (tfd >= 0) ? fdopen(tfd, "wb") : NULL;
+  if (tfd >= 0 && !f) {
+    int e = errno;
+    close(tfd);
+    remove(tmp_path);
+    errno = e;
+  }
+#endif
   if (!f) return -1;
   size_t w1 = fwrite(hdr, 1, sizeof(hdr), f);
   size_t w2 = fwrite(hsaco, 1, hsaco_size, f);

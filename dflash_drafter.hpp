@@ -346,13 +346,15 @@ inline void build_dflash2_tree_m16(
         s = final_softcap * std::tanh(s / final_softcap);
       }
       s *= inv_temp;
+      if (!std::isfinite(s)) s = -1e30f;
       scores[v] = s;
       if (v == 0 || s > max_s) max_s = s;
     }
 
     float sum_exp = 0.0f;
     for (uint32_t v = 0; v < top_k; ++v) {
-      sum_exp += std::exp(scores[v] - max_s);
+      float e = std::exp(scores[v] - max_s);
+      if (std::isfinite(e)) sum_exp += e;
     }
     float log_z = max_s + std::log(std::max(sum_exp, 1e-30f));
 
@@ -1768,12 +1770,17 @@ struct DFlashDrafter {
                         : (draft_use_q8_pipe ? "df_noncausal_gqa_q8_1_f32kv" : "df_noncausal_gqa_f16_f32kv");
     auto* k_gqa_nc = get_kernel("dflash_ops.loom", dbc, gqa_sym);
 
-    auto emit_df_q8_gemm = [&](const dt::DenseTensorDesc& ti, hrx_hal_buffer_t* wb, hrx_hal_buffer_t* xq8, hrx_hal_buffer_t* y, hrx_hal_buffer_t* xf32) {
+    auto emit_df_q8_gemm_to = [&](std::vector<dt::DenseTransformerEngine::DispatchItem>& dst,
+                                const dt::DenseTensorDesc& ti, hrx_hal_buffer_t* wb, hrx_hal_buffer_t* xq8,
+                                hrx_hal_buffer_t* y, hrx_hal_buffer_t* xf32) {
       if (draft_use_i8 && dt::DenseTransformerEngine::is_wmma_i8_16x16_type(ti.type, ti.dims[0], ti.dims[1], B)) {
-        target_eng.emit_pf_wmma_i8_gemm(draft_items, ti, wb, xq8, y, dr_meta, B);
+        target_eng.emit_pf_wmma_i8_gemm(dst, ti, wb, xq8, y, dr_meta, B);
       } else {
-        target_eng.emit_pf_gemm_ex(draft_items, ti, wb, xq8, y, xf32, dr_meta, B, true);
+        target_eng.emit_pf_gemm_ex(dst, ti, wb, xq8, y, xf32, dr_meta, B, true);
       }
+    };
+    auto emit_df_q8_gemm = [&](const dt::DenseTensorDesc& ti, hrx_hal_buffer_t* wb, hrx_hal_buffer_t* xq8, hrx_hal_buffer_t* y, hrx_hal_buffer_t* xf32) {
+      emit_df_q8_gemm_to(draft_items, ti, wb, xq8, y, xf32);
     };
 
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
@@ -1953,11 +1960,7 @@ struct DFlashDrafter {
       ti.dims[1] = (uint64_t)vocab_rows;
       if (use_q8_lm_head) {
         push_item(dst_items, k_norm_q8_f16, {dr_x, b_output_norm, dr_q8_embd, dr_x_f16, b_params_norm, dr_meta});
-        auto saved = std::move(draft_items);
-        draft_items = std::move(dst_items);
-        emit_df_q8_gemm(ti, lm_w_buf, dr_q8_embd, dr_logits, dr_xn);
-        dst_items = std::move(draft_items);
-        draft_items = std::move(saved);
+        emit_df_q8_gemm_to(dst_items, ti, lm_w_buf, dr_q8_embd, dr_logits, dr_xn);
       } else {
         push_item(dst_items, k_norm_f16, {dr_x, b_output_norm, dr_x_f16, b_params_norm, dr_meta});
         emit_wmma(dst_items, ti, lm_w_buf, dr_x_f16, dr_logits, dr_meta, B, target_eng);

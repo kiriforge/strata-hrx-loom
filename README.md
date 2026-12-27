@@ -2,7 +2,7 @@
 
 **English** | [日本語 (README.ja.md)](README.ja.md)
 
-[![Version](https://img.shields.io/badge/version-v0.3.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v0.3.1-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://img.shields.io/badge/CI-offline%20%2B%20hygiene-informational.svg)](.github/workflows/ci.yml)
 
@@ -16,7 +16,7 @@ It executes **Qwen4-35B-A3B** (MoE + PLE + MTP), **Meta Muse Glimmer 1.5 30B** (
 - **Reusable `SpeculativeGate` + `blk.40` MTP `T=4` zero-snapshot verification + zero-VRAM `SuffixDrafter`**
 - **Automatic VRAM overflow offloading** (VRAM → GTT host-shared memory → reusable DMA staging) & **single-file embedded PLE detection**
 - **Zero-dependency OpenAI-compatible API server** (`server.py`, Python stdlib only) with `tools`/`tool_calls`, `reasoning_content` separation, Prefix Cache, `--auto-unload`, `POST /api/unload`, and a lightweight Anthropic `POST /v1/messages` adapter
-- **Multi-target portability gate** (`verify_gate.py`): 20 `.loom` modules validated across `amdgpu:gfx1201` (Wave32), `amdgpu:gfx11-generic` (Wave32), and `amdgpu:gfx942` (Wave64)
+- **Multi-target portability gate** (`verify_gate.py`): 92 `.loom` modules validated across `amdgpu:gfx1201` (Wave32), `amdgpu:gfx11-generic` (Wave32), and `amdgpu:gfx942` (Wave64)
 
 ---
 
@@ -156,8 +156,8 @@ If other programs use so much VRAM that the KV cache has to move to system memor
 No full ROCm installation is required (Linux `x86_64`, `glibc >= 2.39` / Ubuntu 24.04+, standard kernel `amdgpu`/`KFD` driver only; standard Python 3 only when running the HTTP server).
 
 ```bash
-tar xzf strata-hrx-loom-v0.3.0-linux-x64.tar.gz
-cd strata-hrx-loom-v0.3.0-linux-x64
+tar xzf strata-hrx-loom-v0.3.1-linux-x64.tar.gz
+cd strata-hrx-loom-v0.3.1-linux-x64
 ./strata --model /path/to/model.gguf --prompt "Hello" --max-tokens 128
 ```
 
@@ -239,7 +239,7 @@ $env:PATH = "<path-to>/hrx-loom-bin;$env:PATH"
 | `--offload <auto\|gtt\|staging\|none>` | `STRATA_HRX_OFFLOAD` | Overflow offloading policy (default `auto`) |
 | `--serve-stdio` | — | Resident JSON-lines worker mode (`health` / `generate` / `quit`) |
 | `--json-out <file.json>` | — | Output metrics, `generated_ids`, and `oracle_top5` |
-| `--version` / `--help` | — | Print version (`0.3.0`) or help |
+| `--version` / `--help` | — | Print version (`0.3.1`) or help |
 
 Additional tuning/debug env vars: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1|0` (default `1`), `STRATA_HRX_INST_PREFETCH=0..255` (gfx12: instruction prefetch limit in 128-byte units, default `255` = whole kernel), `STRATA_HRX_FAST_NORM=0|1|2` (decode norm: generic / fast / gfx12 version, default `2` on gfx12), `STRATA_HRX_PF_WS_ALIAS=0|1` (prefill scratch buffers with disjoint lifetimes share memory, default on), `STRATA_HRX_PF_CHUNK_AUTO_WS=0|1` (size the prefill chunk from the actual workspace and free VRAM, default on), `STRATA_HRX_PF_WS_MARGIN_MIB=64..2048` (VRAM kept free by that sizing, default 192), `STRATA_HRX_GPU_TOPK=0|1` (`temp > 0` with `1 <= top_k <= 128`: select the candidates on the GPU, default on; same tokens for the same seed), `STRATA_HRX_FAST_ATTN=0|1` (gfx12 decode attention with 4 tokens in flight per wave, default on for layers whose KV cache is in VRAM), `STRATA_HRX_SWA_CAP=N` (rows a sliding-window layer keeps, default window + max(prefill chunk, 512) rounded up to 64), `STRATA_HRX_SWA_KV_Q8=0|1` (8-bit KV cache for sliding-window layers only, default off; changes the output), `STRATA_HRX_READ_AHEAD=KiB` (gfx12: next weights read into L2 behind small decode kernels, default `1024`, `0` = off), `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`, `STRATA_HRX_DF_TREE=1|0` (default `1`), `STRATA_HRX_DF_TREE_TEMP` (default `1.0`), `STRATA_HRX_DF_TREE_MAX_BRANCH` (default `4`), `STRATA_HRX_DF_FUSE_INJ_DRAFT=1|0` (default `1`), `STRATA_HRX_EMBED_CACHE=1|0` (default `1`), `STRATA_HRX_VRAM_MARGIN_MB` (default `768` on `>=12 GiB`), `STRATA_HRX_PF_WMMA_FP8=0|1` (experimental opt-in, default `0`), `STRATA_HRX_PF_WMMA_FP8_FAST=0|1` (opt-in, default `0`), `STRATA_HRX_KV_TYPE` (supports `q4rot` for Dense & Qwen4 QSA), `STRATA_HRX_KV_FP8_PAD_BYTES` (opt-in, default `0`), `STRATA_HRX_SLRU_SLOTS=auto|<N>|0` (default `auto`), `STRATA_HRX_DV_TIER1` (opt-in `TwoTierVocabIndex`, default `0`), `STRATA_HRX_FUSED_ROUTER_MWG` (default ON on Qwen4, opt-in default OFF on Dense MoE), `STRATA_HRX_HC_UP_Q8_T4` / `STRATA_HRX_MOE_GU_Q8` / `STRATA_HRX_MOE_GU_Q8_T4` / `STRATA_HRX_SHEXP_KQ_FUSE` / `STRATA_HRX_SHEXP_IQ_FUSE` (default `1`), `STRATA_HRX_FA2_HD128_TRANSPOSED=0|1` / `STRATA_HRX_FA2_HD128_TR_1P=0|1` (opt-in, default `0`).
 
@@ -284,7 +284,7 @@ python -m py_compile server.py verify_gate.py
 python server.py --self-test
 python verify_gate.py --self-test
 
-# Multi-target Loom compile gate (CPU only, all 20 .loom files)
+# Multi-target Loom compile gate (CPU only, all 92 .loom files)
 export STRATA_HRX_LOOM_BIN_DIR=/path/to/hrx-loom-bin
 python verify_gate.py --compile-only
 

@@ -6,8 +6,8 @@
 ```powershell
 python tools\strata_vlm_server.py `
   --exe .\build\Release\strata_hrx_mtp.exe `
-  --model D:\models\Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf `
-  --mmproj D:\models\mmproj-Qwen2.5-VL-7B-f16.gguf `
+  --model <path-to>/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf `
+  --mmproj <path-to>/mmproj-Qwen2.5-VL-7B-f16.gguf `
   --image-max-pixels 589824 `
   --kv-type q8_0 `
   --host 127.0.0.1 `
@@ -30,7 +30,7 @@ python tools\strata_vlm_server.py `
 | `--kv-type` | `f16` | KV cache precision (`f16` or `q8_0`). |
 
 ## Supported Image Inputs
-- Local file paths & `file://` URIs (Windows `file:///C:/...`, POSIX `file:///...`, `%XX` UTF-8 percent-encoding)
+- Local file paths & `file://` URIs (Windows `file:///<drive>:/...`, POSIX `file:///...`, `%XX` UTF-8 percent-encoding)
 - Base64 data URIs (`data:image/png;base64,...`, `data:image/jpeg;base64,...`, `data:image/bmp;base64,...`)
 - Remote `http(s)://` URLs (when `--allow-remote-images` is enabled)
 - Formats: Baseline JPEG (with EXIF Orientation 1–8 auto-rotation), 8-bit & 16-bit PNG, 24/32-bit BMP, PPM P6.

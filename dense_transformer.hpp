@@ -7756,6 +7756,7 @@ struct DenseTransformerEngine {
                    {s.attn_out, s.q8_qdim, s.meta});
             }
           } else if (hrx_hal_runtime_is_gfx12(rt) != 0 &&
+                     pf_fp8_pad == 0 &&
                      ((((l_hd == 512 && env_flag("STRATA_HRX_FA2_HD512", true)) ||
                         (l_hd == 256 && env_flag("STRATA_HRX_FA2_HD256_Q4ROT", true)) ||
                         (l_hd == 128 && env_flag("STRATA_HRX_FA2_HD128_Q4ROT", true))) && layer_kv_type(l) == KV_Q4ROT) ||
@@ -8980,6 +8981,12 @@ struct DenseTransformerEngine {
     }
     const bool i8 = (use_pf_wmma && use_pf_wmma_i8() && hrx_hal_runtime_is_gfx12(rt) != 0);
     const bool fp8 = (!i8 && use_pf_wmma && use_pf_wmma_fp8() && hrx_hal_runtime_is_gfx12(rt) != 0);
+    const bool su = [&]() {
+      if (i8 || fp8 || !use_pf_wmma || hrx_hal_runtime_is_gfx12(rt) == 0) return false;
+      const char* esu = std::getenv("STRATA_HRX_PF_STREAM_UNPACK");
+      int m = (esu && *esu) ? std::atoi(esu) : 1;
+      return (m == 1 || m == 2);
+    }();
     const bool alias = use_pf_ws_alias();
     const uint64_t embd = cfg.n_embd;
     const uint64_t qdim = cfg.max_q_dim();
@@ -9013,11 +9020,13 @@ struct DenseTransformerEngine {
     if (use_pf_wmma) {
       b += embd * 2ULL;                      // pf_x_f16
       b += (alias ? ff_q_dim : (qdim + nff)) * 2ULL; // pf_ff_f16 (+ pf_qdim_f16 if unaliased)
-      if (fp8) {
+      if (fp8 || su) {
         b += embd;                           // pf_x_f8
         b += alias ? ff_q_dim : (qdim + nff); // pf_ff_f8 (+ pf_qdim_f8 if unaliased)
         b += 4ULL;                           // pf_x_scale
-        b += std::max<uint64_t>({embd / 32ULL, qdim / 32ULL, nff / 32ULL, 1ULL}) * 4ULL; // pf_x_sum32
+        if (fp8) {
+          b += std::max<uint64_t>({embd / 32ULL, qdim / 32ULL, nff / 32ULL, 1ULL}) * 4ULL; // pf_x_sum32
+        }
       }
     }
     if (has_ple) {
@@ -9052,7 +9061,7 @@ struct DenseTransformerEngine {
     pf_use_i8 = (use_pf_wmma && use_pf_wmma_i8() && pf_max_m >= 64 && hrx_hal_runtime_is_gfx12(rt) != 0);
     pf_use_fp8 = (!pf_use_i8 && use_pf_wmma && use_pf_wmma_fp8() && pf_max_m >= 128 && hrx_hal_runtime_is_gfx12(rt) != 0);
     pf_stream_unpack = 0;
-    if (use_pf_wmma && pf_max_m >= 128 && hrx_hal_runtime_is_gfx12(rt) != 0) {
+    if (!pf_use_i8 && !pf_use_fp8 && use_pf_wmma && pf_max_m >= 128 && hrx_hal_runtime_is_gfx12(rt) != 0) {
       const char* esu = std::getenv("STRATA_HRX_PF_STREAM_UNPACK");
       int m = (esu && *esu) ? std::atoi(esu) : 1;
       if (m == 1 || m == 2) pf_stream_unpack = m;
@@ -9259,10 +9268,25 @@ struct DenseTransformerEngine {
     pf_initialized = true;
   }
 
+  static size_t get_su_min_m() {
+    static const size_t cached = []() -> size_t {
+      const char* e = std::getenv("STRATA_HRX_SU_MIN_M");
+      if (!e || !*e) return 128ULL;
+      char* endp = nullptr;
+      errno = 0;
+      long long v = std::strtoll(e, &endp, 10);
+      if (errno != 0 || endp == e || *endp != '\0' || v < 0) return 128ULL;
+      return (size_t)v;
+    }();
+    return cached;
+  }
+
   void ensure_pf_full_f16_cmd(FILE* log_fp) {
     if (pf_full_cmd_f16 || !pf_full_cmd || pf_stream_unpack <= 0) return;
     PfScratch s_f16 = make_pf_scratch();
     s_f16.stream_unpack = 0;
+    s_f16.force_fp8 = false;
+    s_f16.force_i8 = false;
     pf_full_items_f16.clear();
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
       auto& lw = layers[l];
@@ -9270,6 +9294,14 @@ struct DenseTransformerEngine {
                        has_attn_gate ? lw.wgate : nullptr);
     }
     pf_full_cmd_f16 = compile_pf_minbar(pf_full_items_f16, pf_full_descs_f16, "PF-DENSE-FULL-F16", log_fp);
+  }
+
+  hrx_hal_cmdbuf_t* select_pf_cmd_for_chunk(size_t chunk, FILE* log_fp) {
+    if (pf_full_cmd && pf_stream_unpack > 0 && chunk < get_su_min_m()) {
+      ensure_pf_full_f16_cmd(log_fp);
+      if (pf_full_cmd_f16) return pf_full_cmd_f16;
+    }
+    return pf_full_cmd;
   }
 
   int32_t prefill_tokens(const int32_t* tokens, size_t count, int32_t start_pos,
@@ -9293,6 +9325,8 @@ struct DenseTransformerEngine {
     char err[512] = {};
     double gpu_us_total = 0.0;
     std::vector<float> h_flat;
+    hrx_hal_cmdbuf_t* last_pf_cmd = pf_full_cmd;
+    size_t last_pf_chunk = (size_t)pf_max_m;
     size_t off = 0;
     while (off < count) {
       size_t chunk = std::min<size_t>((size_t)pf_max_m, count - off);
@@ -9311,18 +9345,9 @@ struct DenseTransformerEngine {
         }
       }
       int32_t meta[4] = {(int32_t)chunk, start_pos + (int32_t)off, cfg.max_seq, 0};
-      const size_t su_min_m = []() -> size_t {
-        if (const char* e = std::getenv("STRATA_HRX_SU_MIN_M")) {
-          int v = std::atoi(e);
-          if (v >= 0) return (size_t)v;
-        }
-        return 128ULL;
-      }();
-      hrx_hal_cmdbuf_t* active_pf_cmd = pf_full_cmd;
-      if (pf_full_cmd && pf_stream_unpack > 0 && !df_enabled && chunk < su_min_m) {
-        ensure_pf_full_f16_cmd(log_fp);
-        if (pf_full_cmd_f16) active_pf_cmd = pf_full_cmd_f16;
-      }
+      hrx_hal_cmdbuf_t* active_pf_cmd = select_pf_cmd_for_chunk(chunk, log_fp);
+      last_pf_cmd = active_pf_cmd;
+      last_pf_chunk = chunk;
       const bool use_pf_io_multi = (active_pf_cmd != nullptr) && !df_enabled && env_flag("STRATA_HRX_PF_IO_MULTI", true);
       if (use_pf_io_multi) {
         hrx_hal_host_write_t writes[3] = {};
@@ -9380,10 +9405,13 @@ struct DenseTransformerEngine {
       off += chunk;
     }
 
-    if (profile_pf_ops && !pf_ops_profiled && pf_full_cmd && !pf_full_descs.empty()) {
+    const auto& prof_descs = (last_pf_cmd == pf_full_cmd_f16 && !pf_full_descs_f16.empty())
+                                 ? pf_full_descs_f16
+                                 : pf_full_descs;
+    if (profile_pf_ops && !pf_ops_profiled && last_pf_cmd && !prof_descs.empty()) {
       pf_ops_profiled = true;
       std::unordered_map<std::string, std::vector<hrx_hal_dispatch_desc_t>> groups;
-      for (const auto& d : pf_full_descs) {
+      for (const auto& d : prof_descs) {
         auto dd = d;
         dd.barrier_after = 0;
         groups[kernel_sym[d.kernel]].push_back(dd);
@@ -9409,7 +9437,8 @@ struct DenseTransformerEngine {
       std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.p50_ms > b.p50_ms; });
       double sum_ms = 0.0;
       for (const auto& r : rows) sum_ms += r.p50_ms;
-      std::printf("\n=== [PROFILE-PF-OPS] DENSE (last chunk, M=%d, 1w+3r, barrier_mode=1) ===\n", pf_max_m);
+      std::printf("\n=== [PROFILE-PF-OPS] DENSE (last chunk, M=%zu, %s, 1w+3r, barrier_mode=1) ===\n",
+                  last_pf_chunk, (last_pf_cmd == pf_full_cmd_f16) ? "F16" : "DEF");
       for (const auto& r : rows) {
         double pct = sum_ms > 0.0 ? (100.0 * r.p50_ms / sum_ms) : 0.0;
         std::printf("  %-38s  cnt=%3zu  p50=%7.3f ms (%5.1f%%)  min=%7.3f ms\n",
@@ -9486,8 +9515,9 @@ struct DenseTransformerEngine {
         std::exit(1);
       }
       double u = 0.0;
-      if (pf_full_cmd) {
-        if (hrx_hal_cmdbuf_execute(rt, pf_full_cmd, &u, err, sizeof(err)) != 0) {
+      hrx_hal_cmdbuf_t* active_pf_cmd = select_pf_cmd_for_chunk(chunk, log_fp);
+      if (active_pf_cmd) {
+        if (hrx_hal_cmdbuf_execute(rt, active_pf_cmd, &u, err, sizeof(err)) != 0) {
           std::fprintf(stderr, "FATAL [DT-PF] pf_full_cmd exec (emb): %s\n", err);
           std::exit(1);
         }

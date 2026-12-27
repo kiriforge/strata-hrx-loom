@@ -1,6 +1,6 @@
 #pragma once
 // CPU builder for Qwen4 MTP 1-bit Sign Shortlist index (lossless 248K draft lm_head).
-// Matches kernels/qwen4_mtp_shortlist.loom bit-packing layout 1:1.
+// Matches kernels/qwen4_mtp_shortlist_gfx12.loom bit-packing layout 1:1.
 //
 // In @mtp_sl_score_blocks:
 //   signs layout: [64][vocab] uint32_t  (signs[w * vocab + col])
@@ -244,12 +244,16 @@ inline std::vector<float> ref_score_cols(const ShortlistIndex& idx, const float*
   std::vector<float> xw(x_f32, x_f32 + kDim);
   fwht128_blocks(xw.data(), kDim);
   float peak = 0.0f;
-  for (uint32_t d = 0; d < kDim; ++d) peak = std::max(peak, std::fabs(xw[d]));
+  for (uint32_t d = 0; d < kDim; ++d) {
+    float a = std::isfinite(xw[d]) ? std::fabs(xw[d]) : 0.0f;
+    peak = std::max(peak, a);
+  }
   const float scale = 127.0f / std::max(peak, 1.0e-10f);
   std::vector<int8_t> xq(kDim);
   int32_t xsum = 0;
   for (uint32_t d = 0; d < kDim; ++d) {
-    int32_t q = (int32_t)std::lround(xw[d] * scale);
+    float v = std::isfinite(xw[d]) ? (xw[d] * scale) : 0.0f;
+    int32_t q = (int32_t)std::lround(std::clamp(v, -127.0f, 127.0f));
     q = std::clamp(q, -127, 127);
     xq[d] = (int8_t)q;
     xsum += q;

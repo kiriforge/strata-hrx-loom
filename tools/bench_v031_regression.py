@@ -334,9 +334,12 @@ def run_self_test() -> int:
         "cache_off_vs_warm": {"cache_off": runs[0], "cache_warm": runs[1]},
     })
     assert "3592.98" in md and "92.0" in md, md
-    cmd = build_cmd(Path("build/strata_hrx_mtp"), Path("/models/test.gguf"), ["--dp4a-ultra"], Path("/tmp/out.json"))
-    assert cmd[:3] == ["build/strata_hrx_mtp", "--model", "/models/test.gguf"], cmd
-    assert cmd[-2:] == ["--json-out", "/tmp/out.json"], cmd
+    exe_p = Path("build/strata_hrx_mtp")
+    mdl_p = Path("/models/test.gguf")
+    out_p = Path("/tmp/out.json")
+    cmd = build_cmd(exe_p, mdl_p, ["--dp4a-ultra"], out_p)
+    assert cmd[:3] == [str(exe_p), "--model", str(mdl_p)], cmd
+    assert cmd[-2:] == ["--json-out", str(out_p)], cmd
     sel_t, _ = select_target_and_dflash(
         [Path("/m/A-IQ3_XXS.gguf"), Path("/m/B-Q4_K_XL.gguf")],
         None,

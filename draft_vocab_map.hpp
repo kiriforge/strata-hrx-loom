@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -12,14 +13,13 @@ namespace strata::dv {
 
 // Decode GPT-2 byte-level BPE piece to UTF-8 (self-contained, no global state).
 inline std::string decode_gpt2_piece_utf8(const std::string& raw) {
-  static bool init = false;
-  static int16_t cp_to_byte[512];
-  if (!init) {
-    for (int i = 0; i < 512; ++i) cp_to_byte[i] = -1;
+  static const std::array<int16_t, 512> cp_to_byte = []() {
+    std::array<int16_t, 512> t;
+    t.fill(-1);
     bool used[256] = {};
     auto mark = [&](int b) {
       used[b] = true;
-      cp_to_byte[b] = (int16_t)b;
+      t[b] = (int16_t)b;
     };
     for (int b = '!'; b <= '~'; ++b) mark(b);
     for (int b = 0xA1; b <= 0xAC; ++b) mark(b);
@@ -27,12 +27,12 @@ inline std::string decode_gpt2_piece_utf8(const std::string& raw) {
     int n = 0;
     for (int b = 0; b < 256; ++b) {
       if (!used[b]) {
-        cp_to_byte[256 + n] = (int16_t)b;
+        t[256 + n] = (int16_t)b;
         ++n;
       }
     }
-    init = true;
-  }
+    return t;
+  }();
   std::string out;
   out.reserve(raw.size());
   size_t i = 0;

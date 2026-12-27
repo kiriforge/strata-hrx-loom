@@ -2,7 +2,7 @@
 
 [English (README.md)](README.md) | **日本語**
 
-[![Version](https://img.shields.io/badge/version-v0.3.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v0.3.1-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://img.shields.io/badge/CI-offline%20%2B%20hygiene-informational.svg)](.github/workflows/ci.yml)
 
@@ -13,7 +13,7 @@
 - **再利用可能な `SpeculativeGate`＋`blk.40` MTP `T=4` ゼロスナップショット検証＋ゼロ VRAM `SuffixDrafter`**
 - **VRAM 超過モデルの自動オフロード**（VRAM → GTT ホスト共有メモリ → 再利用 DMA ステージング）および**単一ファイル内蔵 PLE 自動検出**
 - **ゼロ外部依存 OpenAI 互換 API サーバー**（[`server.py`](server.py)、Python 標準ライブラリのみ）：`tools`/`tool_calls`、`reasoning_content` 分離、Prefix Cache、`--alias`、`--auto-unload`、`POST /api/unload`、Anthropic `POST /v1/messages` 互換アダプタ対応
-- **マルチターゲット移植性ゲート**（[`verify_gate.py`](verify_gate.py)）：全 20 `.loom` を `amdgpu:gfx1201`（Wave32）、`amdgpu:gfx11-generic`（Wave32）、`amdgpu:gfx942`（Wave64）で検証
+- **マルチターゲット移植性ゲート**（[`verify_gate.py`](verify_gate.py)）：全 92 `.loom` を `amdgpu:gfx1201`（Wave32）、`amdgpu:gfx11-generic`（Wave32）、`amdgpu:gfx942`（Wave64）で検証
 
 ---
 
@@ -138,8 +138,8 @@
 フル ROCm インストール不要です（Linux `x86_64`、`glibc >= 2.39` / Ubuntu 24.04+、標準カーネル `amdgpu`/`KFD` ドライバのみ。HTTP サーバー利用時のみ標準 Python 3 が必要）。
 
 ```bash
-tar xzf strata-hrx-loom-v0.3.0-linux-x64.tar.gz
-cd strata-hrx-loom-v0.3.0-linux-x64
+tar xzf strata-hrx-loom-v0.3.1-linux-x64.tar.gz
+cd strata-hrx-loom-v0.3.1-linux-x64
 ./strata --model /path/to/model.gguf --prompt "Hello" --max-tokens 128
 ```
 
@@ -221,7 +221,7 @@ $env:PATH = "<path-to>/hrx-loom-bin;$env:PATH"
 | `--offload <auto\|gtt\|staging\|none>` | `STRATA_HRX_OFFLOAD` | 超過層オフロード方式（既定 `auto`） |
 | `--serve-stdio` | — | 常駐 JSON-lines ワーカーモード |
 | `--json-out <file.json>` | — | 計測結果・`generated_ids`・`oracle_top5` 出力 |
-| `--version` / `--help` | — | バージョン（`0.3.0`）・ヘルプ表示 |
+| `--version` / `--help` | — | バージョン（`0.3.1`）・ヘルプ表示 |
 
 その他の環境変数: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1|0`（既定 `1`）, `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`, `STRATA_HRX_KV_TYPE`（Dense / Qwen4 QSA で `q4rot` 対応）, `STRATA_HRX_KV_FP8_PAD_BYTES`（オプトイン、既定 `0`）, `STRATA_HRX_SLRU_SLOTS=auto|<N>|0`（既定 `auto`）, `STRATA_HRX_DV_TIER1`（`TwoTierVocabIndex` オプトイン、既定 `0`）, `STRATA_HRX_PF_WMMA_FP8_FAST=0|1`（オプトイン、既定 `0`）, `STRATA_HRX_FUSED_ROUTER_MWG`（Qwen4 は既定 ON、Dense MoE はオプトイン既定 OFF）, `STRATA_HRX_HC_UP_Q8_T4` / `STRATA_HRX_MOE_GU_Q8` / `STRATA_HRX_MOE_GU_Q8_T4` / `STRATA_HRX_SHEXP_KQ_FUSE` / `STRATA_HRX_SHEXP_IQ_FUSE`（既定 `1`）, `STRATA_HRX_FA2_HD128_TRANSPOSED=0|1` / `STRATA_HRX_FA2_HD128_TR_1P=0|1`（オプトイン、既定 `0`）。
 
@@ -266,7 +266,7 @@ python -m py_compile server.py verify_gate.py
 python server.py --self-test
 python verify_gate.py --self-test
 
-# 全 20 .loom のマルチターゲットコンパイルゲート（CPU のみ）
+# 全 92 .loom のマルチターゲットコンパイルゲート（CPU のみ）
 export STRATA_HRX_LOOM_BIN_DIR=/path/to/hrx-loom-bin
 python verify_gate.py --compile-only
 

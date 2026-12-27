@@ -14,7 +14,7 @@ Examples:
   python tools/check_spills.py
 
   # Audit specific files with an explicit loom bin dir
-  python tools/check_spills.py --loom-bin-dir D:\\llm\\engines\\hrx-loom-venv\\Scripts ^
+  python tools/check_spills.py --loom-bin-dir <path-to-loom-bin-dir> ^
       kernels/prefill_wmma_fp8_gfx12.loom kernels/prefill_wmma_attn_hd512_gfx12.loom
 
   # Fail CI if any kernel spills or fails to compile, saving JSON report

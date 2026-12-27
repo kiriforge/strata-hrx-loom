@@ -4,6 +4,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,9 +36,21 @@
 #endif
 
 static double now_us(void) {
+#ifdef _WIN32
+  static double qpc_inv_us = 0.0;
+  if (qpc_inv_us == 0.0) {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    qpc_inv_us = f.QuadPart > 0 ? (1e6 / (double)f.QuadPart) : 1.0;
+  }
+  LARGE_INTEGER c;
+  QueryPerformanceCounter(&c);
+  return (double)c.QuadPart * qpc_inv_us;
+#else
   struct timespec ts;
-  timespec_get(&ts, TIME_UTC);
+  clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+#endif
 }
 
 // Hybrid spin-then-sleep semaphore wait to avoid OS idle wakeup latency (~0.3-0.4 ms/round).
@@ -46,8 +59,10 @@ static iree_status_t hrx_hal_sem_wait_hybrid(iree_hal_semaphore_t* sem, uint64_t
   static double poll_us_cached = -1.0;
   if (poll_us_cached < 0.0) {
     const char* ep = getenv("STRATA_HRX_POLL_US");
-    poll_us_cached = (ep && ep[0] != '\0') ? atof(ep) : 30000.0;
-    if (poll_us_cached < 0.0) poll_us_cached = 0.0;
+    double v = (ep && ep[0] != '\0') ? atof(ep) : 30000.0;
+    if (!isfinite(v) || v < 0.0) v = 0.0;
+    if (v > 1000000.0) v = 1000000.0;
+    poll_us_cached = v;
   }
   if (poll_us_cached > 0.0) {
     const double t0 = now_us();
@@ -379,6 +394,9 @@ int hrx_hal_runtime_create(const char* device_uri,
   memset(accesses, 0, sizeof(accesses));
   accesses[0].family = iree_hal_queue_family(rt->dispatch_queue);
   accesses[0].usage = IREE_HAL_BUFFER_USAGE_STORAGE;
+  if (rt->dispatch_queue_has_transfer) {
+    accesses[0].usage |= IREE_HAL_BUFFER_USAGE_TRANSFER;
+  }
   iree_host_size_t access_count = 1;
   if (iree_hal_queue_family(rt->transfer_queue) == accesses[0].family) {
     accesses[0].usage |= IREE_HAL_BUFFER_USAGE_TRANSFER;
@@ -497,7 +515,7 @@ int hrx_hal_runtime_create(const char* device_uri,
 #ifdef STRATA_HRX_VERSION
     const char* base_ver = STRATA_HRX_VERSION;
 #else
-    const char* base_ver = "0.3.0";
+    const char* base_ver = "0.3.1";
 #endif
 #ifdef STRATA_HRX_LOOMC_PATH
     const char* loomc_lib_path = STRATA_HRX_LOOMC_PATH;
@@ -509,9 +527,48 @@ int hrx_hal_runtime_create(const char* device_uri,
 #else
     const char* iree_lib_path = "";
 #endif
+    char loomc_resolved[1100], iree_resolved[1100];
+    const char* loomc_fp_path = loomc_lib_path;
+    const char* iree_fp_path = iree_lib_path;
+    if ((loomc_lib_path[0] && !strchr(loomc_lib_path, '/') && !strchr(loomc_lib_path, '\\')) ||
+        (iree_lib_path[0] && !strchr(iree_lib_path, '/') && !strchr(iree_lib_path, '\\'))) {
+      char exe_dir[1024] = {0};
+#ifdef _WIN32
+      DWORD n = GetModuleFileNameA(NULL, exe_dir, (DWORD)sizeof(exe_dir));
+      if (n > 0 && n < sizeof(exe_dir)) {
+        char* sl1 = strrchr(exe_dir, '\\');
+        char* sl2 = strrchr(exe_dir, '/');
+        char* sl = (sl1 && sl2) ? (sl1 > sl2 ? sl1 : sl2) : (sl1 ? sl1 : sl2);
+        if (sl) *sl = '\0';
+        else exe_dir[0] = '\0';
+      } else {
+        exe_dir[0] = '\0';
+      }
+#else
+      ssize_t n = readlink("/proc/self/exe", exe_dir, sizeof(exe_dir) - 1);
+      if (n > 0) {
+        exe_dir[n] = '\0';
+        char* sl = strrchr(exe_dir, '/');
+        if (sl) *sl = '\0';
+        else exe_dir[0] = '\0';
+      } else {
+        exe_dir[0] = '\0';
+      }
+#endif
+      if (exe_dir[0]) {
+        if (loomc_lib_path[0] && !strchr(loomc_lib_path, '/') && !strchr(loomc_lib_path, '\\')) {
+          if (snprintf(loomc_resolved, sizeof(loomc_resolved), "%s/%s", exe_dir, loomc_lib_path) < (int)sizeof(loomc_resolved))
+            loomc_fp_path = loomc_resolved;
+        }
+        if (iree_lib_path[0] && !strchr(iree_lib_path, '/') && !strchr(iree_lib_path, '\\')) {
+          if (snprintf(iree_resolved, sizeof(iree_resolved), "%s/%s", exe_dir, iree_lib_path) < (int)sizeof(iree_resolved))
+            iree_fp_path = iree_resolved;
+        }
+      }
+    }
     char loomc_fp[64], iree_fp[64];
-    hrx_kcache_file_fingerprint(loomc_lib_path, loomc_fp, sizeof(loomc_fp));
-    hrx_kcache_file_fingerprint(iree_lib_path, iree_fp, sizeof(iree_fp));
+    hrx_kcache_file_fingerprint(loomc_fp_path, loomc_fp, sizeof(loomc_fp));
+    hrx_kcache_file_fingerprint(iree_fp_path, iree_fp, sizeof(iree_fp));
     snprintf(rt->kcache_ver_buf, sizeof(rt->kcache_ver_buf),
              "%s|kcache-v2|prepared-low|loomc=%s|iree=%s",
              base_ver, loomc_fp, iree_fp);
@@ -524,6 +581,7 @@ int hrx_hal_runtime_create(const char* device_uri,
       if (endp && *endp == '\0') max_mb = (uint64_t)v;
     }
     if (max_mb > 0) {
+      if (max_mb > (UINT64_MAX >> 20)) max_mb = (UINT64_MAX >> 20);
       (void)hrx_kcache_prune_dir(rt->kcache_dir, max_mb * 1024ULL * 1024ULL);
     }
   }
@@ -1204,6 +1262,9 @@ static int ensure_spill_pool(hrx_hal_runtime_t* rt, char* err_buf, size_t err_ca
   memset(accesses, 0, sizeof(accesses));
   accesses[0].family = iree_hal_queue_family(rt->dispatch_queue);
   accesses[0].usage = IREE_HAL_BUFFER_USAGE_STORAGE;
+  if (rt->dispatch_queue_has_transfer) {
+    accesses[0].usage |= IREE_HAL_BUFFER_USAGE_TRANSFER;
+  }
   iree_host_size_t access_count = 1;
   if (iree_hal_queue_family(rt->transfer_queue) == accesses[0].family) {
     accesses[0].usage |= IREE_HAL_BUFFER_USAGE_TRANSFER;
@@ -1701,6 +1762,9 @@ int hrx_hal_run_sync_sequence(hrx_hal_runtime_t* rt,
   double t1 = now_us();
   if (out_elapsed_us) *out_elapsed_us = t1 - t0;
   iree_hal_semaphore_release(sem);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "sync_dispatch_arg", err_buf, err_cap);
+  }
   return 0;
 }
 
@@ -2196,6 +2260,14 @@ int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
 
 int hrx_hal_cmdbuf_execute(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
                            double* out_exec_us, char* err_buf, size_t err_cap) {
+  if (!rt || !c) {
+    write_err(err_buf, err_cap, "hrx_hal_cmdbuf_execute: NULL runtime or cmdbuf");
+    return -1;
+  }
+  if (c->io_pending) {
+    write_err(err_buf, err_cap, "hrx_hal_cmdbuf_execute: async IO still in flight");
+    return -1;
+  }
   uint64_t sig_val = ++c->timeline;
   iree_hal_semaphore_list_t sig = {1, &c->sem, &sig_val};
   double te0 = now_us();
@@ -2345,9 +2417,9 @@ int hrx_hal_cmdbuf_wait_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
     return -1;
   }
   iree_status_t st = hrx_hal_sem_wait_hybrid(c->sem, c->io_pending);
-  c->io_pending = 0;
   if (out_total_us) *out_total_us = now_us() - c->io_t0;
   if (!iree_status_is_ok(st)) return fail_status(st, "io_wait", err_buf, err_cap);
+  c->io_pending = 0;
   return 0;
 }
 

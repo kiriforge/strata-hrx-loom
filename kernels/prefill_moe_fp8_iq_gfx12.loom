@@ -2034,7 +2034,12 @@ kernel.def target(@rdna4_w32) @mf8_moe_down_iq2_xs() {
 
       %a_valid = index.cmp ult, %a_row, %mcnt : index
       %a_slot_r = index.add %p, %a_row : index
-      %a_slot = index.assume %a_slot_r [ge(%a_slot_r, 0), lt(%a_slot_r, %max_pairs)] : index
+      %a_slot = scf.if %a_valid -> (index) {
+        %as = index.assume %a_slot_r [ge(%a_slot_r, 0), lt(%a_slot_r, %max_pairs)] : index
+        scf.yield %as : index
+      } else {
+        scf.yield %c0 : index
+      }
       %ar0 = scf.if %a_valid -> (vector<4xi32>) {
         %vl = vector.load %xv_in[%a_slot, %a_koff] : view<[%max_pairs]x[%k_dim]xf8E4M3> -> vector<16xf8E4M3>
         %bc = vector.bitcast %vl : vector<16xf8E4M3> to vector<4xi32>
@@ -2522,7 +2527,12 @@ kernel.def target(@rdna4_w32) @mf8_moe_down_iq2_s() {
 
       %a_valid = index.cmp ult, %a_row, %mcnt : index
       %a_slot_r = index.add %p, %a_row : index
-      %a_slot = index.assume %a_slot_r [ge(%a_slot_r, 0), lt(%a_slot_r, %max_pairs)] : index
+      %a_slot = scf.if %a_valid -> (index) {
+        %as = index.assume %a_slot_r [ge(%a_slot_r, 0), lt(%a_slot_r, %max_pairs)] : index
+        scf.yield %as : index
+      } else {
+        scf.yield %c0 : index
+      }
       %ar0 = scf.if %a_valid -> (vector<4xi32>) {
         %vl = vector.load %xv_in[%a_slot, %a_koff] : view<[%max_pairs]x[%k_dim]xf8E4M3> -> vector<16xf8E4M3>
         %bc = vector.bitcast %vl : vector<16xf8E4M3> to vector<4xi32>
@@ -3010,7 +3020,12 @@ kernel.def target(@rdna4_w32) @mf8_moe_down_iq3_xxs() {
 
       %a_valid = index.cmp ult, %a_row, %mcnt : index
       %a_slot_r = index.add %p, %a_row : index
-      %a_slot = index.assume %a_slot_r [ge(%a_slot_r, 0), lt(%a_slot_r, %max_pairs)] : index
+      %a_slot = scf.if %a_valid -> (index) {
+        %as = index.assume %a_slot_r [ge(%a_slot_r, 0), lt(%a_slot_r, %max_pairs)] : index
+        scf.yield %as : index
+      } else {
+        scf.yield %c0 : index
+      }
       %ar0 = scf.if %a_valid -> (vector<4xi32>) {
         %vl = vector.load %xv_in[%a_slot, %a_koff] : view<[%max_pairs]x[%k_dim]xf8E4M3> -> vector<16xf8E4M3>
         %bc = vector.bitcast %vl : vector<16xf8E4M3> to vector<4xi32>
@@ -3498,7 +3513,12 @@ kernel.def target(@rdna4_w32) @mf8_moe_down_iq3_s() {
 
       %a_valid = index.cmp ult, %a_row, %mcnt : index
       %a_slot_r = index.add %p, %a_row : index
-      %a_slot = index.assume %a_slot_r [ge(%a_slot_r, 0), lt(%a_slot_r, %max_pairs)] : index
+      %a_slot = scf.if %a_valid -> (index) {
+        %as = index.assume %a_slot_r [ge(%a_slot_r, 0), lt(%a_slot_r, %max_pairs)] : index
+        scf.yield %as : index
+      } else {
+        scf.yield %c0 : index
+      }
       %ar0 = scf.if %a_valid -> (vector<4xi32>) {
         %vl = vector.load %xv_in[%a_slot, %a_koff] : view<[%max_pairs]x[%k_dim]xf8E4M3> -> vector<16xf8E4M3>
         %bc = vector.bitcast %vl : vector<16xf8E4M3> to vector<4xi32>

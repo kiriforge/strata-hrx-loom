@@ -2224,7 +2224,7 @@ static void test_vision_png16_and_file_uri() {
   assert(img.rgb[9] == 250 && img.rgb[10] == 5 && img.rgb[11] == 130);
 
   // file:// URI normalization (Windows drive, POSIX path, %20 space, passthrough)
-  assert(strata::vision::normalize_image_file_uri("file:///C:/Users/test%20dir/a.png") == "C:/Users/test dir/a.png");
+  assert(strata::vision::normalize_image_file_uri("file:///" "X:/samples/test%20dir/a.png") == "X:/samples/test dir/a.png");
   assert(strata::vision::normalize_image_file_uri("file:///tmp/b.jpg") == "/tmp/b.jpg");
   assert(strata::vision::normalize_image_file_uri("data:image/png;base64,AA==") == "data:image/png;base64,AA==");
 

@@ -841,7 +841,7 @@ kernel.def @pq_ple_conv_add_f16() {
 //    Token-parallel over grid_y (CHUNK_T=32) + vector<4xf32> (b128) I/O + 2x token unroll.
 //    gx = C / (64 * 4) = 32, gy = ceil_div(M, 32) -> M=2048 gives 2048 WGs (32 WG/CU).
 //    gy>0 reads 3-token halo from read-only qkv_gate[t_start-3..t_start-1, c].
-//    Only the unique WG containing (m_actual - 1) writes conv_st; m_actual==0 leaves it intact.
+//    conv_st is strictly read-only here to avoid cross-WG WAR races; call @pq_gdn_conv_state_save afterward.
 // ===========================================================================
 kernel.def @pq_gdn_conv_silu() {
   %u = index.constant 1 : index
@@ -1111,19 +1111,91 @@ kernel.def @pq_gdn_conv_silu() {
         vector.store %ov4, %ov[%tt, %c_0] : vector<4xf32>, view<[%m]x[%ch]xf32>
         scf.yield %h1_0, %h2_0, %x_0, %h1_1, %h2_1, %x_1, %h1_2, %h2_2, %x_2, %h1_3, %h2_3, %x_3 : f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32
       }
-      scf.if %is_last {
-        view.store %fh0_0, %csv[%c_0, %c0] : f32, view<[%ch]x3xf32>
-        view.store %fh1_0, %csv[%c_0, %c1] : f32, view<[%ch]x3xf32>
-        view.store %fh2_0, %csv[%c_0, %c2] : f32, view<[%ch]x3xf32>
-        view.store %fh0_1, %csv[%c_1, %c0] : f32, view<[%ch]x3xf32>
-        view.store %fh1_1, %csv[%c_1, %c1] : f32, view<[%ch]x3xf32>
-        view.store %fh2_1, %csv[%c_1, %c2] : f32, view<[%ch]x3xf32>
-        view.store %fh0_2, %csv[%c_2, %c0] : f32, view<[%ch]x3xf32>
-        view.store %fh1_2, %csv[%c_2, %c1] : f32, view<[%ch]x3xf32>
-        view.store %fh2_2, %csv[%c_2, %c2] : f32, view<[%ch]x3xf32>
-        view.store %fh0_3, %csv[%c_3, %c0] : f32, view<[%ch]x3xf32>
-        view.store %fh1_3, %csv[%c_3, %c1] : f32, view<[%ch]x3xf32>
-        view.store %fh2_3, %csv[%c_3, %c2] : f32, view<[%ch]x3xf32>
+    }
+  }
+  kernel.return
+}
+
+// Companion state-save dispatch for @pq_gdn_conv_silu (eliminates cross-WG WAR race on conv_st).
+kernel.def @pq_gdn_conv_state_save() {
+  %u = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %hk = config.get @pq.gdn_hk : index
+  %hv = config.get @pq.gdn_hv : index
+  %s = config.get @pq.gdn_s : index
+  %hk2 = index.mul %c2, %hk : index
+  %htot = index.add %hk2, %hv : index
+  %ch = index.mul %htot, %s : index
+  %ch_pad = index.add %ch, %c63 : index
+  %gx = index.div %ch_pad, %c64 : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%c64, %u, %u) : index
+} launch(%qkv_gate: buffer, %conv_st: buffer, %meta: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c64 = index.constant 64 : index
+  %hk = config.get @pq.gdn_hk : index
+  %hv = config.get @pq.gdn_hv : index
+  %s = config.get @pq.gdn_s : index
+  %m = config.get @pq.m : index
+  %hk2 = index.mul %c2, %hk : index
+  %htot = index.add %hk2, %hv : index
+  %ch = index.mul %htot, %s : index
+  %h_qg = index.add %htot, %hv : index
+  %qg_stride = index.mul %h_qg, %s : index
+  %bx = kernel.workgroup.id<x> : index
+  %tx = kernel.workitem.id<x> : index
+  %i0 = index.mul %bx, %c64 : index
+  %c = index.add %i0, %tx : index
+  %ok_c = index.cmp ult, %c, %ch : index
+  %qg_na, %cs_na, %mt_na = buffer.assume.noalias %qkv_gate, %conv_st, %meta : buffer, buffer, buffer
+  %mtv = buffer.view %mt_na[%base] : buffer -> view<4xi32>
+  %ma_i = view.load %mtv[%c0] : view<4xi32> -> i32
+  %ma_raw = index.cast %ma_i : i32 to index
+  %ma = index.assume %ma_raw [ge(%ma_raw, 0), le(%ma_raw, %m)] : index
+  %has_tok = index.cmp ugt, %ma, %c0 : index
+  scf.if %ok_c {
+    scf.if %has_tok {
+      %qgv = buffer.view %qg_na[%base] : buffer -> view<[%m]x[%qg_stride]xf32>
+      %csv = buffer.view %cs_na[%base] : buffer -> view<[%ch]x3xf32>
+      %ge3 = index.cmp uge, %ma, %c3 : index
+      scf.if %ge3 {
+        %t0_r = index.sub %ma, %c3 : index
+        %t1_r = index.sub %ma, %c2 : index
+        %t2_r = index.sub %ma, %c1 : index
+        %t0 = index.assume %t0_r [ge(%t0_r, 0), lt(%t0_r, %m)] : index
+        %t1 = index.assume %t1_r [ge(%t1_r, 0), lt(%t1_r, %m)] : index
+        %t2 = index.assume %t2_r [ge(%t2_r, 0), lt(%t2_r, %m)] : index
+        %v0 = view.load %qgv[%t0, %c] : view<[%m]x[%qg_stride]xf32> -> f32
+        %v1 = view.load %qgv[%t1, %c] : view<[%m]x[%qg_stride]xf32> -> f32
+        %v2 = view.load %qgv[%t2, %c] : view<[%m]x[%qg_stride]xf32> -> f32
+        view.store %v0, %csv[%c, %c0] : f32, view<[%ch]x3xf32>
+        view.store %v1, %csv[%c, %c1] : f32, view<[%ch]x3xf32>
+        view.store %v2, %csv[%c, %c2] : f32, view<[%ch]x3xf32>
+      } else {
+        %eq2 = index.cmp eq, %ma, %c2 : index
+        scf.if %eq2 {
+          %s2 = view.load %csv[%c, %c2] : view<[%ch]x3xf32> -> f32
+          %i0_m = index.assume %c0 [ge(%c0, 0), lt(%c0, %m)] : index
+          %i1_m = index.assume %c1 [ge(%c1, 0), lt(%c1, %m)] : index
+          %q0 = view.load %qgv[%i0_m, %c] : view<[%m]x[%qg_stride]xf32> -> f32
+          %q1 = view.load %qgv[%i1_m, %c] : view<[%m]x[%qg_stride]xf32> -> f32
+          view.store %s2, %csv[%c, %c0] : f32, view<[%ch]x3xf32>
+          view.store %q0, %csv[%c, %c1] : f32, view<[%ch]x3xf32>
+          view.store %q1, %csv[%c, %c2] : f32, view<[%ch]x3xf32>
+        } else {
+          %s1 = view.load %csv[%c, %c1] : view<[%ch]x3xf32> -> f32
+          %s2 = view.load %csv[%c, %c2] : view<[%ch]x3xf32> -> f32
+          %i0_m = index.assume %c0 [ge(%c0, 0), lt(%c0, %m)] : index
+          %q0 = view.load %qgv[%i0_m, %c] : view<[%m]x[%qg_stride]xf32> -> f32
+          view.store %s1, %csv[%c, %c0] : f32, view<[%ch]x3xf32>
+          view.store %s2, %csv[%c, %c1] : f32, view<[%ch]x3xf32>
+          view.store %q0, %csv[%c, %c2] : f32, view<[%ch]x3xf32>
+        }
       }
     }
   }

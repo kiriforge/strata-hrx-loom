@@ -60,7 +60,7 @@
 #endif
 
 #ifndef STRATA_HRX_VERSION
-#define STRATA_HRX_VERSION "0.3.0"
+#define STRATA_HRX_VERSION "0.3.1"
 #endif
 
 namespace {
@@ -2072,7 +2072,7 @@ struct Engine {
     b_qsa_y = alloc_buf(4096 * 4, false);
     if (const char* es = std::getenv("STRATA_HRX_QSA_Q4ROT_SPLIT")) {
       int sp = std::atoi(es);
-      if (sp > 0) qsa_q4rot_split = sp;
+      if (sp > 0 && hrx_hal_runtime_is_gfx12(rt) != 0) qsa_q4rot_split = sp;
     } else if (kv_type == strata::dt::KV_Q4ROT && hrx_hal_runtime_is_gfx12(rt) != 0) {
       qsa_q4rot_split = (max_seq >= 16384) ? 16 : 8;
     }
@@ -3449,6 +3449,10 @@ struct Engine {
       if (sym == "fused_hc_up_mix_q6k_q8_1_t4" || sym == "fused_hc_up_mix_q8_1_t4") return {it.bufs[3], it.bufs[4]};
       if (sym == "ple_conv_verify_bf16_t4" || sym == "ple_conv_verify_f16_t4") return {it.bufs[0]};
       if (sym == "ple_conv_add_update_f32" || sym == "ple_conv_add_update_f16_f32") return {it.bufs[0], it.bufs[4]};
+      if (sym == "mtp_sl_wht_quant_x") return {it.bufs[1], it.bufs[2]};
+      if (sym == "mtp_sl_score_blocks") return {it.bufs[4]};
+      if (sym == "mtp_sl_select_topk_blocks") return {it.bufs[1]};
+      if (sym == "mtp_sl_gemv_selected_q6k_argmax" || sym == "mtp_sl_gemv_selected_q5k_argmax") return {it.bufs[3], it.bufs[4]};
       if (sym == "fused_gdn_conv_l2norm_verify_t4") return {it.bufs[3]};
       if (sym == "gdn_delta_commit_t4_f32") return {it.bufs[0]};
       if (sym == "gdn_delta_verify_t4_f32") return {it.bufs[5]};
@@ -4301,7 +4305,8 @@ struct Engine {
       if (sym == "pq_hc_write") return {it.bufs[0]};
       if (sym == "pq_ple_gate_bcast") return {it.bufs[5]};
       if (sym == "pq_ple_conv_add_bf16" || sym == "pq_ple_conv_add_f16") return {it.bufs[0], it.bufs[4]};
-      if (sym == "pq_gdn_conv_silu") return {it.bufs[1], it.bufs[3]};
+      if (sym == "pq_gdn_conv_silu") return {it.bufs[3]};
+      if (sym == "pq_gdn_conv_state_save") return {it.bufs[1]};
       if (sym == "pq_gdn_qk_l2norm") return {it.bufs[0]};
       if (sym == "pq_gdn_chunk_scan" || sym == "wmma_gdn_chunk_scan_gfx12") return {it.bufs[0], it.bufs[5]};
       if (sym == "pq_gdn_out_norm_gate_q8_1") return {it.bufs[2], it.bufs[3]};
@@ -4434,7 +4439,7 @@ struct Engine {
       b += 512 * 2;     // pf_sh_f16
       b += 8 * 512 * 2; // pf_inter_f16
       const char* em = std::getenv("STRATA_HRX_PF_MOE_FP8");
-      if (!em || std::atoi(em) != 0) {
+      if (!em || !*em || std::atoi(em) != 0) {
         b += 2048 + 4;      // pf_mixed_f8, pf_mixed_f8_scale
         b += 8 * (512 + 4); // pf_inter_f8, pf_inter_f8_scale
       }
@@ -4508,7 +4513,7 @@ struct Engine {
       pf_inter_f16 = alloc_buf(MP * 512 * 2, false);
     }
     const char* ef8 = std::getenv("STRATA_HRX_PF_MOE_FP8");
-    pf_moe_fp8 = use_pf_wmma && (hrx_hal_runtime_is_gfx12(rt) != 0) && (!ef8 || std::atoi(ef8) != 0);
+    pf_moe_fp8 = use_pf_wmma && (hrx_hal_runtime_is_gfx12(rt) != 0) && (!ef8 || !*ef8 || std::atoi(ef8) != 0);
     if (pf_moe_fp8) {
       pf_mixed_f8 = alloc_buf(M * 2048, false);
       pf_mixed_f8_scale = alloc_buf(M * 4, false);
@@ -4596,6 +4601,7 @@ struct Engine {
     auto* k_sh_dn_dir = get_kernel("prefill_qwen4_ops.loom", pq, "pq_shared_down_q8_f32_direct_batch");
     auto* k_hc_write = get_kernel("prefill_qwen4_ops.loom", pq, "pq_hc_write");
     auto* k_gdn_conv = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_conv_silu");
+    auto* k_gdn_conv_save = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_conv_state_save");
     auto* k_gdn_l2 = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_qk_l2norm");
     auto* k_gdn_scan = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_chunk_scan");
     if (use_pf_wmma && hrx_hal_runtime_is_gfx12(rt) != 0 &&
@@ -4719,6 +4725,7 @@ struct Engine {
         emit_pf_q4_gemm(pf_items, pfx + "attn_qkv_gate.weight", pf_mixed, pf_qkv_gate, pf_q8_mixed, true, pf_mixed_f16, use_pf_wmma);
         emit_pf_q4_gemm(pf_items, pfx + "ssm_beta_alpha.weight", pf_mixed, pf_ba, pf_q8_mixed, true, pf_mixed_f16, use_pf_wmma);
         push(pf_items, k_gdn_conv, {pf_qkv_gate, b_gdn_conv_st[l], weights.at(pfx + "ssm_conv1d.weight"), pf_qkv_conv, pf_meta});
+        push(pf_items, k_gdn_conv_save, {pf_qkv_gate, b_gdn_conv_st[l], pf_meta});
         push(pf_items, k_gdn_l2, {pf_qkv_conv, pf_meta});
         push(pf_items, k_gdn_scan, {b_gdn_state[l], pf_qkv_conv, pf_ba,
                                     weights.at(pfx + "ssm_dt.bias"), weights.at(pfx + "ssm_a"), pf_gdn_y, pf_meta});
@@ -5276,7 +5283,7 @@ struct Engine {
     destroy_buf_if(b_msl_arg_val);
     destroy_buf_if(b_msl_arg_idx);
     const char* emsl = std::getenv("STRATA_HRX_MTP_SHORTLIST");
-    const bool want_msl = emsl && std::string(emsl) == "1";
+    const bool want_msl = emsl && std::string(emsl) == "1" && (hrx_hal_runtime_is_gfx12(rt) != 0);
     const char* et1 = std::getenv("STRATA_HRX_DV_TIER1");
     const uint32_t req_t1 = (et1 && *et1) ? (uint32_t)std::max(0, std::atoi(et1)) : 0u;
     if (want_msl && use_mtp3 && draft_vocab <= 0 && draft_vocab_file.empty() && req_t1 == 0) {
@@ -6373,7 +6380,11 @@ static std::string detect_amdgpu_device_uri() {
 #endif
       std::error_code ec;
       if (fs::is_regular_file(exe, ec)) {
-        candidates.push_back("\"" + exe.string() + "\" --engine=gpu --format=json");
+        std::string es = exe.string();
+        bool safe_path = (es.find_first_of("\"&|;`$<>()\r\n") == std::string::npos);
+        if (safe_path) {
+          candidates.push_back("\"" + es + "\" --engine=gpu --format=json");
+        }
       }
     }
   }
@@ -8160,7 +8171,7 @@ int main(int argc, char** argv) {
           "  --prefill-wmma <mode>   RDNA4 WMMA prefill mode: auto|on|off (default: auto, env: STRATA_HRX_PREFILL_WMMA)\n"
           "  --bench-pp <N>          Run pure prefill benchmark on N tokens (1 cold + warm median) and print [BENCH-PP]\n"
           "  --bench-pp-iters <N>    Warm median iterations for --bench-pp (default: 5, env: STRATA_HRX_BENCH_PP_ITERS)\n"
-          "  --vram-budget-mb <N>    VRAM budget in MiB (0 = auto from HAL free VRAM - 1536 MiB, env: STRATA_HRX_VRAM_BUDGET_MB)\n"
+          "  --vram-budget-mb <N>    VRAM budget in MiB (0 = auto from HAL free VRAM with OS margin, env: STRATA_HRX_VRAM_BUDGET_MB)\n"
           "  --offload <mode>        Weight offload policy: auto|gtt|staging|none (default: auto, env: STRATA_HRX_OFFLOAD)\n"
           "  --kv-type <type>        Dense KV cache type: f32|f16|q8_0|q4_0|fp8|q4rot (env: STRATA_HRX_KV_TYPE)\n"
           "  --kv-offload <mode>     Dense KV cache placement: auto|vram|gtt (default: auto, env: STRATA_HRX_KV_OFFLOAD)\n"
@@ -8175,6 +8186,8 @@ int main(int argc, char** argv) {
           "  --dp4a | --dp4a-all | --dp4a-max | --dp4a-ultra | --no-dp4a\n"
           "  --mtp <0|3>             Enable reusable SpeculativeGate MTP (3 = blk.40 + T=4 verify-commit)\n"
           "  --draft-vocab <K>       Fast BPE-prefix draft LM head vocab size (0=full; target always verifies full vocab)\n"
+          "  --draft-vocab-mode <m>  Draft vocab selection mode: prefix|bilingual (env: STRATA_HRX_DRAFT_VOCAB_MODE)\n"
+          "  --draft-vocab-file <f>  Load draft vocab token IDs from file (env: STRATA_HRX_DRAFT_VOCAB_FILE)\n"
           "  --mtp-hnorm <mode>      MTP hidden RMSNorm scope: stream|pooled (default: stream; pooled matches Strata v0.2.37)\n"
           "  --suffix / --no-suffix  Zero-VRAM prompt/history SuffixDrafter hybrid cascade (default: on)\n"
           "  --exact-kv              Sync blk.40 KV cache strictly on full-accept steps\n"
@@ -8195,7 +8208,7 @@ int main(int argc, char** argv) {
           "Env toggles: STRATA_HRX_KERNEL_DIR STRATA_HRX_LOOM_BIN_DIR STRATA_HRX_COMPLETION_SPIN_NS STRATA_HRX_VRAM_MARGIN_MB STRATA_HRX_BARRIER_SCOPE=1 STRATA_HRX_BARRIER_MODE=2 STRATA_HRX_MMAP=1 STRATA_HRX_PROFILE=1 STRATA_HRX_PROFILE_T4=1\n");
       return 0;
     } else if (a == "--version") {
-      std::printf("strata_hrx_mtp " STRATA_HRX_VERSION " (HRX-Loom portable dual-target gfx1201/gfx11-generic)\n");
+      std::printf("strata_hrx_mtp " STRATA_HRX_VERSION " (HRX-Loom portable 3-target gfx1201/gfx11-generic/gfx942)\n");
       return 0;
     } else if (a == "--device" && i + 1 < args.size()) device_uri = args[++i];
     else if (a == "--model" && i + 1 < args.size()) model_path = args[++i];

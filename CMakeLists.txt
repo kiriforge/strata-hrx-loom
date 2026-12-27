@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(strata_hrx_loom VERSION 0.3.0 LANGUAGES C CXX)
+project(strata_hrx_loom VERSION 0.3.1 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -84,12 +84,16 @@ function(configure_hrx_target target_name)
         target_compile_options(${target_name} PRIVATE -Wall -Wextra -O3)
         if(STRATA_HRX_PORTABLE_RPATH)
             target_compile_options(${target_name} PRIVATE "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
+            if(_env_hrx_sys)
+                target_compile_options(${target_name} PRIVATE "-ffile-prefix-map=${_env_hrx_sys}=hrx-system")
+            endif()
         endif()
     endif()
     if(WIN32)
         target_link_libraries(${target_name} PRIVATE "${HRX_LOOMC_DLL}" "${HRX_IREE_DLL}" shell32 dxgi dxguid pdh)
     else()
-        target_link_libraries(${target_name} PRIVATE "${HRX_LOOMC_DLL}" "${HRX_IREE_DLL}")
+        find_package(Threads REQUIRED)
+        target_link_libraries(${target_name} PRIVATE "${HRX_LOOMC_DLL}" "${HRX_IREE_DLL}" Threads::Threads)
         if(STRATA_HRX_PORTABLE_RPATH)
             set_target_properties(${target_name} PROPERTIES
                 BUILD_RPATH "$ORIGIN"
@@ -128,4 +132,7 @@ include(GNUInstallDirs)
 install(TARGETS strata_hrx_mtp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/kernels" DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/server.py" "${CMAKE_CURRENT_SOURCE_DIR}/verify_gate.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
         DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/tools/strata_vlm_server.py"
+        DESTINATION "${CMAKE_INSTALL_BINDIR}/tools")

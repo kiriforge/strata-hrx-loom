@@ -35,22 +35,28 @@ jobs:
       - name: Build and run C++ offline core tests (Linux)
         if: runner.os == 'Linux'
         run: |
-          g++ -std=c++20 -O2 -Wall -Wextra -I. tests/test_offline_core.cpp -o "${RUNNER_TEMP}/test_offline_core"
-          "${RUNNER_TEMP}/test_offline_core"
+          for t in test_offline_core test_adaptive_spec test_slru_moe_cache test_mtp_shortlist; do
+            g++ -std=c++20 -O2 -Wall -Wextra -I. "tests/${t}.cpp" -o "${RUNNER_TEMP}/${t}"
+            "${RUNNER_TEMP}/${t}"
+          done
 
       - name: Build and run C++ offline core tests (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          if (Get-Command g++ -ErrorAction SilentlyContinue) {
-            g++ -std=c++20 -O2 -Wall -Wextra -I. tests/test_offline_core.cpp -o "$env:RUNNER_TEMP\test_offline_core.exe"
-          } elseif (Get-Command clang++ -ErrorAction SilentlyContinue) {
-            clang++ -std=c++20 -O2 -Wall -Wextra -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -D_CRT_SECURE_NO_WARNINGS -I. tests/test_offline_core.cpp -o "$env:RUNNER_TEMP\test_offline_core.exe"
-          } else {
-            cl /std:c++20 /O2 /EHsc /D_CRT_SECURE_NO_WARNINGS /I. tests/test_offline_core.cpp /Fe:"$env:RUNNER_TEMP\test_offline_core.exe"
+          foreach ($t in @("test_offline_core", "test_adaptive_spec", "test_slru_moe_cache", "test_mtp_shortlist")) {
+            $out = "$env:RUNNER_TEMP\$t.exe"
+            if (Get-Command g++ -ErrorAction SilentlyContinue) {
+              g++ -std=c++20 -O2 -Wall -Wextra -I. "tests/$t.cpp" -o $out
+            } elseif (Get-Command clang++ -ErrorAction SilentlyContinue) {
+              clang++ -std=c++20 -O2 -Wall -Wextra -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -D_CRT_SECURE_NO_WARNINGS -I. "tests/$t.cpp" -o $out
+            } else {
+              cl /std:c++20 /O2 /EHsc /D_CRT_SECURE_NO_WARNINGS /I. "tests/$t.cpp" /Fe:$out
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $out
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:RUNNER_TEMP\test_offline_core.exe"
 
   hygiene-guard:
     name: Portability & Hygiene Guard
