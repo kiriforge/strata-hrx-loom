@@ -66,6 +66,14 @@ int hrx_hal_buffer_upload_slice(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
                                 size_t dst_offset, const void* src,
                                 size_t byte_size,
                                 char* err_buf, size_t err_cap);
+int hrx_hal_buffer_copy_slice(hrx_hal_runtime_t* rt,
+                              hrx_hal_buffer_t* dst,
+                              size_t dst_offset,
+                              hrx_hal_buffer_t* src,
+                              size_t src_offset,
+                              size_t byte_size,
+                              char* err_buf,
+                              size_t err_cap);
 int hrx_hal_buffer_download(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
                             void* dst, size_t byte_size,
                             char* err_buf, size_t err_cap);

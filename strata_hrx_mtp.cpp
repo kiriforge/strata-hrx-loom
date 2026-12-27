@@ -1329,6 +1329,13 @@ struct Engine {
   hrx_hal_buffer_t* b_moe_stg_up[41] = {};
   hrx_hal_buffer_t* b_moe_stg_down[41] = {};
   hrx_hal_buffer_t* b_topk_ids_0_7 = nullptr;
+  // Zero-sync GPU hybrid VRAM cache for MOE_GTT K-quant layers (slot_map[256] >= 0 -> VRAM slot, < 0 -> GTT)
+  hrx_hal_buffer_t* b_hyb_gate_v[41] = {};
+  hrx_hal_buffer_t* b_hyb_up_v[41] = {};
+  hrx_hal_buffer_t* b_hyb_down_v[41] = {};
+  hrx_hal_buffer_t* b_hyb_slot_map[41] = {};
+  int32_t hyb_cap[41] = {};
+  bool use_gtt_hyb = false;
   strata::moe::SlruMoeCache moe_slru_cache;
   bool use_moe_slru = false;
   int stg_layer_to_pool[41] = {};
@@ -1885,6 +1892,34 @@ struct Engine {
     push(list, get_kernel(loom, "", sym), {wd, iq_grid_buf(dn_type), topk_ids, topk_w, q8_inter, sh_out, out_y});
   }
 
+  void push_moe_gu_hyb(std::vector<DispatchItem>& list, uint32_t gu_type,
+                       hrx_hal_buffer_t* wg_gtt, hrx_hal_buffer_t* wu_gtt,
+                       hrx_hal_buffer_t* wg_v, hrx_hal_buffer_t* wu_v,
+                       hrx_hal_buffer_t* slot_map, hrx_hal_buffer_t* topk_ids,
+                       hrx_hal_buffer_t* q8_in, hrx_hal_buffer_t* out_inter) {
+    std::string sym = "fused_moe_gu_swiglu_" + iq_suffix(gu_type) + "_dp4a_hyb";
+    auto* k = get_kernel("moe_experts_kquant.loom", "", sym);
+    if (gu_type == GGML_IQ4_XS) {
+      push(list, k, {wg_gtt, wu_gtt, wg_v, wu_v, b_iq4xs_pair, slot_map, topk_ids, q8_in, out_inter});
+    } else {
+      push(list, k, {wg_gtt, wu_gtt, wg_v, wu_v, slot_map, topk_ids, q8_in, out_inter});
+    }
+  }
+
+  void push_moe_dn_addsh_hyb(std::vector<DispatchItem>& list, uint32_t dn_type,
+                             hrx_hal_buffer_t* wd_gtt, hrx_hal_buffer_t* wd_v,
+                             hrx_hal_buffer_t* slot_map, hrx_hal_buffer_t* topk_ids,
+                             hrx_hal_buffer_t* topk_w, hrx_hal_buffer_t* q8_inter,
+                             hrx_hal_buffer_t* sh_out, hrx_hal_buffer_t* out_y) {
+    std::string sym = "fused_moe_down_combine_addsh_" + iq_suffix(dn_type) + "_dp4a_hyb";
+    auto* k = get_kernel("moe_experts_kquant.loom", "", sym);
+    if (dn_type == GGML_IQ4_XS) {
+      push(list, k, {wd_gtt, wd_v, b_iq4xs_pair, slot_map, topk_ids, topk_w, q8_inter, sh_out, out_y});
+    } else {
+      push(list, k, {wd_gtt, wd_v, slot_map, topk_ids, topk_w, q8_inter, sh_out, out_y});
+    }
+  }
+
   void init_luts_and_scratch() {
     b_iq3s_grid = upload_new(kIq3sGridU32, sizeof(kIq3sGridU32));
     b_iq2s_grid = upload_new(kIq2sGridU32, sizeof(kIq2sGridU32));
@@ -2177,9 +2212,14 @@ struct Engine {
       const auto& tu = iu->second;
       const auto& td = id->second;
       uint64_t layer_bytes = tg.nbytes + tu.nbytes + td.nbytes;
-      bool fits_budget = (offload_policy == "none") ||
-                         (vram_budget_bytes == 0) ||
-                         ((uint64_t)total_vram_bytes + mtp_kv_reserve + layer_bytes <= vram_budget_bytes);
+      int vram_moe_cap = -1;
+      if (const char* ec = std::getenv("STRATA_HRX_VRAM_MOE_CAP")) {
+        if (*ec) vram_moe_cap = std::max(0, std::atoi(ec));
+      }
+      bool fits_budget = ((vram_moe_cap < 0) || (n_moe_vram < vram_moe_cap)) &&
+                         ((offload_policy == "none") ||
+                          (vram_budget_bytes == 0) ||
+                          ((uint64_t)total_vram_bytes + mtp_kv_reserve + layer_bytes <= vram_budget_bytes));
       if (fits_budget) {
         hrx_hal_buffer_t* bg = alloc_vram_try((size_t)tg.nbytes);
         hrx_hal_buffer_t* bu = bg ? alloc_vram_try((size_t)tu.nbytes) : nullptr;
@@ -2321,6 +2361,93 @@ struct Engine {
       int32_t ids07[8] = {0, 1, 2, 3, 4, 5, 6, 7};
       b_topk_ids_0_7 = upload_new(ids07, sizeof(ids07));
       use_moe_staging = true;
+    }
+
+    // Optional zero-sync GPU hybrid VRAM cache for MOE_GTT K-quant layers (Phase 1: copy_slice + slot_map[256], default auto)
+    const char* eh = std::getenv("STRATA_HRX_GTT_HYB_SLOTS");
+    std::string hyb_spec = (eh && *eh) ? std::string(eh) : std::string("auto");
+    if (n_moe_gtt > 0 && n_moe_staging == 0 && hyb_spec != "0") {
+      std::vector<int> hyb_layers;
+      uint64_t sum_eb = 0;
+      for (int l = 0; l < 40; ++l) {
+        if (moe_loc[l] != MOE_GTT) continue;
+        std::string pfx = "blk." + std::to_string(l) + ".";
+        const auto& tg = wmeta.at(pfx + "ffn_gate_exps.weight");
+        const auto& td = wmeta.at(pfx + "ffn_down_exps.weight");
+        uint64_t n_exp = (tg.dims.size() >= 3 && tg.dims[2] > 0) ? tg.dims[2] : 256;
+        if (n_exp == 256 && is_kquant_moe(tg.type) && is_kquant_moe(td.type)) {
+          hyb_layers.push_back(l);
+          sum_eb += (tg.nbytes / 256ULL) * 2ULL + (td.nbytes / 256ULL);
+        }
+      }
+      if (!hyb_layers.empty()) {
+        uint64_t avg_eb = sum_eb / (uint64_t)hyb_layers.size();
+        int total_slots = 0;
+        if (hyb_spec == "auto") {
+          if (vram_budget_bytes > (uint64_t)total_vram_bytes && avg_eb > 0) {
+            uint64_t avail = vram_budget_bytes - (uint64_t)total_vram_bytes;
+            uint64_t cap_b = std::min<uint64_t>(avail * 9ULL / 10ULL, 2ULL * 1024ULL * 1024ULL * 1024ULL);
+            total_slots = (int)std::min<uint64_t>(cap_b / avg_eb, (uint64_t)hyb_layers.size() * 255ULL);
+          }
+        } else {
+          total_slots = std::max(0, std::atoi(hyb_spec.c_str()));
+        }
+        const int per_layer = total_slots / (int)hyb_layers.size();
+        if (per_layer >= 1) {
+          int fill_pct = 100;
+          if (const char* ep = std::getenv("STRATA_HRX_GTT_HYB_PCT")) {
+            if (*ep) fill_pct = std::max(0, std::min(100, std::atoi(ep)));
+          }
+          uint64_t hyb_bytes = 0;
+          int n_hyb = 0;
+          char herr[512] = {};
+          for (int idx = 0; idx < (int)hyb_layers.size(); ++idx) {
+            int l = hyb_layers[(size_t)idx];
+            int slots = per_layer + (idx < (total_slots % (int)hyb_layers.size()) ? 1 : 0);
+            slots = std::min(slots, 255);
+            std::string pfx = "blk." + std::to_string(l) + ".";
+            const auto& tg = wmeta.at(pfx + "ffn_gate_exps.weight");
+            const auto& td = wmeta.at(pfx + "ffn_down_exps.weight");
+            size_t egu = (size_t)(tg.nbytes / 256ULL);
+            size_t edn = (size_t)(td.nbytes / 256ULL);
+            hrx_hal_buffer_t* bgv = alloc_vram_try((size_t)slots * egu);
+            hrx_hal_buffer_t* buv = bgv ? alloc_vram_try((size_t)slots * egu) : nullptr;
+            hrx_hal_buffer_t* bdv = buv ? alloc_vram_try((size_t)slots * edn) : nullptr;
+            if (!bgv || !buv || !bdv) {
+              drop_buf(bgv, (size_t)slots * egu, true);
+              drop_buf(buv, (size_t)slots * egu, true);
+              drop_buf(bdv, (size_t)slots * edn, true);
+              continue;
+            }
+            int32_t smap[256];
+            for (int e = 0; e < 256; ++e) smap[e] = -1;
+            int n_fill = (slots * fill_pct) / 100;
+            for (int s = 0; s < n_fill; ++s) {
+              size_t off_gu = (size_t)s * egu;
+              size_t off_dn = (size_t)s * edn;
+              if (hrx_hal_buffer_copy_slice(rt, bgv, off_gu, weights.at(tg.name), off_gu, egu, herr, sizeof(herr)) != 0 ||
+                  hrx_hal_buffer_copy_slice(rt, buv, off_gu, weights.at(pfx + "ffn_up_exps.weight"), off_gu, egu, herr, sizeof(herr)) != 0 ||
+                  hrx_hal_buffer_copy_slice(rt, bdv, off_dn, weights.at(td.name), off_dn, edn, herr, sizeof(herr)) != 0) {
+                std::fprintf(stderr, "FATAL [GTT-HYB] copy_slice layer %d slot %d: %s\n", l, s, herr);
+                std::exit(1);
+              }
+              smap[s] = s;
+            }
+            b_hyb_gate_v[l] = bgv;
+            b_hyb_up_v[l] = buv;
+            b_hyb_down_v[l] = bdv;
+            b_hyb_slot_map[l] = upload_new(smap, sizeof(smap));
+            hyb_cap[l] = slots;
+            hyb_bytes += (uint64_t)slots * (egu * 2ULL + edn);
+            n_hyb++;
+          }
+          if (n_hyb > 0) {
+            use_gtt_hyb = true;
+            std::printf("[GTT-HYB] enabled layers=%d total_slots=%d fill=%d%% (%.1f MiB VRAM)\n",
+                        n_hyb, total_slots, fill_pct, hyb_bytes / (1024.0 * 1024.0));
+          }
+        }
+      }
     }
 
     total_upload_ms = now_ms() - t0;
@@ -2566,44 +2693,57 @@ struct Engine {
       const bool use_moe_gu_q8 = use_fuse_v3 && (hrx_hal_runtime_is_gfx12(rt) != 0) &&
                                  (gu_type == GGML_IQ2_XS || gu_type == GGML_IQ2_S) &&
                                  (!std::getenv("STRATA_HRX_MOE_GU_Q8") || std::string(std::getenv("STRATA_HRX_MOE_GU_Q8")) != "0");
-      if (use_moe_gu_q8) {
+      const bool use_hyb_gu = !stg && (moe_loc[l] == MOE_GTT) && b_hyb_slot_map[l] && is_kquant_moe(gu_type);
+      const bool use_hyb_dn = !stg && (moe_loc[l] == MOE_GTT) && b_hyb_slot_map[l] && is_kquant_moe(dn_type);
+      if (use_hyb_gu) {
+        push_moe_gu_hyb(ml, gu_type, wg, wu, b_hyb_gate_v[l], b_hyb_up_v[l],
+                        b_hyb_slot_map[l], kids, b_q8_mixed, b_moe_inter);
+      } else if (use_moe_gu_q8) {
         std::string sym = "fused_moe_gu_swiglu_" + iq_suffix(gu_type) + "_dp4a_q8_1";
         push(ml, get_kernel("moe_experts_q8_gfx12.loom", "", sym),
              {wg, wu, iq_grid_buf(gu_type), kids, b_q8_mixed, b_q8_4096});
       } else {
         push_moe_gu(ml, gu_type, false, wg, wu, kids, b_q8_mixed, b_moe_inter);
       }
+      auto emit_dn_sel = [&](hrx_hal_buffer_t* sh_buf, hrx_hal_buffer_t* out_buf) {
+        if (use_hyb_dn) {
+          push_moe_dn_addsh_hyb(ml, dn_type, wd, b_hyb_down_v[l], b_hyb_slot_map[l],
+                                kids, b_topk_w, b_q8_4096, sh_buf, out_buf);
+        } else {
+          push_moe_dn_addsh(ml, dn_type, false, wd, kids, b_topk_w, b_q8_4096, sh_buf, out_buf);
+        }
+      };
       if (use_fuse_v3 && shexp_q8) {
         auto* k_sh_dn_out = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_down_q8_f32_out");
         push(ml, k_sh_dn_out, {weights.at(pfx + "ffn_down_shexp.weight"),
                                b_sh_inter, b_shexp_gate, b_hc_up});
-        if (!use_moe_gu_q8) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
-        push_moe_dn_addsh(ml, dn_type, false, wd, kids, b_topk_w, b_q8_4096, b_hc_up, b_block_out);
+        if (!use_moe_gu_q8 || use_hyb_gu) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
+        emit_dn_sel(b_hc_up, b_block_out);
       } else if (shexp_kq_fused) {
         auto* k_sh_dn_out = get_kernel("qwen4_shexp_kquant.loom", "",
                                        std::string("fused_shared_down_") + shexp_kq_suf + "_f32_out");
         push(ml, k_sh_dn_out, {weights.at(pfx + "ffn_down_shexp.weight"),
                                b_sh_inter, b_shexp_gate, b_hc_up});
-        if (!use_moe_gu_q8) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
-        push_moe_dn_addsh(ml, dn_type, false, wd, kids, b_topk_w, b_q8_4096, b_hc_up, b_block_out);
+        if (!use_moe_gu_q8 || use_hyb_gu) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
+        emit_dn_sel(b_hc_up, b_block_out);
       } else if (shexp_iq3xxs) {
         auto* k_sh_dn_out = get_kernel("qwen4_shexp_iq.loom", "", "fused_shared_down_iq3_xxs_f32_out");
         push(ml, k_sh_dn_out, {weights.at(pfx + "ffn_down_shexp.weight"),
                                b_iq3xxs_grid, b_sh_inter, b_shexp_gate, b_hc_up});
-        if (!use_moe_gu_q8) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
-        push_moe_dn_addsh(ml, dn_type, false, wd, kids, b_topk_w, b_q8_4096, b_hc_up, b_block_out);
+        if (!use_moe_gu_q8 || use_hyb_gu) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
+        emit_dn_sel(b_hc_up, b_block_out);
       } else if (!shexp_q8) {
         push(ml, k_qsh, {b_sh_inter, b_q8_sh});
         emit_dense_gemv(ml, pfx + "ffn_down_shexp.weight", b_sh_inter, b_ple_val, b_q8_sh, true);
         push(ml, get_kernel("qwen4_layer_ops_fast.loom", "", "scale_vec2048_f32"), {b_ple_val, b_shexp_gate, b_hc_up});
-        if (!use_moe_gu_q8) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
-        push_moe_dn_addsh(ml, dn_type, false, wd, kids, b_topk_w, b_q8_4096, b_hc_up, b_block_out);
+        if (!use_moe_gu_q8 || use_hyb_gu) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
+        emit_dn_sel(b_hc_up, b_block_out);
       } else if (is_kquant_moe(dn_type)) {
         auto* k_sh_dn_out = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_down_q8_f32_out");
         push(ml, k_sh_dn_out, {weights.at(pfx + "ffn_down_shexp.weight"),
                                b_sh_inter, b_shexp_gate, b_hc_up});
-        if (!use_moe_gu_q8) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
-        push_moe_dn_addsh(ml, dn_type, false, wd, kids, b_topk_w, b_q8_4096, b_hc_up, b_block_out);
+        if (!use_moe_gu_q8 || use_hyb_gu) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
+        emit_dn_sel(b_hc_up, b_block_out);
       } else {
         if (!use_moe_gu_q8) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
         auto* k_moe_dn = get_kernel("moe_experts_dp4a.loom", "", "fused_moe_down_combine_" + iq_suffix(dn_type) + "_dp4a");
@@ -3033,6 +3173,9 @@ struct Engine {
           b == b_iq3xxs_grid || b == b_iq1s_grid || b == b_iq4nl_lut || b == b_iq4xs_pair ||
           b == b_cos_sin || b == b_pos || b == b_n_acc || b == b_ple_emb || b == b_ple_emb_t4 || b == b_emb_1) return true;
       for (const auto& kv : weights) if (kv.second == b) return true;
+      for (int l = 0; l < 40; ++l) {
+        if (b == b_hyb_gate_v[l] || b == b_hyb_up_v[l] || b == b_hyb_down_v[l] || b == b_hyb_slot_map[l]) return true;
+      }
       return false;
     };
     auto get_ws = [&](const DispatchItem& it) -> std::vector<hrx_hal_buffer_t*> {
@@ -3755,6 +3898,9 @@ struct Engine {
           b == b_iq3xxs_grid || b == b_iq1s_grid || b == b_iq4nl_lut || b == b_iq4xs_pair ||
           b == b_cos_sin || b == b_pos || b == pf_meta || b == pf_ple_emb || b == pf_emb) return true;
       for (const auto& kv : weights) if (kv.second == b) return true;
+      for (int l = 0; l < 40; ++l) {
+        if (b == b_hyb_gate_v[l] || b == b_hyb_up_v[l] || b == b_hyb_down_v[l] || b == b_hyb_slot_map[l]) return true;
+      }
       return false;
     };
     auto get_ws = [&](const DispatchItem& it) -> std::vector<hrx_hal_buffer_t*> {

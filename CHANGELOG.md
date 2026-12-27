@@ -12,13 +12,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `rope_freqs.weight` (Llama 3.1+) frequency divisor loading and application without LongRoPE `mscale` inflation (offline unit test added).
 - Wave32 `f16` / `q8_0` / `q4_0` KV decode attention kernels (`@dt_gqa_attn_{f16,q8,q4}kv{,_split}`) extended from 8 to 16 slots/lane to support `head_dim=512` (Gemma 4; compile-verified on `gfx1201`).
 - QSA Wave32 WMMA FlashAttention-2 prefill kernels for `f16` and `q8_0` KV (`@wmma_fa2_qsa_causal_f16_f16kv` branchless direct helpers and `@wmma_fa2_qsa_causal_f16_q8kv`).
+- FWHT-128 rotated `Q4_0` KV cache & FP8 WMMA fast kernels (`b621498`): `kernels/dense_kv_q4rot.loom` and `kernels/prefill_wmma_attn_hd512_q4rot_gfx12.loom` (`--kv-type q4rot`), 16 KiB XOR-swizzled `kernels/prefill_wmma_fp8_fast_gfx12.loom` with `/448` fix (opt-in `STRATA_HRX_PF_WMMA_FP8_FAST=1`, default OFF), and `adaptive_spec_controller.hpp` (unit tests in `tests/test_adaptive_spec.cpp`).
+- Qwen4 QSA `--kv-type q4rot`, `TwoTierVocabIndex`, and SLRU MoE cache (`3567a4e`): `kernels/qwen4_kv_q4rot.loom` (`max_seq=8192`: KV VRAM `160.0 → 45.0 MiB`, **-71.9%**, T=1 GPU `162.98 → 165.56 t/s`), `TwoTierVocabIndex` wiring in `strata_hrx_mtp.cpp` (opt-in `STRATA_HRX_DV_TIER1`, default OFF; `Qwen4 MTP=3 t2=65536` `e2e=244.77 t/s`), and `slru_moe_cache.hpp` (`tests/test_slru_moe_cache.cpp`).
+- Opt-in Dense MoE MWG fused router, non-power-of-two `KV_FP8` row padding, and transposed `head_dim=128` F16 KV FA2 (`29eb7c7`, `fa878eb`):
+  - Dense MoE MWG router (`@dm_router_fused_mwg_f32` / `@dm_router_fused_bias_mwg_f32`, opt-in `STRATA_HRX_FUSED_ROUTER_MWG=1`, default OFF on Dense).
+  - Non-power-of-two `KV_FP8` row padding (`STRATA_HRX_KV_FP8_PAD_BYTES`, opt-in, default `0`).
+  - Transposed FA2 (`kernels/prefill_wmma_attn_hd128_transposed_gfx12.loom`): 2-pass `S^T=K·Q^T` (`@wmma_fa2_gqa_f16kv_hd128_transposed`, opt-in `STRATA_HRX_FA2_HD128_TRANSPOSED=1`, default OFF) and 1-pass `BC=16` (`@wmma_fa2_gqa_f16kv_hd128_transposed_1p`, opt-in `STRATA_HRX_FA2_HD128_TR_1P=1`, default OFF; `execution_barrier 32→4`, 4-instruction packed `v_cvt_pk_rtz_f16_f32`, `OLMo-2-7B 12k` `1.002×`).
 
 ### Changed
 - Unknown CLI arguments and missing flag values now emit `[WARN]` messages to `stderr`; `--help` documents `--iq-repack`, `--prefix-slots`, `--prefix-cache-dir`, and `--debug-layers`.
+- T=4 Q8 HC/MoE-GU fusions, SwiGLU Q8-only, and FA2 LDS padding/barrier reduction (`3567a4e`, `29eb7c7`): `@fused_hc_up_mix_q8_1_t4` in `kernels/qwen4_layer_ops_t4.loom` (default ON, `STRATA_HRX_HC_UP_Q8_T4`, `exact=True`), `@dm_moe_swiglu[_oai_bias]_q8_1_only` in `kernels/dense_moe_fast_gfx12.loom` (default ON; `gpt-oss-20b pp +2.4% / tg +2.5%`, `Qwen3-30B-A3B pp +0.9% / tg +2.0%`), FA2 `s_lv` (`view<32x68xf32>`) / `w_lv` (`view<16x132xf32>`) LDS padding and `my_tv` `scope(subgroup)` barrier reduction (`kernels/prefill_wmma_attn_gfx12.loom`, `kernels/prefill_wmma_attn_hd512_q4rot_gfx12.loom`), and `GU_Q8_T4 wg=256` in `kernels/moe_experts_t4.loom` (default ON, `STRATA_HRX_MOE_GU_Q8` / `STRATA_HRX_MOE_GU_Q8_T4`, `-40 disp / -40 bar`, GPU `309.83 → 311.66 t/s`).
+- Qwen4 Last-CTA MWG fused router and SLRU multi-slot/auto staging (`29eb7c7`, `fa878eb`): `@fused_router_gemv_topk8_shexp_mwg_f32` in `kernels/qwen4_layer_ops_fast.loom` (default ON on Qwen4, `STRATA_HRX_FUSED_ROUTER_MWG`, `734→694 disp / 601→561 bar`, T=1 GPU `162.69 → 167.67 t/s` **+3.1%**, `exact=True`); `SLRU` `pin_slot`/`unpin_slot` + `PerLayer` `MOE_STAGING` (`SLRU=256`: `51.33 → 92.76 t/s` **1.81×**, `exact=True`) and default-enabled `auto` mode (`STRATA_HRX_SLRU_SLOTS=auto|<N>|0`, budget-capped `45.95 → 81.62 t/s` **1.78×**; `SLRU=512`: `107.25 t/s` **2.33×**).
+- Qwen4 shared expert fusions (`fa878eb`, `394c71e`, `63c5b0d`):
+  - T=1 `Q5_K`/`Q4_K` (`kernels/qwen4_shexp_kquant.loom`, default ON, `STRATA_HRX_SHEXP_KQ_FUSE`): `JP-UD-IQ2_S` `862→702 disp`, GPU `171.12 → 176.40 t/s` **+3.1%**.
+  - T=1 `IQ3_XXS` (`kernels/qwen4_shexp_iq.loom`, default ON, `STRATA_HRX_SHEXP_IQ_FUSE`): `Uncensored-ja-IQ3_XXS` `1,136→976 disp`, GPU `169.20 → 175.47 t/s` **+3.7%**, `exact=True`.
+  - T=4 `Q5_K`/`Q4_K` (`kernels/qwen4_shexp_kquant_t4.loom`, default ON, `STRATA_HRX_SHEXP_KQ_FUSE`): `JP-UD-IQ2_S MTP=3` `901→741 disp`, GPU `294.89 → 303.77 t/s` **+3.0%**.
+  - T=4 `IQ3_XXS` (`kernels/qwen4_shexp_iq_t4.loom`, default ON, `STRATA_HRX_SHEXP_IQ_FUSE`): verified across 3 targets (`6/6` PASS).
+  - `blk.40` draft shared expert fusion (default ON): `DRAFT-BLK40` `53→49 disp / 44→41 bar`, `exact=True`.
 
 ### Fixed
 - Renamed `kernels/dense_read_ahead.loom` (`target(@rdna4_w32)`) to `kernels/dense_read_ahead_gfx12.loom` so `verify_gate.py --compile-only` skips it on non-`gfx12` targets (`101/101 PASS`, `all_passed=True`).
 - `compile_pf_minbar` now matches `wmma_fa2_qsa_causal_f16*` by prefix so `BARRIER_MODE=2` tracks the output buffer hazard properly for `f16` / `q8_0` KV QSA WMMA prefill. On RX 9070 XT (`Qwen4-35B-A3B-UD-IQ2_XS`, `--mtp 0`, `pp2048`), `f16` KV improved from `1,979.26` / `2,215.49 tok/s` to `3,506.51` / `4,228.63 tok/s` (E2E **+77.2%**, GPU **1.91×**) with exact `f32` logit parity.
+- Fixed missing router buffer registration in `dense_transformer.hpp` `get_ws` (`3567a4e`).
+
+### Verification & Notes
+- Required gates `6/6` PASS (`79/79` files / `833/833` kernels / 0 spills / 0 note diffs, `verify_gate 153/153`).
 
 ## [0.3.0] - 2026-12-26
 

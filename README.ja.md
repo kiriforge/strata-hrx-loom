@@ -223,7 +223,7 @@ $env:PATH = "<path-to>/hrx-loom-bin;$env:PATH"
 | `--json-out <file.json>` | — | 計測結果・`generated_ids`・`oracle_top5` 出力 |
 | `--version` / `--help` | — | バージョン（`0.3.0`）・ヘルプ表示 |
 
-その他の環境変数: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1|0`（既定 `1`）, `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`。
+その他の環境変数: `STRATA_HRX_KERNEL_DIR`, `STRATA_HRX_LOOM_BIN_DIR`, `STRATA_HRX_BARRIER_SCOPE=1|0`（既定 `1`）, `STRATA_HRX_BARRIER_MODE=2`, `STRATA_HRX_MMAP=1`, `STRATA_HRX_PROFILE=1`, `STRATA_HRX_PROFILE_T4=1`, `STRATA_HRX_PROFILE_PF=1|2`, `STRATA_HRX_KV_TYPE`（Dense / Qwen4 QSA で `q4rot` 対応）, `STRATA_HRX_KV_FP8_PAD_BYTES`（オプトイン、既定 `0`）, `STRATA_HRX_SLRU_SLOTS=auto|<N>|0`（既定 `auto`）, `STRATA_HRX_DV_TIER1`（`TwoTierVocabIndex` オプトイン、既定 `0`）, `STRATA_HRX_PF_WMMA_FP8_FAST=0|1`（オプトイン、既定 `0`）, `STRATA_HRX_FUSED_ROUTER_MWG`（Qwen4 は既定 ON、Dense MoE はオプトイン既定 OFF）, `STRATA_HRX_HC_UP_Q8_T4` / `STRATA_HRX_MOE_GU_Q8` / `STRATA_HRX_MOE_GU_Q8_T4` / `STRATA_HRX_SHEXP_KQ_FUSE` / `STRATA_HRX_SHEXP_IQ_FUSE`（既定 `1`）, `STRATA_HRX_FA2_HD128_TRANSPOSED=0|1` / `STRATA_HRX_FA2_HD128_TR_1P=0|1`（オプトイン、既定 `0`）。
 
 ---
 

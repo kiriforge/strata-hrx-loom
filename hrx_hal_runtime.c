@@ -1488,6 +1488,82 @@ int hrx_hal_buffer_upload_slice(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
   return 0;
 }
 
+int hrx_hal_buffer_copy_slice(hrx_hal_runtime_t* rt,
+                              hrx_hal_buffer_t* dst,
+                              size_t dst_offset,
+                              hrx_hal_buffer_t* src,
+                              size_t src_offset,
+                              size_t byte_size,
+                              char* err_buf,
+                              size_t err_cap) {
+  if (!rt) {
+    write_err(err_buf, err_cap, "hrx_hal_buffer_copy_slice: NULL argument");
+    return -1;
+  }
+  if (validate_buf_range(dst, dst_offset, byte_size,
+                         "hrx_hal_buffer_copy_slice(dst)", err_buf,
+                         err_cap) != 0) {
+    return -1;
+  }
+  if (validate_buf_range(src, src_offset, byte_size,
+                         "hrx_hal_buffer_copy_slice(src)", err_buf,
+                         err_cap) != 0) {
+    return -1;
+  }
+  if (byte_size == 0) {
+    return 0;
+  }
+  iree_hal_command_buffer_t* cmd = NULL;
+  iree_hal_semaphore_t* sem = NULL;
+  iree_status_t st = iree_hal_command_buffer_create(
+      iree_hal_queue_family(rt->transfer_queue),
+      IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT,
+      IREE_HAL_COMMAND_CATEGORY_TRANSFER, /*binding_capacity=*/0, &cmd);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "cmd_create_copy_slice", err_buf, err_cap);
+  }
+  st = iree_hal_semaphore_create(
+      rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
+      IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &sem);
+  if (!iree_status_is_ok(st)) {
+    iree_hal_command_buffer_release(cmd);
+    return fail_status(st, "sem_create_copy_slice", err_buf, err_cap);
+  }
+  st = iree_hal_command_buffer_begin(cmd);
+  if (iree_status_is_ok(st)) {
+    iree_hal_buffer_ref_t src_ref =
+        iree_hal_make_buffer_ref(src->handle, src_offset, byte_size);
+    iree_hal_buffer_ref_t dst_ref =
+        iree_hal_make_buffer_ref(dst->handle, dst_offset, byte_size);
+    st = iree_hal_command_buffer_copy_buffer_linear(
+        cmd, src_ref, dst_ref, IREE_HAL_COPY_FLAG_NONE);
+  }
+  if (iree_status_is_ok(st)) {
+    st = iree_hal_command_buffer_end(cmd);
+  }
+  if (!iree_status_is_ok(st)) {
+    iree_hal_semaphore_release(sem);
+    iree_hal_command_buffer_release(cmd);
+    return fail_status(st, "cmd_record_copy_slice", err_buf, err_cap);
+  }
+  uint64_t val = 1;
+  iree_hal_semaphore_list_t sig = {1, &sem, &val};
+  st = iree_hal_queue_execute(rt->transfer_queue,
+                              iree_hal_semaphore_list_empty(), sig, cmd,
+                              iree_hal_buffer_binding_table_empty(),
+                              IREE_HAL_QUEUE_EXECUTE_FLAG_NONE);
+  if (iree_status_is_ok(st)) {
+    st = iree_hal_semaphore_wait(sem, 1, iree_infinite_timeout(),
+                                 IREE_ASYNC_WAIT_FLAG_NONE);
+  }
+  iree_hal_semaphore_release(sem);
+  iree_hal_command_buffer_release(cmd);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "buffer_copy_slice", err_buf, err_cap);
+  }
+  return 0;
+}
+
 static int cmp_double(const void* a, const void* b) {
   double da = *(const double*)a;
   double db = *(const double*)b;
