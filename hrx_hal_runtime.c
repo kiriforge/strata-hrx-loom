@@ -202,6 +202,9 @@ int hrx_hal_runtime_create(const char* device_uri,
 
   const iree_hal_device_queue_spec_t* queues =
       iree_hal_device_spec_queues(iree_hal_device_spec(rt->device));
+  // Prefer a dedicated TRANSFER-only queue family (SDMA) when available so
+  // staging H2D uploads can overlap with compute dispatches.
+  iree_hal_queue_t* fallback_transfer = NULL;
   for (size_t i = 0; i < queues->family_count; ++i) {
     const iree_hal_queue_family_spec_t* fam = &queues->families[i];
     if (!fam->provisioned_queue_count) continue;
@@ -211,10 +214,33 @@ int hrx_hal_runtime_create(const char* device_uri,
       rt->dispatch_queue = iree_hal_device_queue(rt->device, i, 0);
       rt->physical_affinity = fam->physical_device_affinity;
     }
-    if (!rt->transfer_queue &&
-        iree_all_bits_set(fam->role_flags,
+    if (iree_all_bits_set(fam->role_flags,
                           IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_TRANSFER)) {
-      rt->transfer_queue = iree_hal_device_queue(rt->device, i, 0);
+      if (!iree_all_bits_set(fam->role_flags,
+                             IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_DISPATCH)) {
+        if (!rt->transfer_queue) {
+          rt->transfer_queue = iree_hal_device_queue(rt->device, i, 0);
+        }
+      } else if (!fallback_transfer) {
+        size_t q_idx = 0;
+        if (fam->provisioned_queue_count > 1) {
+          const char* eq = getenv("STRATA_HRX_TRANSFER_Q_IDX");
+          int v = eq ? atoi(eq) : 1;
+          if (v >= 0 && (uint32_t)v < fam->provisioned_queue_count) q_idx = (size_t)v;
+        }
+        fallback_transfer = iree_hal_device_queue(rt->device, i, q_idx);
+      }
+    }
+  }
+  if (!rt->transfer_queue) rt->transfer_queue = fallback_transfer;
+  if (getenv("STRATA_HRX_DEBUG_QUEUES")) {
+    fprintf(stderr, "[HAL-QUEUES] family_count=%zu distinct_transfer=%d\n",
+            queues->family_count,
+            (rt->dispatch_queue != rt->transfer_queue) ? 1 : 0);
+    for (size_t i = 0; i < queues->family_count; ++i) {
+      const iree_hal_queue_family_spec_t* fam = &queues->families[i];
+      fprintf(stderr, "  fam[%zu]: role=0x%x provisioned=%u\n",
+              i, (unsigned)fam->role_flags, (unsigned)fam->provisioned_queue_count);
     }
   }
   if (!rt->dispatch_queue || !rt->transfer_queue) {
@@ -1522,4 +1548,139 @@ void hrx_hal_cmdbuf_destroy(hrx_hal_cmdbuf_t* c) {
   iree_hal_semaphore_release(c->sem);
   iree_hal_command_buffer_release(c->cmd);
   free(c);
+}
+
+struct hrx_hal_sem_t {
+  iree_hal_semaphore_t* handle;
+};
+
+int hrx_hal_runtime_has_distinct_transfer_queue(const hrx_hal_runtime_t* rt) {
+  if (!rt || !rt->dispatch_queue || !rt->transfer_queue) return 0;
+  return (rt->dispatch_queue != rt->transfer_queue) ? 1 : 0;
+}
+
+int hrx_hal_sem_create(hrx_hal_runtime_t* rt, hrx_hal_sem_t** out_sem,
+                       char* err_buf, size_t err_cap) {
+  if (!rt || !out_sem) {
+    write_err(err_buf, err_cap, "hrx_hal_sem_create: NULL argument");
+    return -1;
+  }
+  *out_sem = NULL;
+  hrx_hal_sem_t* s = (hrx_hal_sem_t*)calloc(1, sizeof(hrx_hal_sem_t));
+  if (!s) {
+    write_err(err_buf, err_cap, "hrx_hal_sem_create: OOM");
+    return -1;
+  }
+  iree_status_t st = iree_hal_semaphore_create(
+      rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
+      IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &s->handle);
+  if (!iree_status_is_ok(st)) {
+    free(s);
+    return fail_status(st, "hrx_hal_sem_create", err_buf, err_cap);
+  }
+  *out_sem = s;
+  return 0;
+}
+
+int hrx_hal_sem_wait(hrx_hal_sem_t* sem, uint64_t val,
+                     char* err_buf, size_t err_cap) {
+  if (!sem || !sem->handle) {
+    write_err(err_buf, err_cap, "hrx_hal_sem_wait: NULL semaphore");
+    return -1;
+  }
+  iree_status_t st = iree_hal_semaphore_wait(
+      sem->handle, val, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "hrx_hal_sem_wait", err_buf, err_cap);
+  }
+  return 0;
+}
+
+void hrx_hal_sem_destroy(hrx_hal_sem_t* sem) {
+  if (!sem) return;
+  if (sem->handle) iree_hal_semaphore_release(sem->handle);
+  free(sem);
+}
+
+int hrx_hal_queue_upload_batch_async(hrx_hal_runtime_t* rt,
+                                     const hrx_hal_host_write_t* writes, size_t write_count,
+                                     hrx_hal_sem_t* wait_sem, uint64_t wait_val,
+                                     hrx_hal_sem_t* sig_sem, uint64_t sig_val,
+                                     char* err_buf, size_t err_cap) {
+  if (!rt || !writes || write_count == 0 || write_count > HRX_HAL_MAX_STAGING_WRITES ||
+      !sig_sem || !sig_sem->handle) {
+    write_err(err_buf, err_cap, "hrx_hal_queue_upload_batch_async: invalid argument");
+    return -1;
+  }
+  iree_hal_transfer_region_t regions[HRX_HAL_MAX_STAGING_WRITES];
+  iree_hal_transfer_operation_t ops[HRX_HAL_MAX_STAGING_WRITES];
+  memset(regions, 0, sizeof(regions));
+  memset(ops, 0, sizeof(ops));
+  for (size_t i = 0; i < write_count; ++i) {
+    if (!writes[i].src || writes[i].byte_size == 0 ||
+        validate_buf_range(writes[i].buffer, 0, writes[i].byte_size,
+                           "hrx_hal_queue_upload_batch_async", err_buf, err_cap) != 0) {
+      if (!writes[i].src || writes[i].byte_size == 0) {
+        write_err(err_buf, err_cap, "hrx_hal_queue_upload_batch_async: empty write");
+      }
+      return -1;
+    }
+    regions[i].row_length = writes[i].byte_size;
+    regions[i].row_count = 1;
+    regions[i].slice_count = 1;
+    ops[i].type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPLOAD;
+    ops[i].upload.source = writes[i].src;
+    ops[i].upload.target_buffer = writes[i].buffer->handle;
+    ops[i].upload.target_offset = 0;
+    ops[i].upload.region = &regions[i];
+  }
+  iree_hal_semaphore_t* wait_handles[1] = {wait_sem ? wait_sem->handle : NULL};
+  uint64_t wait_vals[1] = {wait_val};
+  iree_hal_semaphore_list_t wait_list =
+      (wait_sem && wait_sem->handle && wait_val > 0)
+          ? (iree_hal_semaphore_list_t){1, wait_handles, wait_vals}
+          : iree_hal_semaphore_list_empty();
+  iree_hal_semaphore_list_t sig_list = {1, &sig_sem->handle, &sig_val};
+  iree_status_t st = iree_hal_queue_transfer(
+      rt->transfer_queue, wait_list, sig_list, write_count, ops, NULL);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "queue_upload_batch_async", err_buf, err_cap);
+  }
+  return 0;
+}
+
+int hrx_hal_cmdbuf_submit_async(hrx_hal_runtime_t* rt,
+                                hrx_hal_cmdbuf_t* c,
+                                hrx_hal_sem_t* wait_sem0, uint64_t wait_val0,
+                                hrx_hal_sem_t* wait_sem1, uint64_t wait_val1,
+                                hrx_hal_sem_t* sig_sem, uint64_t sig_val,
+                                char* err_buf, size_t err_cap) {
+  if (!rt || !c || !sig_sem || !sig_sem->handle) {
+    write_err(err_buf, err_cap, "hrx_hal_cmdbuf_submit_async: invalid argument");
+    return -1;
+  }
+  iree_hal_semaphore_t* wh[2];
+  uint64_t wv[2];
+  size_t wc = 0;
+  if (wait_sem0 && wait_sem0->handle && wait_val0 > 0) {
+    wh[wc] = wait_sem0->handle;
+    wv[wc] = wait_val0;
+    wc++;
+  }
+  if (wait_sem1 && wait_sem1->handle && wait_val1 > 0) {
+    wh[wc] = wait_sem1->handle;
+    wv[wc] = wait_val1;
+    wc++;
+  }
+  iree_hal_semaphore_list_t wait_list =
+      (wc > 0) ? (iree_hal_semaphore_list_t){wc, wh, wv}
+               : iree_hal_semaphore_list_empty();
+  iree_hal_semaphore_list_t sig_list = {1, &sig_sem->handle, &sig_val};
+  iree_status_t st = iree_hal_queue_execute(
+      rt->dispatch_queue, wait_list, sig_list, c->cmd,
+      iree_hal_buffer_binding_table_empty(), IREE_HAL_QUEUE_EXECUTE_FLAG_NONE);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "cmdbuf_submit_async", err_buf, err_cap);
+  }
+  return 0;
 }

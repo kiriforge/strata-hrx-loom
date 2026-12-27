@@ -1770,7 +1770,24 @@ struct DenseTransformerEngine {
   uint64_t embed_ra_off = 0;  // token_embd bytes already covered by embed_readahead_step
   char io_err[512] = {};
 
-  // Reusable 1-layer staging buffers (only allocated if n_layers_staging > 0)
+  // Reusable 1- or 2-slot staging buffers (only allocated if n_layers_staging > 0)
+  struct StagingSlot {
+    hrx_hal_buffer_t* q = nullptr;
+    hrx_hal_buffer_t* k = nullptr;
+    hrx_hal_buffer_t* v = nullptr;
+    hrx_hal_buffer_t* o = nullptr;
+    hrx_hal_buffer_t* gate = nullptr;
+    hrx_hal_buffer_t* g = nullptr;
+    hrx_hal_buffer_t* u = nullptr;
+    hrx_hal_buffer_t* d = nullptr;
+  };
+  StagingSlot stg_slots[2];
+  int n_stg_slots = 1;
+  hrx_hal_sem_t* stg_up_sem = nullptr;
+  hrx_hal_sem_t* stg_ex_sem = nullptr;
+  uint64_t stg_up_val = 0;
+  uint64_t stg_ex_val = 0;
+  bool stg_queue_logged = false;
   hrx_hal_buffer_t* stg_q = nullptr;
   hrx_hal_buffer_t* stg_k = nullptr;
   hrx_hal_buffer_t* stg_v = nullptr;
@@ -1868,6 +1885,13 @@ struct DenseTransformerEngine {
   hrx_hal_buffer_t* pf_moe_up = nullptr;
   hrx_hal_buffer_t* pf_moe_inter = nullptr;
   hrx_hal_buffer_t* pf_moe_q8 = nullptr;
+  hrx_hal_buffer_t* pf_moe_sorted_slots = nullptr;
+  hrx_hal_buffer_t* pf_moe_tile_e = nullptr;
+  hrx_hal_buffer_t* pf_moe_tile_s = nullptr;
+  hrx_hal_buffer_t* pf_moe_tile_len = nullptr;
+  hrx_hal_buffer_t* pf_moe_tile_count = nullptr;
+  hrx_hal_buffer_t* pf_moe_down_tmp = nullptr;
+  int pf_moe_max_tiles = 0;
   hrx_hal_buffer_t* vf_moe_ids = nullptr;
   hrx_hal_buffer_t* vf_moe_wts = nullptr;
   hrx_hal_buffer_t* vf_moe_gate = nullptr;
@@ -1918,6 +1942,7 @@ struct DenseTransformerEngine {
   std::vector<DispatchItem> prefix_items;
   std::vector<hrx_hal_dispatch_desc_t> prefix_descs;
   std::vector<hrx_hal_cmdbuf_t*> staging_layer_cmds;
+  std::vector<hrx_hal_cmdbuf_t*> staging_layer_cmds_s1;
   std::vector<std::vector<DispatchItem>> staging_layer_items;
   std::vector<std::vector<hrx_hal_dispatch_desc_t>> staging_layer_descs;
   hrx_hal_cmdbuf_t* head_cmd = nullptr;
@@ -1958,6 +1983,7 @@ struct DenseTransformerEngine {
   std::vector<DispatchItem> pf_prefix_items;
   std::vector<hrx_hal_dispatch_desc_t> pf_prefix_descs;
   std::vector<hrx_hal_cmdbuf_t*> pf_staging_layer_cmds;
+  std::vector<hrx_hal_cmdbuf_t*> pf_staging_layer_cmds_s1;
   std::vector<std::vector<DispatchItem>> pf_staging_layer_items;
   std::vector<std::vector<hrx_hal_dispatch_desc_t>> pf_staging_layer_descs;
   hrx_hal_cmdbuf_t* pf_head_cmd = nullptr;
@@ -2032,6 +2058,7 @@ struct DenseTransformerEngine {
   std::vector<DispatchItem> vf_prefix_items;
   std::vector<hrx_hal_dispatch_desc_t> vf_prefix_descs;
   std::vector<hrx_hal_cmdbuf_t*> vf_staging_cmds;
+  std::vector<hrx_hal_cmdbuf_t*> vf_staging_cmds_s1;
   std::vector<std::vector<DispatchItem>> vf_staging_items;
   std::vector<std::vector<hrx_hal_dispatch_desc_t>> vf_staging_descs;
   hrx_hal_cmdbuf_t* vf_head_cmd = nullptr;
@@ -2050,14 +2077,19 @@ struct DenseTransformerEngine {
     if (full_topk_cmd) hrx_hal_cmdbuf_destroy(full_topk_cmd);
     if (resident_prefix_cmd) hrx_hal_cmdbuf_destroy(resident_prefix_cmd);
     for (auto* c : staging_layer_cmds) if (c) hrx_hal_cmdbuf_destroy(c);
+    for (auto* c : staging_layer_cmds_s1) if (c) hrx_hal_cmdbuf_destroy(c);
     if (head_cmd) hrx_hal_cmdbuf_destroy(head_cmd);
     if (pf_full_cmd) hrx_hal_cmdbuf_destroy(pf_full_cmd);
     if (pf_prefix_cmd) hrx_hal_cmdbuf_destroy(pf_prefix_cmd);
     for (auto* c : pf_staging_layer_cmds) if (c) hrx_hal_cmdbuf_destroy(c);
+    for (auto* c : pf_staging_layer_cmds_s1) if (c) hrx_hal_cmdbuf_destroy(c);
     if (pf_head_cmd) hrx_hal_cmdbuf_destroy(pf_head_cmd);
     if (vf_cmd) hrx_hal_cmdbuf_destroy(vf_cmd);
     if (vf_prefix_cmd) hrx_hal_cmdbuf_destroy(vf_prefix_cmd);
     for (auto* c : vf_staging_cmds) if (c) hrx_hal_cmdbuf_destroy(c);
+    for (auto* c : vf_staging_cmds_s1) if (c) hrx_hal_cmdbuf_destroy(c);
+    if (stg_up_sem) hrx_hal_sem_destroy(stg_up_sem);
+    if (stg_ex_sem) hrx_hal_sem_destroy(stg_ex_sem);
     if (vf_head_cmd) hrx_hal_cmdbuf_destroy(vf_head_cmd);
     if (vf_tree_compact_cmd) hrx_hal_cmdbuf_destroy(vf_tree_compact_cmd);
     for (auto& kv : kernels) hrx_hal_kernel_destroy(kv.second);
@@ -3049,9 +3081,16 @@ struct DenseTransformerEngine {
     }
 
     if (n_layers_staging > 0) {
-      // Ensure reusable 1-layer staging buffers fit within weight_budget_bytes by evicting tail VRAM layers if needed.
+      int req_slots = hrx_hal_runtime_has_distinct_transfer_queue(rt) ? 2 : 1;
+      if (const char* es = std::getenv("STRATA_HRX_STG_SLOTS")) {
+        int v = std::atoi(es);
+        if (v == 1 || v == 2) req_slots = v;
+      }
+      if (n_layers_staging < 2) req_slots = 1;
+      uint64_t need_stg_bytes = stg_total_bytes * (uint64_t)req_slots;
+      // Ensure reusable staging buffers fit within weight_budget_bytes by evicting tail VRAM layers if needed.
       for (int ev = (int)cfg.n_layer - 1;
-           ev >= 0 && offload_policy != "none" && resident_vram_bytes + stg_total_bytes > weight_budget_bytes;
+           ev >= 0 && offload_policy != "none" && resident_vram_bytes + need_stg_bytes > weight_budget_bytes;
            --ev) {
         auto& elw = layers[(uint32_t)ev];
         if (elw.loc != LOC_VRAM) continue;
@@ -3084,14 +3123,31 @@ struct DenseTransformerEngine {
         offloaded_staging_bytes += el_bytes;
         n_layers_staging++;
       }
-      stg_q = alloc_vram((size_t)max_q, false);
-      if (max_k > 0) stg_k = alloc_vram((size_t)max_k, false);
-      if (max_v > 0) stg_v = alloc_vram((size_t)max_v, false);
-      stg_o = alloc_vram((size_t)max_o, false);
-      if (has_attn_gate) stg_gate = alloc_vram((size_t)max_gate, false);
-      stg_g = alloc_vram((size_t)max_g, false);
-      stg_u = alloc_vram((size_t)max_u, false);
-      stg_d = alloc_vram((size_t)max_d, false);
+      auto alloc_slot = [&](StagingSlot& sl, bool allow_fail) -> bool {
+        sl.q = alloc_vram((size_t)max_q, false, allow_fail); if (!sl.q) return false;
+        if (max_k > 0) { sl.k = alloc_vram((size_t)max_k, false, allow_fail); if (!sl.k) return false; }
+        if (max_v > 0) { sl.v = alloc_vram((size_t)max_v, false, allow_fail); if (!sl.v) return false; }
+        sl.o = alloc_vram((size_t)max_o, false, allow_fail); if (!sl.o) return false;
+        if (has_attn_gate) { sl.gate = alloc_vram((size_t)max_gate, false, allow_fail); if (!sl.gate) return false; }
+        sl.g = alloc_vram((size_t)max_g, false, allow_fail); if (!sl.g) return false;
+        sl.u = alloc_vram((size_t)max_u, false, allow_fail); if (!sl.u) return false;
+        sl.d = alloc_vram((size_t)max_d, false, allow_fail); if (!sl.d) return false;
+        return true;
+      };
+      alloc_slot(stg_slots[0], false);
+      n_stg_slots = 1;
+      if (req_slots == 2 && resident_vram_bytes + stg_total_bytes <= weight_budget_bytes) {
+        if (alloc_slot(stg_slots[1], true)) {
+          n_stg_slots = 2;
+        }
+      }
+      stg_q = stg_slots[0].q; stg_k = stg_slots[0].k; stg_v = stg_slots[0].v; stg_o = stg_slots[0].o;
+      stg_gate = stg_slots[0].gate; stg_g = stg_slots[0].g; stg_u = stg_slots[0].u; stg_d = stg_slots[0].d;
+      if (log_fp) {
+        std::fprintf(log_fp, "[STG] slots=%d (%.1f MiB/slot, distinct_transfer_queue=%d)\n",
+                     n_stg_slots, stg_total_bytes / (1024.0 * 1024.0),
+                     hrx_hal_runtime_has_distinct_transfer_queue(rt));
+      }
     }
 
     place_kv_caches(layer_kv_bytes, layer_row_b);
@@ -3340,7 +3396,15 @@ struct DenseTransformerEngine {
     char q_err[128] = {};
     const bool has_q = (hrx_hal_query_vram_info(rt, &q_tot, &q_free, q_err, sizeof(q_err)) == 0);
     const uint64_t kReserve2G = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-    const uint64_t kLiveCushion = 128ULL * 1024ULL * 1024ULL;
+    // Keep enough live VRAM headroom after repack + prefill workspace so Windows WDDM
+    // does not silently evict newly-repacked RP_Q4 buffers into GTT (observed cliff at
+    // ~0.60 GiB free on RX 9070 XT 16 GiB with DFlash2, causing 2.27x verify slowdown).
+    uint64_t live_cushion_mib = 576ULL;
+    if (const char* ec = std::getenv("STRATA_HRX_REPACK_CUSHION_MIB")) {
+      int v = std::atoi(ec);
+      if (v >= 0) live_cushion_mib = (uint64_t)v;
+    }
+    const uint64_t kLiveCushion = live_cushion_mib * 1024ULL * 1024ULL;
     uint64_t hard_limit = vram_budget_bytes;
     uint64_t avail = 0;
     if (allow_dflash && has_q && q_tot > kReserve2G) {
@@ -3956,14 +4020,70 @@ struct DenseTransformerEngine {
     auto fast_iq4xs = [&](uint32_t) -> bool {
       return false;
     };
-    if (auto* gg = fast_iq4xs(tg.type) ? nullptr : ensure_moe_grid(tg.type)) {
+    auto pm_suf = [&](uint32_t type) -> const char* {
+      switch (type) {
+        case 39: return "mxfp4";
+        case 23: return "iq4_xs";
+        case 16: return "iq2_xxs";
+        case 18: return "iq3_xxs";
+        case 17: return "iq2_xs";
+        case 21: return "iq3_s";
+        case 22: return "iq2_s";
+        default: return nullptr;
+      }
+    };
+    const char* pmg = pm_suf(tg.type);
+    const char* pmu = pm_suf(tu.type);
+    const char* pmd = pm_suf(td.type);
+    const bool use_pf_grouped = use_fast_moe && (max_m >= 16) && (moe_ids == pf_moe_ids) &&
+                                pf_moe_sorted_slots && pf_moe_down_tmp && (pf_moe_max_tiles > 0) &&
+                                (cfg.n_expert <= 512) && (cfg.n_expert_used <= 16) &&
+                                (pmg || pmu || pmd) &&
+                                env_flag("STRATA_HRX_PF_MOE_GROUPED", true);
+    auto make_pm_cfg = [&](uint32_t dim, uint32_t rows) {
+      std::ostringstream s;
+      s << "config.def @pm.dim = " << dim << " : index\n"
+        << "config.def @pm.rows = " << rows << " : index\n"
+        << "config.def @pm.bpr32 = " << (dim / 32) << " : index\n"
+        << "config.def @pm.bpr256 = " << (dim / 256) << " : index\n"
+        << "config.def @pm.n_exp = " << cfg.n_expert << " : index\n"
+        << "config.def @pm.k_used = " << cfg.n_expert_used << " : index\n"
+        << "config.def @pm.max_m = " << max_m << " : index\n"
+        << "config.def @pm.max_tiles = " << pf_moe_max_tiles << " : index\n";
+      return s.str();
+    };
+    if (use_pf_grouped) {
+      push(list, get_kernel("prefill_moe_grouped_gfx12.loom", make_pm_cfg(cfg.n_embd, m_ff), "dm_moe_group_tokens"),
+           {moe_ids, pf_moe_sorted_slots, pf_moe_tile_e, pf_moe_tile_s, pf_moe_tile_len, pf_moe_tile_count, meta_buf});
+    }
+    if (use_pf_grouped && pmg) {
+      std::string psym = std::string("pm_proj_") + pmg;
+      std::string pcfg = make_pm_cfg(cfg.n_embd, m_ff);
+      if (auto* gg = ensure_moe_grid(tg.type)) {
+        push(list, get_kernel("prefill_moe_grouped_gfx12.loom", pcfg, psym),
+             {wg, gg, x_q8, pf_moe_sorted_slots, pf_moe_tile_e, pf_moe_tile_s, pf_moe_tile_len, pf_moe_tile_count, moe_gate});
+      } else {
+        push(list, get_kernel("prefill_moe_grouped_gfx12.loom", pcfg, psym),
+             {wg, x_q8, pf_moe_sorted_slots, pf_moe_tile_e, pf_moe_tile_s, pf_moe_tile_len, pf_moe_tile_count, moe_gate});
+      }
+    } else if (auto* gg = fast_iq4xs(tg.type) ? nullptr : ensure_moe_grid(tg.type)) {
       push(list, get_kernel(moe_mod(tg.type), cfg_gu, sg),
            {wg, gg, x_q8, moe_ids, moe_gate, meta_buf});
     } else {
       push(list, get_kernel(moe_mod(tg.type), cfg_gu, sg),
            {wg, is_quant_type(tg.type) ? x_q8 : x_norm, moe_ids, moe_gate, meta_buf});
     }
-    if (auto* gu = fast_iq4xs(tu.type) ? nullptr : ensure_moe_grid(tu.type)) {
+    if (use_pf_grouped && pmu) {
+      std::string psym = std::string("pm_proj_") + pmu;
+      std::string pcfg = make_pm_cfg(cfg.n_embd, m_ff);
+      if (auto* gu = ensure_moe_grid(tu.type)) {
+        push(list, get_kernel("prefill_moe_grouped_gfx12.loom", pcfg, psym),
+             {wu, gu, x_q8, pf_moe_sorted_slots, pf_moe_tile_e, pf_moe_tile_s, pf_moe_tile_len, pf_moe_tile_count, moe_up});
+      } else {
+        push(list, get_kernel("prefill_moe_grouped_gfx12.loom", pcfg, psym),
+             {wu, x_q8, pf_moe_sorted_slots, pf_moe_tile_e, pf_moe_tile_s, pf_moe_tile_len, pf_moe_tile_count, moe_up});
+      }
+    } else if (auto* gu = fast_iq4xs(tu.type) ? nullptr : ensure_moe_grid(tu.type)) {
       push(list, get_kernel(moe_mod(tu.type), cfg_gu, su),
            {wu, gu, x_q8, moe_ids, moe_up, meta_buf});
     } else {
@@ -3980,7 +4100,19 @@ struct DenseTransformerEngine {
       push(list, get_kernel(swiglu_mod, cfg_gu, "dm_moe_swiglu_q8_1"),
            {moe_gate, moe_up, moe_inter, moe_q8, meta_buf});
     }
-    if (auto* gd = fast_iq4xs(td.type) ? nullptr : ensure_moe_grid(td.type)) {
+    if (use_pf_grouped && pmd) {
+      std::string psym = std::string("pm_down_") + pmd;
+      std::string pcfg = make_pm_cfg(m_ff, cfg.n_embd);
+      if (auto* gd = ensure_moe_grid(td.type)) {
+        push(list, get_kernel("prefill_moe_grouped_gfx12.loom", pcfg, psym),
+             {wd, gd, moe_q8, pf_moe_sorted_slots, pf_moe_tile_e, pf_moe_tile_s, pf_moe_tile_len, pf_moe_tile_count, pf_moe_down_tmp});
+      } else {
+        push(list, get_kernel("prefill_moe_grouped_gfx12.loom", pcfg, psym),
+             {wd, moe_q8, pf_moe_sorted_slots, pf_moe_tile_e, pf_moe_tile_s, pf_moe_tile_len, pf_moe_tile_count, pf_moe_down_tmp});
+      }
+      push(list, get_kernel("prefill_moe_grouped_gfx12.loom", pcfg, "dm_moe_combine_f32"),
+           {pf_moe_down_tmp, moe_wts, proj_out, meta_buf});
+    } else if (auto* gd = fast_iq4xs(td.type) ? nullptr : ensure_moe_grid(td.type)) {
       push(list, get_kernel(moe_mod(td.type), cfg_dn, sd),
            {wd, gd, moe_q8, moe_ids, moe_wts, proj_out, meta_buf});
     } else {
@@ -4172,7 +4304,9 @@ struct DenseTransformerEngine {
                          : (layer_kv_type(l) == KV_Q8_0) ? "dt_gqa_attn_q8kv_split"
                          : (layer_kv_type(l) == KV_FP8) ? "fp8kv_gqa_attn_split"
                          : "dt_gqa_attn_q4kv_split";
-      const bool fast_attn = use_fast_split_attn(hrx_hal_runtime_is_gfx12(rt) != 0, layer_kv_type(l) == KV_F16, l_hd, (uint32_t)layer_kv_cap[l],
+      const bool fast_attn = use_fast_split_attn(hrx_hal_runtime_is_gfx12(rt) != 0,
+                                                 layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0 || layer_kv_type(l) == KV_FP8,
+                                                 l_hd, (uint32_t)layer_kv_cap[l],
                                                  layer_kv_loc[l] == LOC_VRAM, std::getenv("STRATA_HRX_FAST_ATTN"));
       std::string ac = "config.def @dt.n_head = " + std::to_string(cfg.n_head) + " : index\nconfig.def @dt.n_kv = " + std::to_string(l_nkv) +
                        " : index\nconfig.def @dt.head_dim = " + std::to_string(l_hd) + " : index\nconfig.def @dt.max_seq = " + std::to_string(cfg.max_seq) +
@@ -4779,11 +4913,12 @@ struct DenseTransformerEngine {
       return;
     }
 
-    // Split: resident/GTT layers first (single cmdbuf) -> staged layers (1 cmdbuf each) -> LM head
+    // Split: resident/GTT layers first (single cmdbuf) -> staged layers (1 cmdbuf each, per slot) -> LM head
     prefix_items.clear();
     staging_layer_items.resize(cfg.n_layer);
     staging_layer_descs.resize(cfg.n_layer);
     staging_layer_cmds.assign(cfg.n_layer, nullptr);
+    staging_layer_cmds_s1.assign(cfg.n_layer, nullptr);
     bool seen_staging = false;
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
       auto& lw = layers[l];
@@ -4793,13 +4928,22 @@ struct DenseTransformerEngine {
       } else {
         seen_staging = true;
         if (lw.loc == LOC_STAGING) {
-          emit_layer(staging_layer_items[l], l, stg_q, stg_k, stg_v, stg_o, stg_g, stg_u, stg_d,
-                     has_attn_gate ? stg_gate : nullptr);
+          emit_layer(staging_layer_items[l], l, stg_slots[0].q, stg_slots[0].k, stg_slots[0].v,
+                     stg_slots[0].o, stg_slots[0].g, stg_slots[0].u, stg_slots[0].d,
+                     has_attn_gate ? stg_slots[0].gate : nullptr);
+          staging_layer_cmds[l] = compile_decode_minbar(staging_layer_items[l], staging_layer_descs[l], ("STG-L" + std::to_string(l)).c_str(), nullptr);
+          if (n_stg_slots > 1) {
+            std::vector<DispatchItem> it1; std::vector<hrx_hal_dispatch_desc_t> d1;
+            emit_layer(it1, l, stg_slots[1].q, stg_slots[1].k, stg_slots[1].v,
+                       stg_slots[1].o, stg_slots[1].g, stg_slots[1].u, stg_slots[1].d,
+                       has_attn_gate ? stg_slots[1].gate : nullptr);
+            staging_layer_cmds_s1[l] = compile_decode_minbar(it1, d1, ("STG1-L" + std::to_string(l)).c_str(), nullptr);
+          }
         } else {
           emit_layer(staging_layer_items[l], l, lw.wq, lw.wk, lw.wv, lw.wo, lw.wg, lw.wu, lw.wd,
                      has_attn_gate ? lw.wgate : nullptr);
+          staging_layer_cmds[l] = compile_decode_minbar(staging_layer_items[l], staging_layer_descs[l], ("STG-L" + std::to_string(l)).c_str(), nullptr);
         }
-        staging_layer_cmds[l] = compile_decode_minbar(staging_layer_items[l], staging_layer_descs[l], ("STG-L" + std::to_string(l)).c_str(), nullptr);
       }
     }
     if (!prefix_items.empty()) {
@@ -5002,6 +5146,169 @@ struct DenseTransformerEngine {
     }
   }
 
+  void ensure_stg_sems() {
+    char err[512] = {};
+    if (!stg_up_sem && hrx_hal_sem_create(rt, &stg_up_sem, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT] create stg_up_sem: %s\n", err);
+      std::exit(1);
+    }
+    if (!stg_ex_sem && hrx_hal_sem_create(rt, &stg_ex_sem, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DT] create stg_ex_sem: %s\n", err);
+      std::exit(1);
+    }
+  }
+
+  size_t fill_stg_writes(uint32_t l, int slot, hrx_hal_host_write_t* w) const {
+    const auto& lw = layers[l];
+    const auto& sl = stg_slots[slot];
+    size_t n = 0;
+    w[n++] = {sl.q, lw.hq.data(), lw.hq.size()};
+    if (!lw.hk.empty()) w[n++] = {sl.k, lw.hk.data(), lw.hk.size()};
+    if (!lw.hv.empty()) w[n++] = {sl.v, lw.hv.data(), lw.hv.size()};
+    w[n++] = {sl.o, lw.ho.data(), lw.ho.size()};
+    if (has_attn_gate && !lw.hgate.empty()) w[n++] = {sl.gate, lw.hgate.data(), lw.hgate.size()};
+    w[n++] = {sl.g, lw.hg.data(), lw.hg.size()};
+    w[n++] = {sl.u, lw.hu.data(), lw.hu.size()};
+    w[n++] = {sl.d, lw.hd.data(), lw.hd.size()};
+    return n;
+  }
+
+  double exec_staged_pipeline(hrx_hal_cmdbuf_t* prefix_cmd,
+                              const std::vector<hrx_hal_cmdbuf_t*>& cmds_s0,
+                              const std::vector<hrx_hal_cmdbuf_t*>& cmds_s1,
+                              hrx_hal_cmdbuf_t* final_head_cmd,
+                              const char* tag) {
+    char err[512] = {};
+    const bool use_async = env_flag("STRATA_HRX_STG_ASYNC", true);
+    if (!use_async) {
+      double gpu_us = 0.0, u = 0.0;
+      if (prefix_cmd) {
+        if (hrx_hal_cmdbuf_execute(rt, prefix_cmd, &u, err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [%s] prefix_cmd exec: %s\n", tag, err);
+          std::exit(1);
+        }
+        gpu_us += u;
+      }
+      for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+        if (!cmds_s0[l]) continue;
+        auto& lw = layers[l];
+        if (lw.loc == LOC_STAGING) {
+          hrx_hal_host_write_t w[HRX_HAL_MAX_STAGING_WRITES];
+          size_t nw = fill_stg_writes(l, 0, w);
+          for (size_t i = 0; i < nw; ++i) {
+            if (hrx_hal_buffer_upload(rt, w[i].buffer, w[i].src, w[i].byte_size, err, sizeof(err)) != 0) {
+              std::fprintf(stderr, "FATAL [%s] staging upload layer %u: %s\n", tag, l, err);
+              std::exit(1);
+            }
+          }
+        }
+        if (hrx_hal_cmdbuf_execute(rt, cmds_s0[l], &u, err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [%s] staging layer %u exec: %s\n", tag, l, err);
+          std::exit(1);
+        }
+        gpu_us += u;
+      }
+      if (final_head_cmd) {
+        if (hrx_hal_cmdbuf_execute(rt, final_head_cmd, &u, err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [%s] head_cmd exec: %s\n", tag, err);
+          std::exit(1);
+        }
+        gpu_us += u;
+      }
+      return gpu_us;
+    }
+
+    ensure_stg_sems();
+    double t0 = now_ms();
+    std::vector<uint32_t> stg_layers;
+    stg_layers.reserve((size_t)n_layers_staging);
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      if (cmds_s0[l] && layers[l].loc == LOC_STAGING) stg_layers.push_back(l);
+    }
+    const int slots = (n_stg_slots > 1 && cmds_s1.size() == cfg.n_layer) ? 2 : 1;
+    uint64_t last_ex = 0;
+    uint64_t slot_last_ex[2] = {0, 0};
+    uint64_t next_up_val = 0;
+    size_t stg_idx = 0;
+    hrx_hal_host_write_t wbuf[HRX_HAL_MAX_STAGING_WRITES];
+
+    auto submit_upload = [&](size_t idx) -> uint64_t {
+      uint32_t l = stg_layers[idx];
+      int slot = (int)(idx % (size_t)slots);
+      size_t nw = fill_stg_writes(l, slot, wbuf);
+      uint64_t sig_u = ++stg_up_val;
+      uint64_t w_ex = slot_last_ex[slot];
+      if (hrx_hal_queue_upload_batch_async(rt, wbuf, nw,
+                                           w_ex ? stg_ex_sem : nullptr, w_ex,
+                                           stg_up_sem, sig_u, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [%s] async batch upload layer %u slot %d: %s\n", tag, l, slot, err);
+        std::exit(1);
+      }
+      return sig_u;
+    };
+
+    if (prefix_cmd) {
+      uint64_t sig_e = ++stg_ex_val;
+      if (hrx_hal_cmdbuf_submit_async(rt, prefix_cmd, nullptr, 0, nullptr, 0,
+                                      stg_ex_sem, sig_e, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [%s] prefix_cmd async submit: %s\n", tag, err);
+        std::exit(1);
+      }
+      last_ex = sig_e;
+    }
+    if (!stg_layers.empty()) {
+      next_up_val = submit_upload(0);
+    }
+    for (uint32_t l = 0; l < cfg.n_layer; ++l) {
+      if (!cmds_s0[l]) continue;
+      if (layers[l].loc == LOC_STAGING) {
+        int slot = (int)(stg_idx % (size_t)slots);
+        uint64_t up_wait = next_up_val;
+        hrx_hal_cmdbuf_t* cb = (slot == 1 && cmds_s1[l]) ? cmds_s1[l] : cmds_s0[l];
+        uint64_t sig_e = ++stg_ex_val;
+        if (hrx_hal_cmdbuf_submit_async(rt, cb,
+                                        stg_up_sem, up_wait,
+                                        last_ex ? stg_ex_sem : nullptr, last_ex,
+                                        stg_ex_sem, sig_e, err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [%s] layer %u async submit: %s\n", tag, l, err);
+          std::exit(1);
+        }
+        last_ex = sig_e;
+        slot_last_ex[slot] = sig_e;
+        stg_idx++;
+        if (stg_idx < stg_layers.size()) {
+          next_up_val = submit_upload(stg_idx);
+        }
+      } else {
+        uint64_t sig_e = ++stg_ex_val;
+        if (hrx_hal_cmdbuf_submit_async(rt, cmds_s0[l],
+                                        last_ex ? stg_ex_sem : nullptr, last_ex,
+                                        nullptr, 0,
+                                        stg_ex_sem, sig_e, err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [%s] resident layer %u async submit: %s\n", tag, l, err);
+          std::exit(1);
+        }
+        last_ex = sig_e;
+      }
+    }
+    if (final_head_cmd) {
+      uint64_t sig_e = ++stg_ex_val;
+      if (hrx_hal_cmdbuf_submit_async(rt, final_head_cmd,
+                                      last_ex ? stg_ex_sem : nullptr, last_ex,
+                                      nullptr, 0,
+                                      stg_ex_sem, sig_e, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [%s] head_cmd async submit: %s\n", tag, err);
+        std::exit(1);
+      }
+      last_ex = sig_e;
+    }
+    if (last_ex > 0 && hrx_hal_sem_wait(stg_ex_sem, last_ex, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [%s] pipeline wait: %s\n", tag, err);
+      std::exit(1);
+    }
+    return (now_ms() - t0) * 1000.0;
+  }
+
   int32_t forward_token(int32_t tok, int32_t pos, double* out_gpu_us = nullptr) {
     kv_written = std::max(kv_written, pos + 1);
     last_io_error.clear();
@@ -5036,44 +5343,7 @@ struct DenseTransformerEngine {
         std::exit(1);
       }
     } else {
-      double u = 0.0;
-      if (resident_prefix_cmd) {
-        if (hrx_hal_cmdbuf_execute(rt, resident_prefix_cmd, &u, err, sizeof(err)) != 0) {
-          std::fprintf(stderr, "FATAL [DT] prefix_cmd exec: %s\n", err);
-          std::exit(1);
-        }
-        gpu_us += u;
-      }
-      for (uint32_t l = 0; l < cfg.n_layer; ++l) {
-        if (!staging_layer_cmds[l]) continue;
-        auto& lw = layers[l];
-        if (lw.loc == LOC_STAGING) {
-          auto stg_up = [&](hrx_hal_buffer_t* dst, const std::vector<uint8_t>& src, const char* nm) {
-            if (hrx_hal_buffer_upload(rt, dst, src.data(), src.size(), err, sizeof(err)) != 0) {
-              std::fprintf(stderr, "FATAL [DT] staging upload %s layer %u: %s\n", nm, l, err);
-              std::exit(1);
-            }
-          };
-          stg_up(stg_q, lw.hq, "q");
-          if (!lw.hk.empty()) stg_up(stg_k, lw.hk, "k");
-          if (!lw.hv.empty()) stg_up(stg_v, lw.hv, "v");
-          stg_up(stg_o, lw.ho, "o");
-          if (has_attn_gate) stg_up(stg_gate, lw.hgate, "gate");
-          stg_up(stg_g, lw.hg, "g");
-          stg_up(stg_u, lw.hu, "u");
-          stg_up(stg_d, lw.hd, "d");
-        }
-        if (hrx_hal_cmdbuf_execute(rt, staging_layer_cmds[l], &u, err, sizeof(err)) != 0) {
-          std::fprintf(stderr, "FATAL [DT] staging layer %u exec: %s\n", l, err);
-          std::exit(1);
-        }
-        gpu_us += u;
-      }
-      if (hrx_hal_cmdbuf_execute(rt, head_cmd, &u, err, sizeof(err)) != 0) {
-        std::fprintf(stderr, "FATAL [DT] head_cmd exec: %s\n", err);
-        std::exit(1);
-      }
-      gpu_us += u;
+      gpu_us = exec_staged_pipeline(resident_prefix_cmd, staging_layer_cmds, staging_layer_cmds_s1, head_cmd, "DT");
     }
     if (out_gpu_us) *out_gpu_us = gpu_us;
 
@@ -5112,44 +5382,7 @@ struct DenseTransformerEngine {
         std::exit(1);
       }
     } else {
-      double u = 0.0;
-      if (resident_prefix_cmd) {
-        if (hrx_hal_cmdbuf_execute(rt, resident_prefix_cmd, &u, err, sizeof(err)) != 0) {
-          std::fprintf(stderr, "FATAL [DT] prefix_cmd exec (emb): %s\n", err);
-          std::exit(1);
-        }
-        gpu_us += u;
-      }
-      for (uint32_t l = 0; l < cfg.n_layer; ++l) {
-        if (!staging_layer_cmds[l]) continue;
-        auto& lw = layers[l];
-        if (lw.loc == LOC_STAGING) {
-          auto stg_up = [&](hrx_hal_buffer_t* dst, const std::vector<uint8_t>& src, const char* nm) {
-            if (hrx_hal_buffer_upload(rt, dst, src.data(), src.size(), err, sizeof(err)) != 0) {
-              std::fprintf(stderr, "FATAL [DT] staging upload %s layer %u: %s\n", nm, l, err);
-              std::exit(1);
-            }
-          };
-          stg_up(stg_q, lw.hq, "q");
-          if (!lw.hk.empty()) stg_up(stg_k, lw.hk, "k");
-          if (!lw.hv.empty()) stg_up(stg_v, lw.hv, "v");
-          stg_up(stg_o, lw.ho, "o");
-          if (has_attn_gate) stg_up(stg_gate, lw.hgate, "gate");
-          stg_up(stg_g, lw.hg, "g");
-          stg_up(stg_u, lw.hu, "u");
-          stg_up(stg_d, lw.hd, "d");
-        }
-        if (hrx_hal_cmdbuf_execute(rt, staging_layer_cmds[l], &u, err, sizeof(err)) != 0) {
-          std::fprintf(stderr, "FATAL [DT] staging layer %u exec (emb): %s\n", l, err);
-          std::exit(1);
-        }
-        gpu_us += u;
-      }
-      if (hrx_hal_cmdbuf_execute(rt, head_cmd, &u, err, sizeof(err)) != 0) {
-        std::fprintf(stderr, "FATAL [DT] head_cmd exec (emb): %s\n", err);
-        std::exit(1);
-      }
-      gpu_us += u;
+      gpu_us = exec_staged_pipeline(resident_prefix_cmd, staging_layer_cmds, staging_layer_cmds_s1, head_cmd, "DT-EMB");
     }
     if (out_gpu_us) *out_gpu_us = gpu_us;
 
@@ -5334,8 +5567,17 @@ struct DenseTransformerEngine {
            {s.fa_part_o, s.fa_part_ml, s.qdim_f16, s.meta});
       return;
     }
+    if (l_hd == 64 && (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0 || layer_kv_type(l) == KV_FP8)) {
+      const char* fa64_sym = (layer_kv_type(l) == KV_F16) ? "wmma_fa2_gqa_hd64_f16kv"
+                           : (layer_kv_type(l) == KV_Q8_0) ? "wmma_fa2_gqa_hd64_q8kv"
+                           : "wmma_fa2_gqa_hd64_fp8kv";
+      push(list, get_kernel("prefill_wmma_attn_hd64_gfx12.loom", ac.str(), fa64_sym),
+           {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
+      return;
+    }
     const char* fa_sym = (layer_kv_type(l) == KV_F16) ? "wmma_fa2_gqa_causal_f16_f16kv"
                        : (layer_kv_type(l) == KV_Q8_0) ? "wmma_fa2_gqa_causal_f16_q8kv"
+                       : (layer_kv_type(l) == KV_FP8) ? "wmma_fa2_gqa_causal_f16_fp8kv"
                        : "wmma_fa2_gqa_causal_f16_f32kv_ring";
     push(list, get_kernel("prefill_wmma_attn_gfx12.loom", ac.str(), fa_sym),
          {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
@@ -5487,7 +5729,7 @@ struct DenseTransformerEngine {
   }
 
   static bool is_wmma_dense_type(uint32_t t) {
-    return t == 1 || t == 2 || t == 8 || t == 11 || t == 12 || t == 13 || t == 14 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 30;
+    return t == 1 || t == 2 || t == 6 || t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 30;
   }
 
   static int default_wmma_16xn() {
@@ -6065,12 +6307,26 @@ struct DenseTransformerEngine {
     if (ti.type == 2) {
       std::string sym = std::string("wmma_gemm_q4_0") + (use_128 ? "_128x128" : "_64x64");
       push(list, get_kernel("prefill_wmma_quant_ext_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+    } else if (ti.type == 6) {
+      std::string sym = std::string("wmma_gemm_q5_0") + (use_128 ? "_128x128" : "_64x64");
+      push(list, get_kernel("prefill_wmma_quant_ext_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
     } else if (ti.type == 20) {
       std::string sym = std::string("wmma_gemm_iq4_nl") + (use_128 ? "_128x128" : "_64x64");
       push(list, get_kernel("prefill_wmma_quant_ext_gfx12.loom", c.str(), sym), {wb, b_iq4xs_pair, x_f16, y_f32, meta_buf});
     } else if (ti.type == 11) {
       std::string sym = std::string("wmma_gemm_q3_k") + (use_128 ? "_128x128" : "_64x64");
       push(list, get_kernel("prefill_wmma_quant_ext_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+    } else if (ti.type == 10) {
+      std::string sym = std::string("wmma_gemm_q2_k") + (use_128 ? "_128x128" : "_64x64");
+      push(list, get_kernel("prefill_wmma_q2_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+    } else if (ti.type == 16) {
+      if (!b_iq2xxs_grid) b_iq2xxs_grid = upload_new_vram(kIq2xxsGridU32, sizeof(kIq2xxsGridU32));
+      std::string sym = std::string("wmma_gemm_iq2_xxs") + (use_128 ? "_128x128" : "_64x64");
+      push(list, get_kernel("prefill_wmma_q2_gfx12.loom", c.str(), sym), {wb, b_iq2xxs_grid, x_f16, y_f32, meta_buf});
+    } else if (ti.type == 17) {
+      if (!b_iq2xs_grid) b_iq2xs_grid = upload_new_vram(kIq2xsGridU32, sizeof(kIq2xsGridU32));
+      std::string sym = std::string("wmma_gemm_iq2_xs") + (use_128 ? "_128x128" : "_64x64");
+      push(list, get_kernel("prefill_wmma_q2_gfx12.loom", c.str(), sym), {wb, b_iq2xs_grid, x_f16, y_f32, meta_buf});
     } else if (ti.type == 1) {
       std::string sym = std::string("wmma_gemm_f16") + suf;
       push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
@@ -6118,9 +6374,9 @@ struct DenseTransformerEngine {
   bool is_wmma_pf_layer(uint32_t l) const {
     if (!use_pf_wmma) return false;
     bool is_moe = (l < layers.size()) ? layers[l].is_moe : layer_is_moe_meta(l);
-    if (cfg.n_embd < 256 || (cfg.n_embd % 64) != 0 ||
+    if (cfg.n_embd < 256 || (cfg.n_embd % 256) != 0 ||
         cfg.layer_q_dim((int)l) < 256 || (cfg.layer_q_dim((int)l) % 64) != 0) return false;
-    if (!is_moe && (cfg.n_ff < 256 || (cfg.n_ff % 64) != 0)) return false;
+    if (!is_moe && (cfg.n_ff < 256 || (cfg.n_ff % 256) != 0)) return false;
     std::string pfx = "blk." + std::to_string(l) + ".";
     auto itk = tmeta.find(pfx + "attn_k.weight");
     auto itv = tmeta.find(pfx + "attn_v.weight");
@@ -6409,7 +6665,7 @@ struct DenseTransformerEngine {
               push(list, get_kernel("prefill_dense_dp4a.loom", qc.str(), "pf_quantize_f32_to_q8_1_batch"),
                    {s.attn_out, s.q8_qdim, s.meta});
             }
-          } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0 && layer_kv_type(l) != KV_FP8) {
+          } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 64 || l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0) {
             emit_wmma_fa2_attn(list, s, l, pa);
             if (wgate) {
               push(list, get_kernel("prefill_dense_ops.loom", pc, "pd_apply_attn_gate_f16_to_q8_1_batch"),
@@ -6448,7 +6704,7 @@ struct DenseTransformerEngine {
                << "config.def @wd.wg = 256 : index\n";
             push(list, get_kernel("prefill_wmma_dense_gfx12.loom", wc.str(), "wmma_f32_to_f16_batch"),
                  {s.attn_out, s.qdim_f16, s.meta});
-          } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0 && layer_kv_type(l) != KV_FP8) {
+          } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 64 || l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0) {
             emit_wmma_fa2_attn(list, s, l, pa);
           } else {
             const char* gqa_f16_sym = (layer_kv_type(l) == KV_F16) ? "pd_gqa_prefill_causal_f16_f16kv"
@@ -6596,7 +6852,7 @@ struct DenseTransformerEngine {
            << "config.def @wd.wg = 256 : index\n";
         push(list, get_kernel("prefill_wmma_dense_gfx12.loom", wc.str(), "wmma_f32_to_f16_batch"),
              {s.attn_out, s.qdim_f16, s.meta});
-      } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0 && layer_kv_type(l) != KV_FP8) {
+      } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 64 || l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0) {
         emit_wmma_fa2_attn(list, s, l, pa);
       } else {
         const char* gqa_f16_sym = (layer_kv_type(l) == KV_F16) ? "pd_gqa_prefill_causal_f16_f16kv"
@@ -6871,6 +7127,8 @@ struct DenseTransformerEngine {
     add_mut(vf_ple_proj); add_mut(vf_ple_in); add_mut(vf_ple_gate); add_mut(vf_ple_q8);
     add_mut(pf_moe_ids); add_mut(pf_moe_wts); add_mut(pf_moe_gate); add_mut(pf_moe_up);
     add_mut(pf_moe_inter); add_mut(pf_moe_q8);
+    add_mut(pf_moe_sorted_slots); add_mut(pf_moe_tile_e); add_mut(pf_moe_tile_s);
+    add_mut(pf_moe_tile_len); add_mut(pf_moe_tile_count); add_mut(pf_moe_down_tmp);
     add_mut(vf_moe_ids); add_mut(vf_moe_wts); add_mut(vf_moe_gate); add_mut(vf_moe_up);
     add_mut(vf_moe_inter); add_mut(vf_moe_q8);
     add_mut(pf_ff_gate); add_mut(pf_ff_up); add_mut(pf_x_f16); add_mut(pf_qdim_f16); add_mut(pf_ff_f16);
@@ -6910,6 +7168,9 @@ struct DenseTransformerEngine {
       if (sym == "dt_tree_compact_feats_f16") return {it.bufs[0]};
       if (sym == "wmma_fa2_gqa_causal_f16" || sym == "wmma_fa2_gqa_causal_f16_f32kv_ring" ||
           sym == "wmma_fa2_gqa_causal_f16_f16kv" || sym == "wmma_fa2_gqa_causal_f16_q8kv" ||
+          sym == "wmma_fa2_gqa_causal_f16_fp8kv" ||
+          sym == "wmma_fa2_gqa_hd64_f16kv" || sym == "wmma_fa2_gqa_hd64_q8kv" ||
+          sym == "wmma_fa2_gqa_hd64_fp8kv" ||
           sym == "pd_gqa_prefill_causal_f16" || sym == "pd_gqa_prefill_causal_f16_f32kv_ring" ||
           sym == "pd_gqa_prefill_causal_f16_f16kv" || sym == "pd_gqa_prefill_causal_f16_q8kv" ||
           sym == "pd_gqa_prefill_causal_f16_q4kv" || sym == "fp8kv_gqa_prefill_causal_f16" ||
@@ -6928,6 +7189,12 @@ struct DenseTransformerEngine {
       if (sym == "dm_moe_swiglu_q8_1") return {it.bufs[2], it.bufs[3]};
       if (sym == "dm_moe_swiglu_oai_bias_q8_1") return {it.bufs[5], it.bufs[6]};
       if (sym == "dm_moe_add_down_bias_f32") return {it.bufs[0]};
+      if (sym == "dm_router_gemv_f32") return {it.bufs[2]};
+      if (sym == "dm_router_gemv_bias_f32") return {it.bufs[3]};
+      if (sym == "dm_router_select_topk") return {it.bufs[1], it.bufs[2]};
+      if (sym == "dm_moe_group_tokens") return {it.bufs[1], it.bufs[2], it.bufs[3], it.bufs[4], it.bufs[5]};
+      if (sym == "dm_moe_combine_f32") return {it.bufs[2]};
+      if ((sym.rfind("pm_proj_", 0) == 0 || sym.rfind("pm_down_", 0) == 0) && !it.bufs.empty()) return {it.bufs.back()};
       if (sym.rfind("dm_gqa_prefill_sinks_", 0) == 0) return {it.bufs[3]};
       if (sym.rfind("dm_moe_proj_", 0) == 0 && it.bufs.size() >= 2) return {it.bufs[it.bufs.size() - 2]};
       if (sym.rfind("dm_moe_down_combine_", 0) == 0 && it.bufs.size() >= 2) return {it.bufs[it.bufs.size() - 2]};
@@ -7186,6 +7453,7 @@ struct DenseTransformerEngine {
       vf_staging_items.resize(cfg.n_layer);
       vf_staging_descs.resize(cfg.n_layer);
       vf_staging_cmds.assign(cfg.n_layer, nullptr);
+      vf_staging_cmds_s1.assign(cfg.n_layer, nullptr);
       bool seen_staging = false;
       for (uint32_t l = 0; l < cfg.n_layer; ++l) {
         auto& lw = layers[l];
@@ -7195,14 +7463,25 @@ struct DenseTransformerEngine {
         } else {
           seen_staging = true;
           if (lw.loc == LOC_STAGING) {
-            emit_pf_layer_ex(vf_staging_items[l], l, vs, stg_q, stg_k, stg_v, stg_o, stg_g, stg_u, stg_d,
-                             has_attn_gate ? stg_gate : nullptr);
+            emit_pf_layer_ex(vf_staging_items[l], l, vs, stg_slots[0].q, stg_slots[0].k, stg_slots[0].v,
+                             stg_slots[0].o, stg_slots[0].g, stg_slots[0].u, stg_slots[0].d,
+                             has_attn_gate ? stg_slots[0].gate : nullptr);
+            vf_staging_cmds[l] = compile_pf_minbar(vf_staging_items[l], vf_staging_descs[l],
+                                                   ("VF-STG-L" + std::to_string(l)).c_str(), nullptr);
+            if (n_stg_slots > 1) {
+              std::vector<DispatchItem> it1; std::vector<hrx_hal_dispatch_desc_t> d1;
+              emit_pf_layer_ex(it1, l, vs, stg_slots[1].q, stg_slots[1].k, stg_slots[1].v,
+                               stg_slots[1].o, stg_slots[1].g, stg_slots[1].u, stg_slots[1].d,
+                               has_attn_gate ? stg_slots[1].gate : nullptr);
+              vf_staging_cmds_s1[l] = compile_pf_minbar(it1, d1,
+                                                        ("VF-STG1-L" + std::to_string(l)).c_str(), nullptr);
+            }
           } else {
             emit_pf_layer_ex(vf_staging_items[l], l, vs, lw.wq, lw.wk, lw.wv, lw.wo, lw.wg, lw.wu, lw.wd,
                              has_attn_gate ? lw.wgate : nullptr);
+            vf_staging_cmds[l] = compile_pf_minbar(vf_staging_items[l], vf_staging_descs[l],
+                                                   ("VF-STG-L" + std::to_string(l)).c_str(), nullptr);
           }
-          vf_staging_cmds[l] = compile_pf_minbar(vf_staging_items[l], vf_staging_descs[l],
-                                                 ("VF-STG-L" + std::to_string(l)).c_str(), nullptr);
         }
       }
       if (!vf_prefix_items.empty()) {
@@ -7348,40 +7627,7 @@ struct DenseTransformerEngine {
         std::exit(1);
       }
     } else {
-      double u = 0.0;
-      if (vf_prefix_cmd) {
-        if (hrx_hal_cmdbuf_execute(rt, vf_prefix_cmd, &u, err, sizeof(err)) != 0) {
-          std::fprintf(stderr, "FATAL [DT-VF] vf_prefix_cmd exec: %s\n", err);
-          std::exit(1);
-        }
-        gpu_us += u;
-      }
-      for (uint32_t l = 0; l < cfg.n_layer; ++l) {
-        if (!vf_staging_cmds[l]) continue;
-        auto& lw = layers[l];
-        if (lw.loc == LOC_STAGING) {
-          auto stg_up = [&](hrx_hal_buffer_t* dst, const std::vector<uint8_t>& src, const char* nm) {
-            if (hrx_hal_buffer_upload(rt, dst, src.data(), src.size(), err, sizeof(err)) != 0) {
-              std::fprintf(stderr, "FATAL [DT-VF] staging upload %s layer %u: %s\n", nm, l, err);
-              std::exit(1);
-            }
-          };
-          stg_up(stg_q, lw.hq, "q"); if (!lw.hk.empty()) stg_up(stg_k, lw.hk, "k"); if (!lw.hv.empty()) stg_up(stg_v, lw.hv, "v");
-          stg_up(stg_o, lw.ho, "o");
-          if (has_attn_gate) stg_up(stg_gate, lw.hgate, "gate");
-          stg_up(stg_g, lw.hg, "g"); stg_up(stg_u, lw.hu, "u"); stg_up(stg_d, lw.hd, "d");
-        }
-        if (hrx_hal_cmdbuf_execute(rt, vf_staging_cmds[l], &u, err, sizeof(err)) != 0) {
-          std::fprintf(stderr, "FATAL [DT-VF] vf staging layer %u exec: %s\n", l, err);
-          std::exit(1);
-        }
-        gpu_us += u;
-      }
-      if (hrx_hal_cmdbuf_execute(rt, vf_head_cmd, &u, err, sizeof(err)) != 0) {
-        std::fprintf(stderr, "FATAL [DT-VF] vf_head_cmd exec: %s\n", err);
-        std::exit(1);
-      }
-      gpu_us += u;
+      gpu_us = exec_staged_pipeline(vf_prefix_cmd, vf_staging_cmds, vf_staging_cmds_s1, vf_head_cmd, "DT-VF");
     }
     if (out_gpu_us) *out_gpu_us = gpu_us;
 
@@ -7616,6 +7862,16 @@ struct DenseTransformerEngine {
       pf_moe_up = alloc_vram(M * k_used * m_ff * 4ULL, false);
       pf_moe_inter = alloc_vram(M * k_used * m_ff * 4ULL, false);
       pf_moe_q8 = alloc_vram(M * k_used * (m_ff / 32ULL) * 36ULL, false);
+      if (M >= 16 && cfg.n_expert <= 512 && k_used <= 16) {
+        size_t max_tiles = (M * k_used + 7ULL) / 8ULL + (size_t)cfg.n_expert;
+        pf_moe_max_tiles = (int)max_tiles;
+        pf_moe_sorted_slots = alloc_vram(M * k_used * 4ULL, false);
+        pf_moe_tile_e = alloc_vram(max_tiles * 4ULL, false);
+        pf_moe_tile_s = alloc_vram(max_tiles * 4ULL, false);
+        pf_moe_tile_len = alloc_vram(max_tiles * 4ULL, false);
+        pf_moe_tile_count = alloc_vram(16ULL, false);
+        pf_moe_down_tmp = alloc_vram(M * k_used * (size_t)cfg.n_embd * 4ULL, false);
+      }
     }
     pf_meta = alloc_vram(4 * 4, true);
     ensure_dflash_pf_buffers();
@@ -7633,6 +7889,7 @@ struct DenseTransformerEngine {
       pf_staging_layer_items.resize(cfg.n_layer);
       pf_staging_layer_descs.resize(cfg.n_layer);
       pf_staging_layer_cmds.assign(cfg.n_layer, nullptr);
+      pf_staging_layer_cmds_s1.assign(cfg.n_layer, nullptr);
       bool seen_staging = false;
       for (uint32_t l = 0; l < cfg.n_layer; ++l) {
         auto& lw = layers[l];
@@ -7642,14 +7899,25 @@ struct DenseTransformerEngine {
         } else {
           seen_staging = true;
           if (lw.loc == LOC_STAGING) {
-            emit_pf_layer(pf_staging_layer_items[l], l, stg_q, stg_k, stg_v, stg_o, stg_g, stg_u, stg_d,
-                          has_attn_gate ? stg_gate : nullptr);
+            emit_pf_layer(pf_staging_layer_items[l], l, stg_slots[0].q, stg_slots[0].k, stg_slots[0].v,
+                          stg_slots[0].o, stg_slots[0].g, stg_slots[0].u, stg_slots[0].d,
+                          has_attn_gate ? stg_slots[0].gate : nullptr);
+            pf_staging_layer_cmds[l] = compile_pf_minbar(pf_staging_layer_items[l], pf_staging_layer_descs[l],
+                                                         ("PF-STG-L" + std::to_string(l)).c_str(), nullptr);
+            if (n_stg_slots > 1) {
+              std::vector<DispatchItem> it1; std::vector<hrx_hal_dispatch_desc_t> d1;
+              emit_pf_layer(it1, l, stg_slots[1].q, stg_slots[1].k, stg_slots[1].v,
+                            stg_slots[1].o, stg_slots[1].g, stg_slots[1].u, stg_slots[1].d,
+                            has_attn_gate ? stg_slots[1].gate : nullptr);
+              pf_staging_layer_cmds_s1[l] = compile_pf_minbar(it1, d1,
+                                                              ("PF-STG1-L" + std::to_string(l)).c_str(), nullptr);
+            }
           } else {
             emit_pf_layer(pf_staging_layer_items[l], l, lw.wq, lw.wk, lw.wv, lw.wo, lw.wg, lw.wu, lw.wd,
                           has_attn_gate ? lw.wgate : nullptr);
+            pf_staging_layer_cmds[l] = compile_pf_minbar(pf_staging_layer_items[l], pf_staging_layer_descs[l],
+                                                         ("PF-STG-L" + std::to_string(l)).c_str(), nullptr);
           }
-          pf_staging_layer_cmds[l] = compile_pf_minbar(pf_staging_layer_items[l], pf_staging_layer_descs[l],
-                                                       ("PF-STG-L" + std::to_string(l)).c_str(), nullptr);
         }
       }
       if (!pf_prefix_items.empty()) {
@@ -7723,35 +7991,7 @@ struct DenseTransformerEngine {
         }
         gpu_us_total += u;
       } else {
-        if (pf_prefix_cmd) {
-          if (hrx_hal_cmdbuf_execute(rt, pf_prefix_cmd, &u, err, sizeof(err)) != 0) {
-            std::fprintf(stderr, "FATAL [DT-PF] pf_prefix_cmd exec: %s\n", err);
-            std::exit(1);
-          }
-          gpu_us_total += u;
-        }
-        for (uint32_t l = 0; l < cfg.n_layer; ++l) {
-          if (!pf_staging_layer_cmds[l]) continue;
-          auto& lw = layers[l];
-          if (lw.loc == LOC_STAGING) {
-            auto stg_up = [&](hrx_hal_buffer_t* dst, const std::vector<uint8_t>& src, const char* nm) {
-              if (hrx_hal_buffer_upload(rt, dst, src.data(), src.size(), err, sizeof(err)) != 0) {
-                std::fprintf(stderr, "FATAL [DT-PF] staging upload %s layer %u: %s\n", nm, l, err);
-                std::exit(1);
-              }
-            };
-            stg_up(stg_q, lw.hq, "q"); if (!lw.hk.empty()) stg_up(stg_k, lw.hk, "k"); if (!lw.hv.empty()) stg_up(stg_v, lw.hv, "v");
-            stg_up(stg_o, lw.ho, "o");
-            if (has_attn_gate) stg_up(stg_gate, lw.hgate, "gate");
-            stg_up(stg_g, lw.hg, "g"); stg_up(stg_u, lw.hu, "u");
-            stg_up(stg_d, lw.hd, "d");
-          }
-          if (hrx_hal_cmdbuf_execute(rt, pf_staging_layer_cmds[l], &u, err, sizeof(err)) != 0) {
-            std::fprintf(stderr, "FATAL [DT-PF] pf staging layer %u exec: %s\n", l, err);
-            std::exit(1);
-          }
-          gpu_us_total += u;
-        }
+        gpu_us_total += exec_staged_pipeline(pf_prefix_cmd, pf_staging_layer_cmds, pf_staging_layer_cmds_s1, nullptr, "DT-PF");
       }
       if (on_df_chunk && df_pf_feats_f16) {
         on_df_chunk(df_pf_feats_f16, (int)chunk, start_pos + (int32_t)off);
@@ -7864,35 +8104,7 @@ struct DenseTransformerEngine {
         }
         gpu_us_total += u;
       } else {
-        if (pf_prefix_cmd) {
-          if (hrx_hal_cmdbuf_execute(rt, pf_prefix_cmd, &u, err, sizeof(err)) != 0) {
-            std::fprintf(stderr, "FATAL [DT-PF] pf_prefix_cmd exec (emb): %s\n", err);
-            std::exit(1);
-          }
-          gpu_us_total += u;
-        }
-        for (uint32_t l = 0; l < cfg.n_layer; ++l) {
-          if (!pf_staging_layer_cmds[l]) continue;
-          auto& lw = layers[l];
-          if (lw.loc == LOC_STAGING) {
-            auto stg_up = [&](hrx_hal_buffer_t* dst, const std::vector<uint8_t>& src, const char* nm) {
-              if (hrx_hal_buffer_upload(rt, dst, src.data(), src.size(), err, sizeof(err)) != 0) {
-                std::fprintf(stderr, "FATAL [DT-PF] staging upload %s layer %u: %s\n", nm, l, err);
-                std::exit(1);
-              }
-            };
-            stg_up(stg_q, lw.hq, "q"); if (!lw.hk.empty()) stg_up(stg_k, lw.hk, "k"); if (!lw.hv.empty()) stg_up(stg_v, lw.hv, "v");
-            stg_up(stg_o, lw.ho, "o");
-            if (has_attn_gate) stg_up(stg_gate, lw.hgate, "gate");
-            stg_up(stg_g, lw.hg, "g"); stg_up(stg_u, lw.hu, "u");
-            stg_up(stg_d, lw.hd, "d");
-          }
-          if (hrx_hal_cmdbuf_execute(rt, pf_staging_layer_cmds[l], &u, err, sizeof(err)) != 0) {
-            std::fprintf(stderr, "FATAL [DT-PF] pf staging layer %u exec (emb): %s\n", l, err);
-            std::exit(1);
-          }
-          gpu_us_total += u;
-        }
+        gpu_us_total += exec_staged_pipeline(pf_prefix_cmd, pf_staging_layer_cmds, pf_staging_layer_cmds_s1, nullptr, "DT-PF-EMB");
       }
       off += chunk;
     }

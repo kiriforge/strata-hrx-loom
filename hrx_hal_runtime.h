@@ -131,6 +131,27 @@ int hrx_hal_cmdbuf_execute_io(hrx_hal_runtime_t* rt,
                               char* err_buf, size_t err_cap);
 void hrx_hal_cmdbuf_destroy(hrx_hal_cmdbuf_t* cmd);
 
+// Reusable timeline semaphore & asynchronous batch staging pipeline API.
+typedef struct hrx_hal_sem_t hrx_hal_sem_t;
+#define HRX_HAL_MAX_STAGING_WRITES 16
+int hrx_hal_runtime_has_distinct_transfer_queue(const hrx_hal_runtime_t* rt);
+int hrx_hal_sem_create(hrx_hal_runtime_t* rt, hrx_hal_sem_t** out_sem,
+                       char* err_buf, size_t err_cap);
+int hrx_hal_sem_wait(hrx_hal_sem_t* sem, uint64_t val,
+                     char* err_buf, size_t err_cap);
+void hrx_hal_sem_destroy(hrx_hal_sem_t* sem);
+int hrx_hal_queue_upload_batch_async(hrx_hal_runtime_t* rt,
+                                     const hrx_hal_host_write_t* writes, size_t write_count,
+                                     hrx_hal_sem_t* wait_sem, uint64_t wait_val,
+                                     hrx_hal_sem_t* sig_sem, uint64_t sig_val,
+                                     char* err_buf, size_t err_cap);
+int hrx_hal_cmdbuf_submit_async(hrx_hal_runtime_t* rt,
+                                hrx_hal_cmdbuf_t* cmd,
+                                hrx_hal_sem_t* wait_sem0, uint64_t wait_val0,
+                                hrx_hal_sem_t* wait_sem1, uint64_t wait_val1,
+                                hrx_hal_sem_t* sig_sem, uint64_t sig_val,
+                                char* err_buf, size_t err_cap);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

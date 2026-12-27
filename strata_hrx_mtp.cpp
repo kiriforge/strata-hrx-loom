@@ -4027,24 +4027,21 @@ struct Engine {
 
   int32_t draft_mtp_one(GgufFile& model, int32_t tok, int32_t pos, double* out_gpu_us = nullptr) {
     char err[512] = {};
-    float emb_f32[2048];
+    static float emb_f32[2048];
     read_embed_row(model, tok, emb_f32);
-    if (hrx_hal_buffer_upload(rt, b_emb_1, emb_f32, sizeof(emb_f32), err, sizeof(err)) != 0 ||
-        hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL draft_mtp_one upload: %s\n", err);
-      std::exit(1);
-    }
-    double gpu_us = 0.0;
-    if (hrx_hal_cmdbuf_execute(rt, draft_cmd, &gpu_us, err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL draft_cmd: %s\n", err);
-      std::exit(1);
-    }
-    if (out_gpu_us) *out_gpu_us = gpu_us;
+    hrx_hal_host_write_t writes[2] = {
+        {b_emb_1, emb_f32, sizeof(emb_f32)},
+        {b_pos, &pos, sizeof(pos)},
+    };
     int32_t did = -1;
-    if (hrx_hal_buffer_download(rt, b_draft_id, &did, sizeof(did), err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL draft_mtp_one download b_draft_id: %s\n", err);
+    double io_us = 0.0;
+    if (hrx_hal_cmdbuf_execute_io(rt, draft_cmd, writes, 2,
+                                  b_draft_id, &did, sizeof(did),
+                                  &io_us, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL draft_mtp_one execute_io: %s\n", err);
       std::exit(1);
     }
+    if (out_gpu_us) *out_gpu_us = io_us;
     return did;
   }
 
@@ -4062,19 +4059,16 @@ struct Engine {
       for (int c = 0; c < 4; ++c) std::memcpy(rdst + c * 2048, emb, 2048 * sizeof(float));
       compute_ple_row(model, ngram, ngram_data_off, tokens[t], tmp_prev, ple_t4.data() + (size_t)t * 2048);
     }
-    if (hrx_hal_buffer_upload(rt, b_R_t4, r_t4.data(), r_t4.size() * sizeof(float), err, sizeof(err)) != 0 ||
-        hrx_hal_buffer_upload(rt, b_ple_emb_t4, ple_t4.data(), ple_t4.size() * sizeof(float), err, sizeof(err)) != 0 ||
-        hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL verify_t4_batch upload: %s\n", err);
-      std::exit(1);
-    }
-    if (hrx_hal_cmdbuf_execute(rt, verify_t4_cmd, &out_gpu_us, err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL verify_t4_cmd: %s\n", err);
-      std::exit(1);
-    }
+    hrx_hal_host_write_t writes[3] = {
+        {b_R_t4, r_t4.data(), r_t4.size() * sizeof(float)},
+        {b_ple_emb_t4, ple_t4.data(), ple_t4.size() * sizeof(float)},
+        {b_pos, &pos, sizeof(pos)},
+    };
     preds_out.resize(4);
-    if (hrx_hal_buffer_download(rt, b_pred4, preds_out.data(), 4 * sizeof(int32_t), err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL verify_t4_batch download b_pred4: %s\n", err);
+    if (hrx_hal_cmdbuf_execute_io(rt, verify_t4_cmd, writes, 3,
+                                  b_pred4, preds_out.data(), 4 * sizeof(int32_t),
+                                  &out_gpu_us, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL verify_t4_batch execute_io: %s\n", err);
       std::exit(1);
     }
   }
