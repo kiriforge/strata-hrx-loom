@@ -1020,7 +1020,7 @@ struct DFlashDrafter {
             uint64_t vram_budget_bytes = UINT64_MAX,
             const std::vector<std::string>* target_vocab = nullptr) {
     target_vocab_ptr = target_vocab;
-    if (kvt == dt::KV_Q4_0) {
+    if (kvt == dt::KV_Q4_0 || kvt == dt::KV_Q4ROT) {
       std::fprintf(stderr, "FATAL [DFLASH] --kv-type %s is not supported with --dflash (use f32|f16|q8_0|fp8)\n",
                    dt::kv_type_name(kvt));
       return false;

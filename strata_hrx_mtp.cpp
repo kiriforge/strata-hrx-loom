@@ -8,6 +8,7 @@
 #include "dense_transformer.hpp"
 #include "vision_mmproj.hpp"
 #include "dflash_drafter.hpp"
+#include "adaptive_spec_controller.hpp"
 #include "suffix_drafter.hpp"
 #include "draft_vocab_map.hpp"
 #include "stream_text_filter.hpp"
@@ -2062,7 +2063,7 @@ struct Engine {
 
     // Pass 1.5: Allocate Full-Attention (QSA) KV caches (10 main layers + optional blk.40 MTP)
     // BEFORE routed MoE experts so --kv-offload auto evicts KV to GTT before any MoE weights.
-    if (kv_type == strata::dt::KV_Q4_0 || kv_type == strata::dt::KV_FP8) {
+    if (kv_type == strata::dt::KV_Q4_0 || kv_type == strata::dt::KV_FP8 || kv_type == strata::dt::KV_Q4ROT) {
       std::fprintf(stderr, "FATAL --kv-type %s is not supported for qwen4 (QSA) models (use f32|f16|q8_0)\n",
                    strata::dt::kv_type_name(kv_type));
       std::exit(1);
@@ -5124,7 +5125,7 @@ static int run_dense_transformer(GgufFile& model,
     if (!kv_type_str.empty()) {
       strata::dt::KvType kvt = strata::dt::KV_F32;
       if (!strata::dt::parse_kv_type(kv_type_str, kvt)) {
-        std::fprintf(stderr, "FATAL [DT] invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0|fp8)\n", kv_type_str.c_str());
+        std::fprintf(stderr, "FATAL [DT] invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0|fp8|q4rot)\n", kv_type_str.c_str());
         return 1;
       }
       eng.kv_type = kvt;
@@ -5693,6 +5694,7 @@ static int run_dense_transformer(GgufFile& model,
           return true;
         };
         if (use_df_req) {
+          strata::spec::AdaptiveTreeBudget tree_ctrl(strata::spec::AdaptiveTreeBudget::Config::from_env());
           std::vector<int32_t> draft_toks, verify_toks, verify_preds;
           while (emitted < avail_max && !hit_stop) {
             if (!emit_one(ct)) break;
@@ -5727,7 +5729,8 @@ static int run_dense_transformer(GgufFile& model,
               strata::dflash::DFlashTree tree;
               if (!used_suffix) {
                 int max_tree_nodes = std::min(eng.verify_max_m(), (dc.max_seq - 4) - cp);
-                drafter->draft_tree_block(ct, cp, max_tree_nodes, max_v - 1, eng, tree, nullptr);
+                auto tb = tree_ctrl.current_budget(max_tree_nodes, max_v - 1);
+                drafter->draft_tree_block(ct, cp, tb.max_nodes, tb.max_depth, eng, tree, nullptr);
               } else {
                 drafter->flush_pending_inject(nullptr);
                 int nd = std::min<int>((int)draft_toks.size(), max_v - 1);
@@ -5754,6 +5757,9 @@ static int run_dense_transformer(GgufFile& model,
             df_rounds++;
             df_total_acc += n_acc;
             df_total_drafted += n_draft;
+            if (!used_suffix && eng.is_verify_tree_enabled()) {
+              tree_ctrl.observe(n_acc, n_draft);
+            }
             if (use_df_suffix) {
               int next_cur = (used_suffix && n_acc >= 4) ? (sprop.tentative_cursor + n_acc + 1) : -1;
               std::vector<int32_t> committed;
@@ -6111,6 +6117,7 @@ static int run_dense_transformer(GgufFile& model,
         int32_t ct = next_tok;
         int32_t cp = (int32_t)pf_total_tokens;
         if (dflash_active && temperature <= 0.0f && lim > 0) {
+          strata::spec::AdaptiveTreeBudget tree_ctrl(strata::spec::AdaptiveTreeBudget::Config::from_env());
           std::vector<int32_t> draft_toks, verify_toks, verify_preds;
           while ((int)gen_ids.size() < lim) {
             gen_ids.push_back(ct);
@@ -6154,7 +6161,8 @@ static int run_dense_transformer(GgufFile& model,
               strata::dflash::DFlashTree tree;
               if (!used_suffix) {
                 int max_tree_nodes = std::min(eng.verify_max_m(), (dc.max_seq - 4) - cp);
-                drafter->draft_tree_block(ct, cp, max_tree_nodes, max_v - 1, eng, tree, &d_us);
+                auto tb = tree_ctrl.current_budget(max_tree_nodes, max_v - 1);
+                drafter->draft_tree_block(ct, cp, tb.max_nodes, tb.max_depth, eng, tree, &d_us);
                 df_draft_ms += (now_ms() - td_s);
                 df_draft_gpu_ms += d_us / 1000.0;
               } else {
@@ -6223,6 +6231,9 @@ static int run_dense_transformer(GgufFile& model,
             df_rounds++;
             df_total_acc += n_acc;
             df_total_drafted += n_draft;
+            if (!used_suffix && eng.is_verify_tree_enabled()) {
+              tree_ctrl.observe(n_acc, n_draft);
+            }
             if (use_df_suffix) {
               int next_cur = (used_suffix && n_acc >= 4) ? (sprop.tentative_cursor + n_acc + 1) : -1;
               std::vector<int32_t> committed;
@@ -6551,7 +6562,7 @@ int main(int argc, char** argv) {
           "  --bench-pp-iters <N>    Warm median iterations for --bench-pp (default: 5, env: STRATA_HRX_BENCH_PP_ITERS)\n"
           "  --vram-budget-mb <N>    VRAM budget in MiB (0 = auto from HAL free VRAM - 1536 MiB, env: STRATA_HRX_VRAM_BUDGET_MB)\n"
           "  --offload <mode>        Weight offload policy: auto|gtt|staging|none (default: auto, env: STRATA_HRX_OFFLOAD)\n"
-          "  --kv-type <type>        Dense KV cache type: f32|f16|q8_0|q4_0|fp8 (env: STRATA_HRX_KV_TYPE)\n"
+          "  --kv-type <type>        Dense KV cache type: f32|f16|q8_0|q4_0|fp8|q4rot (env: STRATA_HRX_KV_TYPE)\n"
           "  --kv-offload <mode>     Dense KV cache placement: auto|vram|gtt (default: auto, env: STRATA_HRX_KV_OFFLOAD)\n"
           "  --dflash <path.gguf>    DFlash-2 block-diffusion drafter GGUF (env: STRATA_HRX_DFLASH)\n"
           "  --dflash-block <N>      Override DFlash-2 block size (default: GGUF dflash.block_size, env: STRATA_HRX_DFLASH_BLOCK)\n"
@@ -6932,10 +6943,10 @@ int main(int argc, char** argv) {
   if (!kv_type_str.empty()) {
     strata::dt::KvType kvt = strata::dt::KV_F32;
     if (!strata::dt::parse_kv_type(kv_type_str, kvt)) {
-      std::fprintf(stderr, "FATAL invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0|fp8)\n", kv_type_str.c_str());
+      std::fprintf(stderr, "FATAL invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0|fp8|q4rot)\n", kv_type_str.c_str());
       return 1;
     }
-    if (kvt == strata::dt::KV_Q4_0 || kvt == strata::dt::KV_FP8) {
+    if (kvt == strata::dt::KV_Q4_0 || kvt == strata::dt::KV_FP8 || kvt == strata::dt::KV_Q4ROT) {
       std::fprintf(stderr, "FATAL --kv-type %s is not supported for qwen4 (QSA) models (use f32|f16|q8_0)\n",
                    strata::dt::kv_type_name(kvt));
       return 1;

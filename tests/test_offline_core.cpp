@@ -596,6 +596,12 @@ static void test_kv_cache_helpers() {
   assert(parse_kv_type("F16", kvt) && kvt == KV_F16);
   assert(parse_kv_type("q8_0", kvt) && kvt == KV_Q8_0);
   assert(parse_kv_type("fp8", kvt) && kvt == KV_FP8);
+  assert(parse_kv_type("q4rot", kvt) && kvt == KV_Q4ROT);
+  assert(kv_row_bytes(KV_Q4ROT, 1024) == 32 * 18);
+  assert(kv_type_supports_head_dim(KV_Q4ROT, 128));
+  assert(kv_type_supports_head_dim(KV_Q4ROT, 256));
+  assert(kv_type_supports_head_dim(KV_Q4ROT, 512));
+  assert(!kv_type_supports_head_dim(KV_Q4ROT, 64));
   assert(!parse_kv_type("fp4", kvt));
 
   KvOffloadMode kvm = KV_OFFLOAD_AUTO;
