@@ -2915,7 +2915,8 @@ struct DenseTransformerEngine {
       int kcap = layer_kv_cap[l];
       int wr_kcap = (layers[l].kv_donor >= 0) ? 1 : kcap;
       int32_t fl5[5] = {
-          has_qk ? 1 : 0,
+          (has_qk ? 1 : 0) | ((layers[l].kv_donor < 0 && layers[l].k_eq_v) ? 2 : 0) |
+              ((layers[l].kv_donor < 0 && (layers[l].k_eq_v || cfg.use_v_norm())) ? 4 : 0),
           rope_mode,
           (int32_t)f32_to_bits(cfg.rms_eps),
           (int32_t)cfg.layer_rope_stride((int)l),
@@ -4350,7 +4351,8 @@ struct DenseTransformerEngine {
           push(list, get_kernel("dense_transformer_ops.loom", bc, "dt_add_bias_f32"), {b_v, lw.bv});
         }
       }
-      if (lw.k_eq_v || cfg.use_v_norm()) {
+      if ((lw.k_eq_v || cfg.use_v_norm()) &&
+          !(l_kvt == KV_F16 && env_flag("STRATA_HRX_FUSE_VNORM", true))) {
         std::ostringstream vc;
         vc << "config.def @ae.n_kv = " << l_nkv << " : index\n"
            << "config.def @ae.head_dim = " << l_hd << " : index\n"
@@ -4384,7 +4386,8 @@ struct DenseTransformerEngine {
     const bool use_fused_gqa_q8 =
         !lw.attn_sinks && (hrx_hal_runtime_is_gfx12(rt) != 0) &&
         (layer_kv_type(l) == KV_F16) && (layer_kv_loc[l] == LOC_VRAM) &&
-        use_gqa_combine_q8() && (l_hd == 128) && ((uint32_t)layer_kv_cap[l] >= 24) &&
+        use_gqa_combine_q8() && (l_hd == 128) &&
+        ((uint32_t)layer_kv_cap[l] >= 24) &&
         is_quant_type(tmeta.at(pfx + "attn_output.weight").type) &&
         env_flag("STRATA_HRX_FUSED_GQA_Q8", true);
     if (use_fused_gqa_q8) {
@@ -4571,6 +4574,14 @@ struct DenseTransformerEngine {
     }
     // 9. Residual (+ optional fused Post-FFN RMSNorm / Scaled Residual + next Pre-Attn RMSNorm / Q8_1 / Layer Scale)
     bool has_layer_ple = (has_ple && lw.ple_inp_gate && lw.ple_proj);
+    const bool ple_inp_f32_fused =
+        has_layer_ple &&
+        (tmeta.at(pfx + "inp_gate.weight").type == 0) &&
+        !is_quant_type(tmeta.at(pfx + "proj.weight").type) &&
+        ((cfg.n_embd % 4) == 0) && env_flag("STRATA_HRX_PLE_FUSE", true);
+    const bool ple_res_rn_fused =
+        ple_inp_f32_fused && lw.post_ffn_norm && can_fuse_res_rn_scale_prenorm_decode_ffn(l) &&
+        env_flag("STRATA_HRX_PLE_RN_FUSE", true);
     bool fused_ple_in_q8 = false;
     bool fused_layer_scale = false;
     if (can_fuse_post_pre_decode_ffn(l)) {
@@ -4582,6 +4593,8 @@ struct DenseTransformerEngine {
     } else if (can_fuse_post_q8_decode_ffn_next(l)) {
       push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
            {b_x, b_proj_out, lw.post_ffn_norm, b_q8_embd, b_params_post_norm});
+    } else if (ple_res_rn_fused) {
+      // Deferred into dt_ple_res_rn_inp_gate_act_f32 below (saves 1 dispatch + 1 barrier per layer).
     } else if (has_layer_ple && lw.post_ffn_norm && (cfg.n_embd % 32) == 0 &&
                is_quant_type(tmeta.at(pfx + "inp_gate.weight").type)) {
       push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
@@ -4599,11 +4612,21 @@ struct DenseTransformerEngine {
       push(list, k_res_add, {b_x, b_proj_out});
     }
     if (has_layer_ple) {
-      const bool ple_inp_f32_fused =
-          (tmeta.at(pfx + "inp_gate.weight").type == 0) &&
-          !is_quant_type(tmeta.at(pfx + "proj.weight").type) &&
-          ((cfg.n_embd % 4) == 0) && env_flag("STRATA_HRX_PLE_FUSE", true);
-      if (ple_inp_f32_fused) {
+      if (ple_res_rn_fused) {
+        int ple_wg = 128;
+        if (const char* ew = std::getenv("STRATA_HRX_PLE_WG")) {
+          int v = std::atoi(ew);
+          if (v == 64 || v == 128 || v == 256) ple_wg = v;
+        }
+        std::ostringstream pc_ple;
+        pc_ple << "config.def @ple.n_layer = " << cfg.n_layer << " : index\n"
+               << "config.def @ple.dim = " << cfg.ple_dim << " : index\n"
+               << "config.def @ple.embd = " << cfg.n_embd << " : index\n"
+               << "config.def @ple.wg = " << ple_wg << " : index\n";
+        push(list, get_kernel("gemma4_ple.loom", pc_ple.str(), "dt_ple_res_rn_inp_gate_act_f32"),
+             {lw.ple_inp_gate, b_x, b_proj_out, lw.post_ffn_norm, b_ple_in, layer_ple_idx[l],
+              b_params_post_norm, b_xn, b_ple_gate});
+      } else if (ple_inp_f32_fused) {
         std::ostringstream pc_ple;
         pc_ple << "config.def @ple.n_layer = " << cfg.n_layer << " : index\n"
                << "config.def @ple.dim = " << cfg.ple_dim << " : index\n"
@@ -4638,7 +4661,13 @@ struct DenseTransformerEngine {
         }
       }
       emit_gemv_q8(list, tmeta.at(pfx + "proj.weight"), lw.ple_proj, b_ple_q8, b_proj_out, b_ple_gate, false);
-      if (can_fuse_res_rn_scale_prenorm_decode_ffn(l)) {
+      if (ple_res_rn_fused) {
+        hrx_hal_buffer_t* next_w = (l + 1 < cfg.n_layer) ? layers[l + 1].attn_norm : b_output_norm;
+        std::string dn_cfg = "config.def @dn.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @dn.wg = 256 : index\n";
+        push(list, get_kernel("dense_decode_norm_gfx12.loom", dn_cfg, "dn_res_rn_scale_prenorm_q8_1_src"),
+             {b_xn, b_x, b_proj_out, lw.ple_post_norm, lw.layer_output_scale, next_w, b_q8_embd, b_params_post_pre_norm});
+        fused_layer_scale = true;
+      } else if (can_fuse_res_rn_scale_prenorm_decode_ffn(l)) {
         hrx_hal_buffer_t* next_w = (l + 1 < cfg.n_layer) ? layers[l + 1].attn_norm : b_output_norm;
         std::string dn_cfg = "config.def @dn.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @dn.wg = 256 : index\n";
         push(list, get_kernel("dense_decode_norm_gfx12.loom", dn_cfg, "dn_res_rn_scale_prenorm_q8_1"),
@@ -4930,10 +4959,12 @@ struct DenseTransformerEngine {
       if (sym == "dt_fused_postnorm_res_prenorm_q8_1" || sym == "dn_fused_postnorm_res_prenorm_q8_1") return {it.bufs[0], it.bufs[4]};
       if (sym == "dt_res_rn_scale_f32") return {it.bufs[0]};
       if (sym == "dn_res_rn_scale_prenorm_q8_1") return {it.bufs[0], it.bufs[5]};
+      if (sym == "dn_res_rn_scale_prenorm_q8_1_src") return {it.bufs[1], it.bufs[6]};
       if (sym == "dt_res_scaled_prenorm_q8_1" || sym == "dn_res_scaled_prenorm_q8_1" ||
           sym == "dn_res_scaled_prenorm_q8_1_tail" || sym == "dt_postnorm_res_q8_1") return {it.bufs[0], it.bufs[3]};
       if (sym == "dt_ple_gate_act_q8_1") return {it.bufs[3]};
       if (sym == "dt_ple_inp_gate_act_f32") return {it.bufs[4]};
+      if (sym == "dt_ple_res_rn_inp_gate_act_f32") return {it.bufs[7], it.bufs[8]};
       if (sym == "dt_geglu_q8_1" || sym == "dt_swiglu_q8_1") return {it.bufs[0], it.bufs[2]};
       if (sym == "dm_router_topk_f32") return {it.bufs[2], it.bufs[3]};
       if (sym == "dm_router_topk_bias_f32") return {it.bufs[3], it.bufs[4]};
@@ -6255,15 +6286,12 @@ struct DenseTransformerEngine {
   // The first matching row that is not skipped wins, so skipping a kernel falls back to the next row of the same shape, if any.
   struct FastGemv { bool gu; uint32_t type; uint64_t bpr, min_rows, max_rows; const char* sym; const char* mod; };
   static constexpr FastGemv kFastGemvs[] = {
-      {false, 12, 26, 256, 4096, "gemv_q4_k_dp4a_pipe", "dense_decode_gemv.loom"},
-      {false, 12, 26, 8192, 1000000, "gemv_q4_k_dp4a_pipe", "dense_decode_gemv.loom"},
-      {false, 12, 16, 6656, 6656, "gemv_q4_k_dp4a_2row", "dense_decode_gemv.loom"},
-      {false, 12, 78, 6656, 6656, "gemv_q4_k_dp4a_2row", "dense_decode_gemv.loom"},
       {false, 21, 26, 4096, 4096, "gemv_iq3_s_dp4a_2row_pipe", "dense_decode_gemv.loom"},
       {false, 21, 16, 6656, 6656, "gemv_iq3_s_dp4a_2row_x2", "dense_decode_gemv.loom"},
       {false, 21, 78, 6656, 6656, "gemv_iq3_s_dp4a_pipe2", "dense_decode_gemv.loom"},
       {false, 18, 26, 4096, 4096, "gemv_iq3_xxs_dp4a_2row_x2", "dense_decode_gemv.loom"},
       {true, 12, 26, 19968, 19968, "gemv_gu_act_q4_k_q8_1_pipe", "dense_decode_q4k_gu_gfx12.loom"},
+      {true, 12, 6, 6144, 12288, "gemv_gu_act_q4_k_q8_1_pipe", "dense_decode_q4k_gu_gfx12.loom"},
       {true, 21, 26, 19968, 19968, "gemv_gu_act_iq3_s_q8_1_pipe", "dense_decode_gemv.loom"},
       {true, 22, 26, 19968, 19968, "gemv_gu_act_iq2_s_q8_1_2row_x2", "dense_decode_gemv.loom"},
       {true, 18, 26, 19968, 19968, "gemv_gu_act_iq3_xxs_q8_1_pipe", "dense_decode_gemv.loom"},

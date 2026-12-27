@@ -1691,12 +1691,18 @@ kernel.def @dt_qknorm_rope_kv_write_f16() {
   %pos_i = view.load %pbv[%c0] : view<1xi32> -> i32
   %pos_raw = index.cast %pos_i : i32 to index
   %pos = index.assume %pos_raw [ge(%pos_raw, 0), lt(%pos_raw, %max_seq)] : index
-  %use_norm_i = view.load %flv[%c0] : view<5xi32> -> i32
+  %use_norm_raw = view.load %flv[%c0] : view<5xi32> -> i32
   %rope_mode_i = view.load %flv[%c1] : view<5xi32> -> i32
   %eps_i = view.load %flv[%c2] : view<5xi32> -> i32
   %stride_i = view.load %flv[%c3] : view<5xi32> -> i32
   %cap_i = view.load %flv[%c4] : view<5xi32> -> i32
-  %use_norm = scalar.cmpi ne, %use_norm_i, %c0_i : i32
+  %c4_i = scalar.constant 4 : i32
+  %un_b0 = scalar.andi %use_norm_raw, %c1_i : i32
+  %un_b1 = scalar.andi %use_norm_raw, %c2_i : i32
+  %un_b2 = scalar.andi %use_norm_raw, %c4_i : i32
+  %use_norm = scalar.cmpi ne, %un_b0, %c0_i : i32
+  %v_from_k = scalar.cmpi ne, %un_b1, %c0_i : i32
+  %v_do_norm = scalar.cmpi ne, %un_b2, %c0_i : i32
   %is_neox = scalar.cmpi eq, %rope_mode_i, %c1_i : i32
   %not_nope = scalar.cmpi ne, %rope_mode_i, %c2_i : i32
   %eps = scalar.bitcast %eps_i : i32 to f32
@@ -1718,6 +1724,7 @@ kernel.def @dt_qknorm_rope_kv_write_f16() {
   %qh = scf.select %is_q, %bx, %c0 : index
   %kh = scf.select %is_q, %c0, %kh_raw : index
   %qv = buffer.view %q_na[%base] : buffer -> view<[%nh]x[%hd]xf32>
+  %kv_raw = buffer.view %k_na[%base] : buffer -> view<[%nkv]x[%hd]xf32>
   %vv = buffer.view %v_na[%base] : buffer -> view<[%nkv]x[%hd]xf32>
   %kcv = buffer.view %kc_na[%base] : buffer -> view<[%max_seq]x[%nkv]x[%hd]xf16>
   %vcv = buffer.view %vc_na[%base] : buffer -> view<[%max_seq]x[%nkv]x[%hd]xf16>
@@ -1726,8 +1733,29 @@ kernel.def @dt_qknorm_rope_kv_write_f16() {
   } else {
     %kh_v = scalar.fptrunc %out_val : f32 to f16
     view.store %kh_v, %kcv[%slot, %kh, %tid] : f16, view<[%max_seq]x[%nkv]x[%hd]xf16>
-    %vv_e = view.load %vv[%kh, %tid] : view<[%nkv]x[%hd]xf32> -> f32
-    %vh_v = scalar.fptrunc %vv_e : f32 to f16
+    %vk_raw = scf.if %v_from_k -> (f32) {
+      %ke = view.load %kv_raw[%kh, %tid] : view<[%nkv]x[%hd]xf32> -> f32
+      scf.yield %ke : f32
+    } else {
+      %ve = view.load %vv[%kh, %tid] : view<[%nkv]x[%hd]xf32> -> f32
+      scf.yield %ve : f32
+    }
+    %vv_out = scf.if %v_do_norm -> (f32) {
+      %one = scalar.constant 1.0 : f32
+      %vsq = scalar.mulf %vk_raw, %vk_raw : f32
+      %vtot = kernel.workgroup.reduce<addf> %vsq : f32
+      %hd_i = index.cast %hd : index to i32
+      %hd_f = scalar.sitofp %hd_i : i32 to f32
+      %vmean = scalar.divf %vtot, %hd_f : f32
+      %vve = scalar.addf %vmean, %eps : f32
+      %vrms = scalar.sqrtf %vve : f32
+      %vinv = scalar.divf %one, %vrms : f32
+      %vn = scalar.mulf %vk_raw, %vinv : f32
+      scf.yield %vn : f32
+    } else {
+      scf.yield %vk_raw : f32
+    }
+    %vh_v = scalar.fptrunc %vv_out : f32 to f16
     view.store %vh_v, %vcv[%slot, %kh, %tid] : f16, view<[%max_seq]x[%nkv]x[%hd]xf16>
   }
   kernel.return
