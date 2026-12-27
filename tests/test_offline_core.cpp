@@ -12,15 +12,39 @@
 #include "../suffix_drafter.hpp"
 #include "../repack_r4.hpp"
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
+
+#define HRX_CHECK(cond)                                                                      \
+  do {                                                                                       \
+    if (!(cond)) {                                                                           \
+      std::fprintf(stderr, "HRX_CHECK failed: %s (%s:%d)\n", #cond, __FILE__, __LINE__);     \
+      std::abort();                                                                          \
+    }                                                                                        \
+  } while (0)
+
+static inline std::filesystem::path make_unique_test_temp_dir(const char* prefix) {
+  static std::atomic<uint64_t> g_seq{0};
+  const uint64_t seq = g_seq.fetch_add(1, std::memory_order_relaxed);
+  const auto ns = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+#ifdef _WIN32
+  const unsigned long pid = (unsigned long)_getpid();
+#else
+  const unsigned long pid = (unsigned long)getpid();
+#endif
+  return std::filesystem::temp_directory_path() /
+         (std::string(prefix) + "_" + std::to_string(pid) + "_" + std::to_string(seq) + "_" + std::to_string(ns));
+}
 
 // Offline stub for compilers (e.g. GCC) that keep out-of-line references from
 // resolve_prefill_chunk(nullptr, ...) when hrx_hal_runtime.c is not linked.
@@ -953,7 +977,7 @@ static void test_kv_prefix_cache_and_fp8() {
   assert(hExact && !dhit && hExact->token_ids == tA);
 
   // 2) Atomic disk persistence round-trip + fingerprint mismatch + corruption rejection
-  fs::path tmp_dir = fs::temp_directory_path() / "hrx_kv_prefix_cache_test_tmp";
+  fs::path tmp_dir = make_unique_test_temp_dir("hrx_kv_prefix_cache_test");
   std::error_code ec;
   fs::remove_all(tmp_dir, ec);
   {
@@ -1028,7 +1052,7 @@ static void test_kv_prefix_cache_and_fp8() {
 
   // 2b) LCP partial prefix reuse (RAM hit + disk reload + min_prefix threshold + overflow guard)
   {
-    fs::path lcp_dir = fs::temp_directory_path() / "hrx_kv_prefix_lcp_test_tmp";
+    fs::path lcp_dir = make_unique_test_temp_dir("hrx_kv_prefix_lcp_test");
     fs::remove_all(lcp_dir, ec);
     std::vector<int32_t> sys_a(20);
     for (int i = 0; i < 20; ++i) sys_a[i] = 100 + i;
@@ -2692,7 +2716,7 @@ int main() {
     assert(std::string(k1) != std::string(k4));
     assert(std::string(k1) != std::string(k5));
 
-    std::filesystem::path kdir = std::filesystem::temp_directory_path() / "strata_test_kcache_p16";
+    std::filesystem::path kdir = make_unique_test_temp_dir("strata_test_kcache_p16");
     std::error_code kec;
     std::filesystem::remove_all(kdir, kec);
     char kpath[1088] = {};
@@ -2727,7 +2751,7 @@ int main() {
   {
     // p15 P2 regression: disk prefix cache LRU cap eviction preserves keep_path and non-.hrxkv files
     namespace fs = std::filesystem;
-    fs::path d = fs::temp_directory_path() / "strata_test_kv_disk_lru_p17";
+    fs::path d = make_unique_test_temp_dir("strata_test_kv_disk_lru_p17");
     std::error_code ec;
     fs::remove_all(d, ec);
     fs::create_directories(d, ec);
@@ -2774,7 +2798,7 @@ int main() {
   {
     // p17: truncated/mismatched KV prefix blob & corrupted disk entry must fail cleanly without partial state
     namespace fs = std::filesystem;
-    fs::path d = fs::temp_directory_path() / "strata_test_kv_corrupt_p17";
+    fs::path d = make_unique_test_temp_dir("strata_test_kv_corrupt_p17");
     std::error_code ec;
     fs::remove_all(d, ec);
     fs::create_directories(d, ec);
@@ -2895,8 +2919,27 @@ int main() {
   {
     // p21 (P1-1 / P2-1): HRXKC002 header integrity (grid corruption rejected) & file fingerprint
     namespace fs = std::filesystem;
-    fs::path d = fs::temp_directory_path() / "strata_test_kcache_p21";
+    fs::path d = make_unique_test_temp_dir("strata_test_kcache_p21");
     std::error_code ec;
+    fs::create_directories(d, ec);
+    // Verify stale .tmp cleanup and max-byte LRU pruning (P2-2/3)
+    {
+      std::ofstream(d / "stale.hrxkc.123.tmp", std::ios::binary) << "tmp";
+      HRX_CHECK(hrx_kcache_cleanup_stale_tmp(d.string().c_str()) == 1);
+      HRX_CHECK(!fs::exists(d / "stale.hrxkc.123.tmp"));
+      std::ofstream(d / "a.hrxkc", std::ios::binary) << std::string(100, 'a');
+      std::ofstream(d / "b.hrxkc", std::ios::binary) << std::string(100, 'b');
+      std::ofstream(d / "c.hrxkc", std::ios::binary) << std::string(100, 'c');
+      int pruned = hrx_kcache_prune_dir(d.string().c_str(), 210);
+      HRX_CHECK(pruned == 1);
+      uint64_t rem = 0;
+      for (const auto& ent : fs::directory_iterator(d, ec)) {
+        if (ent.path().extension() == ".hrxkc") rem += (uint64_t)ent.file_size(ec);
+      }
+      HRX_CHECK(rem <= 210);
+      fs::remove_all(d, ec);
+      fs::create_directories(d, ec);
+    }
     fs::remove_all(d, ec);
     fs::create_directories(d, ec);
     assert(!ec);
@@ -2971,7 +3014,7 @@ int main() {
         file[o + dpos + 1] = 0x14;
         if (type == 12u) file[o + 3] = 0x15;
       }
-      fs::path p = fs::temp_directory_path() / ("strata_test_embed_p27_" + std::to_string(type));
+      fs::path p = make_unique_test_temp_dir(("strata_test_embed_p27_" + std::to_string(type)).c_str());
       FILE* w = std::fopen(p.string().c_str(), "wb");
       assert(w && std::fwrite(file.data(), 1, file.size(), w) == file.size());
       std::fclose(w);

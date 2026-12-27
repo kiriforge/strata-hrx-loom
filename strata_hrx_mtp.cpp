@@ -5010,6 +5010,7 @@ static int run_dense_transformer(GgufFile& model,
     };
 
     if (serve_stdio) {
+      eng.nonfatal_io_errors = true;
       auto json_find_key = [](const std::string& line, const std::string& key) -> size_t {
         int depth = 0;
         size_t i = 0, n = line.size();
@@ -5399,8 +5400,15 @@ static int run_dense_transformer(GgufFile& model,
         } else {
           for (size_t i = prefix_cached; i < pids.size(); ++i) {
             next_tok = eng.forward_token(pids[i], (int32_t)i, nullptr);
+            if (next_tok < 0 && !eng.last_io_error.empty()) {
+              std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"%s\"}\n", json_escape(eng.last_io_error).c_str());
+              std::fflush(json_fp);
+              cache_valid = false;
+              break;
+            }
             cache_tokens.push_back(pids[i]);
           }
+          if (next_tok < 0 && !eng.last_io_error.empty()) continue;
           if (req_temp > 0.0f) next_tok = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
           cache_text = rp;
           cache_valid = true;
@@ -5584,7 +5592,14 @@ static int run_dense_transformer(GgufFile& model,
               ct = eng.forward_token_topk_finish(req_temp, req_top_p, rng, nullptr);
             } else {
               ct = queued ? eng.forward_token_finish(nullptr) : eng.forward_token(fed, cp, nullptr);
-              if (req_temp > 0.0f) ct = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
+              if (ct >= 0 && req_temp > 0.0f) ct = eng.sample_last_logits(req_temp, req_top_p, req_top_k, rng);
+            }
+            if (ct < 0 && !eng.last_io_error.empty()) {
+              std::fprintf(json_fp, "{\"event\":\"error\",\"message\":\"%s\"}\n", json_escape(eng.last_io_error).c_str());
+              std::fflush(json_fp);
+              cache_valid = false;
+              hit_stop = true;
+              break;
             }
             cp++;
             cache_tokens.push_back(fed);
@@ -6081,8 +6096,19 @@ static int run_dense_transformer(GgufFile& model,
         std::printf("  Decode (%zu tok)  : %.2f ms | E2E = %.2f tok/s | GPU-only = %.2f tok/s (%.2f ms/tok)\n",
                     gen_ids.size(), tg_ms, e2e_tps, gpu_only_tps, mean_gpu_ms);
         if (!json_out.empty()) {
+          char tk_buf[256] = {};
+          hrx_hal_runtime_target_key(rt, tk_buf, sizeof(tk_buf));
+          const char* env_spin = std::getenv("STRATA_HRX_COMPLETION_SPIN_NS");
+          const double eff_bw_gbs = (mean_gpu_ms > 0.0)
+                                        ? ((double)eng.resident_vram_bytes / (mean_gpu_ms * 1.0e6))
+                                        : 0.0;
           std::ofstream jf(json_out);
-          jf << "{\n  \"arch\": \"" << json_escape(dc.arch) << "\",\n"
+          jf << "{\n  \"schema\": \"strata-hrx-telemetry-v1\",\n"
+             << "  \"target_key\": \"" << json_escape(tk_buf) << "\",\n"
+             << "  \"completion_spin_ns\": " << ((env_spin && env_spin[0]) ? env_spin : "0") << ",\n"
+             << "  \"kv_offload\": \"" << strata::dt::kv_offload_name(eng.kv_offload_mode) << "\",\n"
+             << "  \"effective_bw_gbs\": " << std::fixed << std::setprecision(2) << eff_bw_gbs << ",\n"
+             << "  \"arch\": \"" << json_escape(dc.arch) << "\",\n"
              << "  \"model\": \"" << json_escape(model_path) << "\",\n"
              << "  \"max_seq\": " << dc.max_seq << ",\n"
              << "  \"prompt_tokens\": " << pids.size() << ",\n"
@@ -6252,6 +6278,9 @@ int main(int argc, char** argv) {
     if (sv == "1") profile_pf = true;
     else if (sv == "2") { profile_pf = true; profile_pf_ops = true; }
   }
+  if (const char* env_tj = std::getenv("STRATA_HRX_TELEMETRY_JSON")) {
+    if (env_tj[0] != '\0') json_out = env_tj;
+  }
   if (const char* env_dp4a = std::getenv("STRATA_HRX_DP4A")) {
     if (std::string(env_dp4a) == "1") use_dp4a = true;
   }
@@ -6314,6 +6343,7 @@ int main(int argc, char** argv) {
           "  --debug-layers          Print per-layer debug diagnostics\n"
           "  --no-oracle             Skip top-5 logit download after prompt\n"
           "  --json-out <file.json>  Save structured metrics & token IDs for verify_gate.py\n"
+          "  --telemetry-json <file> Alias of --json-out (env: STRATA_HRX_TELEMETRY_JSON)\n"
           "  --dump-logits <file>    Dump raw FP32 logits (prefill + decode steps) for synthetic GPU verification\n"
           "  --mmproj <file.gguf>    Multimodal vision projector GGUF (Zero-VRAM-Steal AMD streaming ViT, 0 B permanent VRAM)\n"
           "  --image <file|data-uri> Input image (JPEG/PNG/PPM/BMP/RGB or data:...;base64,); repeatable for multi-image\n"
@@ -6345,7 +6375,7 @@ int main(int argc, char** argv) {
     else if (a == "--top-p" && i + 1 < args.size()) top_p = (float)std::atof(args[++i].c_str());
     else if (a == "--top-k" && i + 1 < args.size()) top_k = std::atoi(args[++i].c_str());
     else if (a == "--seed" && i + 1 < args.size()) seed = std::atoll(args[++i].c_str());
-    else if (a == "--json-out" && i + 1 < args.size()) json_out = args[++i];
+    else if ((a == "--json-out" || a == "--telemetry-json") && i + 1 < args.size()) json_out = args[++i];
     else if (a == "--dump-logits" && i + 1 < args.size()) dump_logits_path = args[++i];
     else if (a == "--mmproj" && i + 1 < args.size()) mmproj_path = args[++i];
     else if (a == "--image" && i + 1 < args.size()) image_paths.push_back(args[++i]);
@@ -6397,7 +6427,7 @@ int main(int argc, char** argv) {
                a == "--offload" || a == "--kv-type" || a == "--kv-offload" ||
                a == "--dflash" || a == "--dflash-block" || a == "--dflash-vram-mode" ||
                a == "--temp" || a == "--temperature" || a == "--top-p" || a == "--top-k" ||
-               a == "--seed" || a == "--json-out" || a == "--dump-logits" ||
+               a == "--seed" || a == "--json-out" || a == "--telemetry-json" || a == "--dump-logits" ||
                a == "--mmproj" || a == "--image" || a == "--image-max-pixels" ||
                a == "--dump-vision-embd" || a == "--mtp" || a == "--draft-vocab" ||
                a == "--mtp-hnorm" || a == "--iq-repack" || a == "--prefix-slots" ||
@@ -7596,8 +7626,20 @@ int main(int argc, char** argv) {
   }
 
   if (!json_out.empty()) {
+    char tk_buf[256] = {};
+    hrx_hal_runtime_target_key(eng.rt, tk_buf, sizeof(tk_buf));
+    const char* env_spin = std::getenv("STRATA_HRX_COMPLETION_SPIN_NS");
+    const double eff_bw_gbs = (mean_gpu_ms > 0.0)
+                                  ? ((double)eng.total_vram_bytes / (mean_gpu_ms * 1.0e6))
+                                  : 0.0;
     std::ofstream jf(json_out);
     jf << "{\n";
+    jf << "  \"schema\": \"strata-hrx-telemetry-v1\",\n";
+    jf << "  \"target_key\": \"" << json_escape(tk_buf) << "\",\n";
+    jf << "  \"completion_spin_ns\": " << ((env_spin && env_spin[0]) ? env_spin : "0") << ",\n";
+    jf << "  \"kv_type\": \"" << strata::dt::kv_type_name(eng.kv_type) << "\",\n";
+    jf << "  \"kv_offload\": \"" << strata::dt::kv_offload_name(eng.kv_offload_mode) << "\",\n";
+    jf << "  \"effective_bw_gbs\": " << std::fixed << std::setprecision(2) << eff_bw_gbs << ",\n";
     jf << "  \"model\": \"" << json_escape(model_path) << "\",\n";
     jf << "  \"dp4a\": " << (use_dp4a ? "true" : "false") << ",\n";
     jf << "  \"dp4a_all\": " << (use_dp4a_all ? "true" : "false") << ",\n";

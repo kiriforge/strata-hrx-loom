@@ -338,6 +338,23 @@ int hrx_hal_runtime_create(const char* device_uri,
   }
   loomc_result_release(res);
 
+  {
+    char cache_dir[1024];
+    if (hrx_kcache_resolve_dir(cache_dir, sizeof(cache_dir))) {
+      (void)hrx_kcache_cleanup_stale_tmp(cache_dir);
+      uint64_t max_mb = HRX_KCACHE_DEFAULT_MAX_MB;
+      const char* env_max = getenv("STRATA_HRX_KCACHE_MAX_MB");
+      if (env_max && env_max[0] != '\0') {
+        char* endp = NULL;
+        unsigned long long v = strtoull(env_max, &endp, 10);
+        if (endp && *endp == '\0') max_mb = (uint64_t)v;
+      }
+      if (max_mb > 0) {
+        (void)hrx_kcache_prune_dir(cache_dir, max_mb * 1024ULL * 1024ULL);
+      }
+    }
+  }
+
   *out_rt = rt;
   return 0;
 }

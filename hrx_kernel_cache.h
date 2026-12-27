@@ -25,6 +25,7 @@ extern "C" {
 
 #define HRX_KCACHE_HEADER_BYTES 32u
 #define HRX_KCACHE_MAX_HSACO_BYTES (64u * 1024u * 1024u)
+#define HRX_KCACHE_DEFAULT_MAX_MB 512u
 
 static inline uint64_t hrx_kcache_fnv64_update(uint64_t h, const void* data,
                                                size_t len) {
@@ -322,6 +323,101 @@ static inline int hrx_kcache_cleanup_stale_tmp(const char* dir) {
   }
   closedir(d);
 #endif
+  return removed;
+}
+
+typedef struct hrx_kcache_entry_meta_t {
+  char path[1100];
+  uint64_t size;
+  uint64_t mtime;
+} hrx_kcache_entry_meta_t;
+
+static inline int hrx_kcache_cmp_mtime_asc(const void* a, const void* b) {
+  const hrx_kcache_entry_meta_t* ea = (const hrx_kcache_entry_meta_t*)a;
+  const hrx_kcache_entry_meta_t* eb = (const hrx_kcache_entry_meta_t*)b;
+  if (ea->mtime < eb->mtime) return -1;
+  if (ea->mtime > eb->mtime) return 1;
+  return strcmp(ea->path, eb->path);
+}
+
+// Prune oldest *.hrxkc entries in |dir| until total bytes <= |max_bytes|.
+// Returns the number of removed files; max_bytes == 0 disables pruning.
+static inline int hrx_kcache_prune_dir(const char* dir, uint64_t max_bytes) {
+  if (!dir || !dir[0] || max_bytes == 0) return 0;
+  size_t dlen = strlen(dir);
+  hrx_kcache_entry_meta_t* entries = NULL;
+  size_t count = 0, cap = 0;
+  uint64_t total = 0;
+#ifdef _WIN32
+  char pat[1080];
+  int pn = (dir[dlen - 1] == '\\' || dir[dlen - 1] == '/')
+               ? snprintf(pat, sizeof(pat), "%s*.hrxkc", dir)
+               : snprintf(pat, sizeof(pat), "%s\\*.hrxkc", dir);
+  if (pn <= 0 || (size_t)pn >= sizeof(pat)) return 0;
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  do {
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    char full[1100];
+    int fn = (dir[dlen - 1] == '\\' || dir[dlen - 1] == '/')
+                 ? snprintf(full, sizeof(full), "%s%s", dir, fd.cFileName)
+                 : snprintf(full, sizeof(full), "%s\\%s", dir, fd.cFileName);
+    if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+    if (count == cap) {
+      size_t ncap = cap ? cap * 2 : 64;
+      hrx_kcache_entry_meta_t* ne = (hrx_kcache_entry_meta_t*)realloc(entries, ncap * sizeof(*entries));
+      if (!ne) break;
+      entries = ne;
+      cap = ncap;
+    }
+    memcpy(entries[count].path, full, (size_t)fn + 1);
+    entries[count].size = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+    entries[count].mtime = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)fd.ftLastWriteTime.dwLowDateTime;
+    total += entries[count].size;
+    ++count;
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+#else
+  DIR* d = opendir(dir);
+  if (!d) return 0;
+  struct dirent* ent;
+  while ((ent = readdir(d)) != NULL) {
+    size_t nlen = strlen(ent->d_name);
+    if (nlen < 7 || strcmp(ent->d_name + nlen - 6, ".hrxkc") != 0) continue;
+    char full[1100];
+    int fn = (dir[dlen - 1] == '/')
+                 ? snprintf(full, sizeof(full), "%s%s", dir, ent->d_name)
+                 : snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
+    if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+    struct stat st;
+    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    if (count == cap) {
+      size_t ncap = cap ? cap * 2 : 64;
+      hrx_kcache_entry_meta_t* ne = (hrx_kcache_entry_meta_t*)realloc(entries, ncap * sizeof(*entries));
+      if (!ne) break;
+      entries = ne;
+      cap = ncap;
+    }
+    memcpy(entries[count].path, full, (size_t)fn + 1);
+    entries[count].size = (uint64_t)st.st_size;
+    entries[count].mtime = (uint64_t)st.st_mtime;
+    total += entries[count].size;
+    ++count;
+  }
+  closedir(d);
+#endif
+  int removed = 0;
+  if (total > max_bytes && count > 0) {
+    qsort(entries, count, sizeof(*entries), hrx_kcache_cmp_mtime_asc);
+    for (size_t i = 0; i < count && total > max_bytes; ++i) {
+      if (remove(entries[i].path) == 0) {
+        total = (total >= entries[i].size) ? (total - entries[i].size) : 0;
+        ++removed;
+      }
+    }
+  }
+  free(entries);
   return removed;
 }
 

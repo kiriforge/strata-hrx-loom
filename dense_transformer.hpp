@@ -1765,6 +1765,8 @@ struct DenseTransformerEngine {
   bool io_in_flight = false;
   bool io_in_flight_topk = false;
   bool io_submit_failed = false;
+  bool nonfatal_io_errors = false;
+  std::string last_io_error;
   uint64_t embed_ra_off = 0;  // token_embd bytes already covered by embed_readahead_step
   char io_err[512] = {};
 
@@ -4817,9 +4819,14 @@ struct DenseTransformerEngine {
     if (!io_submit_failed) embed_readahead_step();
     double io_us = 0.0;
     if (io_submit_failed || hrx_hal_cmdbuf_wait_io(rt, full_topk_cmd, &io_us, io_err, sizeof(io_err)) != 0) {
+      if (nonfatal_io_errors) {
+        last_io_error = std::string("forward_token_topk execute_io: ") + io_err;
+        return -1;
+      }
       std::fprintf(stderr, "FATAL [DT] forward_token_topk execute_io: %s\n", io_err);
       std::exit(1);
     }
+    last_io_error.clear();
     if (out_gpu_us) *out_gpu_us = io_us;
     auto& cand = sample_cand_buf;
     cand.clear();
@@ -4863,9 +4870,14 @@ struct DenseTransformerEngine {
     if (!io_submit_failed) embed_readahead_step();
     double io_us = 0.0;
     if (io_submit_failed || hrx_hal_cmdbuf_wait_io(rt, full_cmd, &io_us, io_err, sizeof(io_err)) != 0) {
+      if (nonfatal_io_errors) {
+        last_io_error = std::string("forward_token execute_io: ") + io_err;
+        return -1;
+      }
       std::fprintf(stderr, "FATAL [DT] forward_token execute_io: %s\n", io_err);
       std::exit(1);
     }
+    last_io_error.clear();
     if (out_gpu_us) *out_gpu_us = io_us;
     return io_out_id;
   }
@@ -4885,11 +4897,13 @@ struct DenseTransformerEngine {
 
   int32_t forward_token(int32_t tok, int32_t pos, double* out_gpu_us = nullptr) {
     kv_written = std::max(kv_written, pos + 1);
+    last_io_error.clear();
     if (forward_token_begin(tok, pos)) return forward_token_finish(out_gpu_us);
     char err[512] = {};
     std::vector<float> emb;
     read_embed_row(tok, emb);
     if (hrx_hal_buffer_upload(rt, b_x, emb.data(), emb.size() * sizeof(float), err, sizeof(err)) != 0) {
+      if (nonfatal_io_errors) { last_io_error = std::string("forward_token upload b_x: ") + err; return -1; }
       std::fprintf(stderr, "FATAL [DT] forward_token upload b_x: %s\n", err);
       std::exit(1);
     }
@@ -4897,11 +4911,13 @@ struct DenseTransformerEngine {
       std::vector<float> ple_row;
       read_ple_embed_row(tok, ple_row);
       if (hrx_hal_buffer_upload(rt, b_ple_tok, ple_row.data(), ple_row.size() * sizeof(float), err, sizeof(err)) != 0) {
+        if (nonfatal_io_errors) { last_io_error = std::string("forward_token upload b_ple_tok: ") + err; return -1; }
         std::fprintf(stderr, "FATAL [DT] forward_token upload b_ple_tok: %s\n", err);
         std::exit(1);
       }
     }
     if (hrx_hal_buffer_upload(rt, b_pos, &pos, sizeof(pos), err, sizeof(err)) != 0) {
+      if (nonfatal_io_errors) { last_io_error = std::string("forward_token upload b_pos: ") + err; return -1; }
       std::fprintf(stderr, "FATAL [DT] forward_token upload b_pos: %s\n", err);
       std::exit(1);
     }
@@ -4956,6 +4972,7 @@ struct DenseTransformerEngine {
 
     int32_t out_id = 0;
     if (hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err)) != 0) {
+      if (nonfatal_io_errors) { last_io_error = std::string("forward_token download b_out_id: ") + err; return -1; }
       std::fprintf(stderr, "FATAL [DT] forward_token download b_out_id: %s\n", err);
       std::exit(1);
     }
