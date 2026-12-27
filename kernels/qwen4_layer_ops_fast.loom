@@ -272,6 +272,7 @@ kernel.def @gdn_delta_tile4_f32() {
   %rlv = buffer.view %r_lds[%base] : buffer -> view<4x32xf32>
   %kv_t = view.load %qcv[%k_h, %tid] : view<[%h_conv]x[%s]xf32> -> f32
   %qv_t = view.load %qcv[%q_h, %tid] : view<[%h_conv]x[%s]xf32> -> f32
+  %vj = view.load %qcv[%v_h, %j] : view<[%h_conv]x[%s]xf32> -> f32
   view.store %kv_t, %klv[%tid] : f32, view<128xf32>
   view.store %qv_t, %qlv[%tid] : f32, view<128xf32>
 
@@ -309,7 +310,6 @@ kernel.def @gdn_delta_tile4_f32() {
   %s23 = scalar.addf %s2, %s3 : f32
   %sk_raw = scalar.addf %s01, %s23 : f32
   %sk = scalar.mulf %dec, %sk_raw : f32
-  %vj = view.load %qcv[%v_h, %j] : view<[%h_conv]x[%s]xf32> -> f32
   %diff = scalar.subf %vj, %sk : f32
   %delta = scalar.mulf %diff, %beta : f32
 
@@ -1464,6 +1464,7 @@ kernel.def @gdn_delta_tile8_reg_f32() {
   %rlv = buffer.view %r_lds[%base] : buffer -> view<8x16xf32>
   %kv_t = view.load %qcv[%k_h, %tid] : view<[%h_conv]x[%s]xf32> -> f32
   %qv_t = view.load %qcv[%q_h, %tid] : view<[%h_conv]x[%s]xf32> -> f32
+  %vj = view.load %qcv[%v_h, %j] : view<[%h_conv]x[%s]xf32> -> f32
   view.store %kv_t, %klv[%tid] : f32, view<128xf32>
   view.store %qv_t, %qlv[%tid] : f32, view<128xf32>
 
@@ -1568,7 +1569,6 @@ kernel.def @gdn_delta_tile8_reg_f32() {
   %r47 = scalar.addf %r45, %r67 : f32
   %sk_raw = scalar.addf %r03, %r47 : f32
   %sk = scalar.mulf %dec, %sk_raw : f32
-  %vj = view.load %qcv[%v_h, %j] : view<[%h_conv]x[%s]xf32> -> f32
   %diff = scalar.subf %vj, %sk : f32
   %delta = scalar.mulf %diff, %beta : f32
 

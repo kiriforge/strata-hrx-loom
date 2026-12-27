@@ -946,8 +946,8 @@ struct DFlashDrafter {
             uint64_t max_seq,
             FILE* log_fp,
             uint64_t vram_budget_bytes = UINT64_MAX) {
-    if (kvt == dt::KV_Q4_0 || kvt == dt::KV_FP8) {
-      std::fprintf(stderr, "FATAL [DFLASH] --kv-type %s is not supported with --dflash (use f32|f16|q8_0)\n",
+    if (kvt == dt::KV_Q4_0) {
+      std::fprintf(stderr, "FATAL [DFLASH] --kv-type %s is not supported with --dflash (use f32|f16|q8_0|fp8)\n",
                    dt::kv_type_name(kvt));
       return false;
     }
@@ -957,7 +957,7 @@ struct DFlashDrafter {
     }
     rt = runtime;
     kernel_dir = kdir;
-    kv_type = kvt;
+    kv_type = (kvt == dt::KV_FP8) ? dt::KV_Q8_0 : kvt;
     vram_budget_cap = vram_budget_bytes;
 
     std::string err_s;
