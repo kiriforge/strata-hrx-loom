@@ -7,7 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - Per-layer `feed_forward_length` GGUF array metadata (`meta_n_ff_per_layer` / `DenseConfig::layer_n_ff(l)`), enabling real Gemma 4 models with heterogeneous FFN widths (e.g., `gemma-4-E2B-it`: 15 layers `6144`, 20 layers `12288`).
-- Real-weight RX 9070 XT verification: `gemma-4-E2B-it-Q4_K_M` (`f32`/`f16`/`q8_0`/`q4_0` KV, `267.83 E2E / 270.54 GPU tok/s` on `f16` KV, ` Tokyo.<turn|>`), `Llama-3.2-1B-Instruct-Q4_K_M` (`rope_freqs.weight`, `553.31 tok/s`), `granite-3.3-8b-instruct-Q4_K_M` (`104.33 tok/s`), and `olmo-2-1124-7B-instruct-Q4_K_M` (`120.12 tok/s`).
+- Real-weight RX 9070 XT verification: `gemma-4-E2B-it-Q4_K_M` (`f32`/`f16`/`q8_0`/`q4_0` KV, `275.35 E2E / 278.53 GPU tok/s` on `f16` KV, ` Tokyo.<turn|>`), `Ministral-3-3B-Instruct-2512-Q4_K_M` (`mistral3`, `223.27 E2E / 224.05 GPU tok/s`), `Llama-3.2-1B-Instruct-Q4_K_M` (`rope_freqs.weight`, `553.31 tok/s`), `granite-3.3-8b-instruct-Q4_K_M` (`104.33 tok/s`), and `olmo-2-1124-7B-instruct-Q4_K_M` (`120.12 tok/s`).
+- Documented real-weight MoE gaps: `Qwen3-30B-A3B-UD-IQ2_XXS` requires `IQ2_XXS`/`IQ3_XXS` kernels in `dense_moe_ops.loom` (currently `Q4_K`/`Q6_K`/`Q8_0`/`Q4_0`/`F16`/`F32`); `gpt-oss-20b-Q4_K_M` uses `post_attention_norm.weight` without `ffn_norm.weight` and `MXFP4` (`type=39`) expert weights.
 - `rope_freqs.weight` (Llama 3.1+) frequency divisor loading and application without LongRoPE `mscale` inflation (offline unit test added).
 - Wave32 `f16` / `q8_0` / `q4_0` KV decode attention kernels (`@dt_gqa_attn_{f16,q8,q4}kv{,_split}`) extended from 8 to 16 slots/lane to support `head_dim=512` (Gemma 4; compile-verified on `gfx1201`).
 - QSA Wave32 WMMA FlashAttention-2 prefill kernels for `f16` and `q8_0` KV (`@wmma_fa2_qsa_causal_f16_f16kv` branchless direct helpers and `@wmma_fa2_qsa_causal_f16_q8kv`).
