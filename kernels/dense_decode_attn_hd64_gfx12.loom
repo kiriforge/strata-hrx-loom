@@ -531,9 +531,148 @@ kernel.def target(@rdna4_w32) @dm_gqa_decode_sinks_f16kv_q8_1_hd64() {
   %q1 = view.load %qv[%h, %d1] : view<[%nh]x[%hd]xf32> -> f32
   %sink_val = view.load %skv[%h] : view<[%nh]xf32> -> f32
 
-  %m_fin, %l_fin, %a0_fin, %a1_fin = scf.for %p = [%p_start to %pos1 step %c1](
+  %c4 = index.constant 4 : index
+  %c3_i = scalar.constant 3 : i32
+  %span = index.sub %pos1, %p_start : index
+  %span_i = index.cast %span : index to i32
+  %rem4_i = scalar.andi %span_i, %c3_i : i32
+  %rem4 = index.cast %rem4_i : i32 to index
+  %span4 = index.sub %span, %rem4 : index
+  %cap_ge4 = index.cmp uge, %kv_cap, %c4 : index
+  %p_main_end_raw = index.add %p_start, %span4 : index
+  %p_main_end_sel = scf.select %cap_ge4, %p_main_end_raw, %p_start : index
+  %p_main_end = index.assume %p_main_end_sel [ge(%p_main_end_sel, 0), le(%p_main_end_sel, %max_seq)] : index
+
+  // 4-token pipelined main loop: 1x index.rem, 16 concurrent f16 loads, 1x vector<4xf32> subgroup.reduce,
+  // and 1-pass batched online softmax update (single alpha expf per 4 tokens).
+  %m_mid, %l_mid, %a0_mid, %a1_mid = scf.for %p = [%p_start to %p_main_end step %c4](
       %m_cur = %sink_val : f32, %l_cur = %one : f32, %a0 = %zf : f32, %a1 = %zf : f32) -> (f32, f32, f32, f32) {
-    %slot_r = index.rem %p, %kv_cap : index
+    %p_s = index.assume %p [ge(%p, 0), lt(%p, %max_seq)] : index
+    %sl0 = index.rem %p_s, %kv_cap : index
+    %s0 = index.assume %sl0 [ge(%sl0, 0), lt(%sl0, %max_seq)] : index
+    %sr1 = index.add %sl0, %c1 : index
+    %wr1 = index.cmp uge, %sr1, %kv_cap : index
+    %sm1 = index.sub %sr1, %kv_cap : index
+    %sq1 = scf.select %wr1, %sm1, %sr1 : index
+    %s1 = index.assume %sq1 [ge(%sq1, 0), lt(%sq1, %max_seq)] : index
+    %sr2 = index.add %sl0, %c2 : index
+    %wr2 = index.cmp uge, %sr2, %kv_cap : index
+    %sm2 = index.sub %sr2, %kv_cap : index
+    %sq2 = scf.select %wr2, %sm2, %sr2 : index
+    %s2 = index.assume %sq2 [ge(%sq2, 0), lt(%sq2, %max_seq)] : index
+    %sr3 = index.add %sl0, %c3 : index
+    %wr3 = index.cmp uge, %sr3, %kv_cap : index
+    %sm3 = index.sub %sr3, %kv_cap : index
+    %sq3 = scf.select %wr3, %sm3, %sr3 : index
+    %s3 = index.assume %sq3 [ge(%sq3, 0), lt(%sq3, %max_seq)] : index
+
+    %k00h = view.load %kcv[%s0, %kh, %lane] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %k01h = view.load %kcv[%s0, %kh, %d1] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %k10h = view.load %kcv[%s1, %kh, %lane] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %k11h = view.load %kcv[%s1, %kh, %d1] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %k20h = view.load %kcv[%s2, %kh, %lane] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %k21h = view.load %kcv[%s2, %kh, %d1] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %k30h = view.load %kcv[%s3, %kh, %lane] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %k31h = view.load %kcv[%s3, %kh, %d1] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %v00h = view.load %vcv[%s0, %kh, %lane] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %v01h = view.load %vcv[%s0, %kh, %d1] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %v10h = view.load %vcv[%s1, %kh, %lane] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %v11h = view.load %vcv[%s1, %kh, %d1] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %v20h = view.load %vcv[%s2, %kh, %lane] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %v21h = view.load %vcv[%s2, %kh, %d1] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %v30h = view.load %vcv[%s3, %kh, %lane] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %v31h = view.load %vcv[%s3, %kh, %d1] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+
+    %k00 = scalar.extf %k00h : f16 to f32
+    %k01 = scalar.extf %k01h : f16 to f32
+    %k10 = scalar.extf %k10h : f16 to f32
+    %k11 = scalar.extf %k11h : f16 to f32
+    %k20 = scalar.extf %k20h : f16 to f32
+    %k21 = scalar.extf %k21h : f16 to f32
+    %k30 = scalar.extf %k30h : f16 to f32
+    %k31 = scalar.extf %k31h : f16 to f32
+
+    %pr00 = scalar.mulf %q0, %k00 : f32
+    %pr01 = scalar.mulf<contract> %q1, %k01 : f32
+    %pd0 = scalar.addf<reassoc|contract> %pr00, %pr01 : f32
+    %pr10 = scalar.mulf %q0, %k10 : f32
+    %pr11 = scalar.mulf<contract> %q1, %k11 : f32
+    %pd1 = scalar.addf<reassoc|contract> %pr10, %pr11 : f32
+    %pr20 = scalar.mulf %q0, %k20 : f32
+    %pr21 = scalar.mulf<contract> %q1, %k21 : f32
+    %pd2 = scalar.addf<reassoc|contract> %pr20, %pr21 : f32
+    %pr30 = scalar.mulf %q0, %k30 : f32
+    %pr31 = scalar.mulf<contract> %q1, %k31 : f32
+    %pd3 = scalar.addf<reassoc|contract> %pr30, %pr31 : f32
+
+    %pdv = vector.from_elements %pd0, %pd1, %pd2, %pd3 : vector<4xf32>
+    %dotv = kernel.subgroup.reduce<addf> %pdv : vector<4xf32>
+    %d_0 = vector.extract %dotv[0] : vector<4xf32> -> f32
+    %d_1 = vector.extract %dotv[1] : vector<4xf32> -> f32
+    %d_2 = vector.extract %dotv[2] : vector<4xf32> -> f32
+    %d_3 = vector.extract %dotv[3] : vector<4xf32> -> f32
+    %sc0 = scalar.mulf %d_0, %scale : f32
+    %sc1 = scalar.mulf %d_1, %scale : f32
+    %sc2 = scalar.mulf %d_2, %scale : f32
+    %sc3 = scalar.mulf %d_3, %scale : f32
+
+    %m01 = scalar.maxnumf %sc0, %sc1 : f32
+    %m23 = scalar.maxnumf %sc2, %sc3 : f32
+    %m4 = scalar.maxnumf %m01, %m23 : f32
+    %m_new = scalar.maxnumf %m_cur, %m4 : f32
+    %dm = scalar.subf %m_cur, %m_new : f32
+    %ds0 = scalar.subf %sc0, %m_new : f32
+    %ds1 = scalar.subf %sc1, %m_new : f32
+    %ds2 = scalar.subf %sc2, %m_new : f32
+    %ds3 = scalar.subf %sc3, %m_new : f32
+    %alpha = scalar.expf<afn> %dm : f32
+    %b0 = scalar.expf<afn> %ds0 : f32
+    %b1 = scalar.expf<afn> %ds1 : f32
+    %b2 = scalar.expf<afn> %ds2 : f32
+    %b3 = scalar.expf<afn> %ds3 : f32
+
+    %ls = scalar.mulf %l_cur, %alpha : f32
+    %b01 = scalar.addf<reassoc|contract> %b0, %b1 : f32
+    %b23 = scalar.addf<reassoc|contract> %b2, %b3 : f32
+    %bsum = scalar.addf<reassoc|contract> %b01, %b23 : f32
+    %l_new = scalar.addf<reassoc|contract> %ls, %bsum : f32
+
+    %v00 = scalar.extf %v00h : f16 to f32
+    %v01 = scalar.extf %v01h : f16 to f32
+    %v10 = scalar.extf %v10h : f16 to f32
+    %v11 = scalar.extf %v11h : f16 to f32
+    %v20 = scalar.extf %v20h : f16 to f32
+    %v21 = scalar.extf %v21h : f16 to f32
+    %v30 = scalar.extf %v30h : f16 to f32
+    %v31 = scalar.extf %v31h : f16 to f32
+
+    %a0s = scalar.mulf %a0, %alpha : f32
+    %t00 = scalar.mulf<contract> %b0, %v00 : f32
+    %t01 = scalar.mulf<contract> %b1, %v10 : f32
+    %t02 = scalar.mulf<contract> %b2, %v20 : f32
+    %t03 = scalar.mulf<contract> %b3, %v30 : f32
+    %u00 = scalar.addf<reassoc|contract> %t00, %t01 : f32
+    %u01 = scalar.addf<reassoc|contract> %t02, %t03 : f32
+    %u0s = scalar.addf<reassoc|contract> %u00, %u01 : f32
+    %a0n = scalar.addf<reassoc|contract> %a0s, %u0s : f32
+
+    %a1s = scalar.mulf %a1, %alpha : f32
+    %t10 = scalar.mulf<contract> %b0, %v01 : f32
+    %t11 = scalar.mulf<contract> %b1, %v11 : f32
+    %t12 = scalar.mulf<contract> %b2, %v21 : f32
+    %t13 = scalar.mulf<contract> %b3, %v31 : f32
+    %u10 = scalar.addf<reassoc|contract> %t10, %t11 : f32
+    %u11 = scalar.addf<reassoc|contract> %t12, %t13 : f32
+    %u1s = scalar.addf<reassoc|contract> %u10, %u11 : f32
+    %a1n = scalar.addf<reassoc|contract> %a1s, %u1s : f32
+
+    scf.yield %m_new, %l_new, %a0n, %a1n : f32, f32, f32, f32
+  }
+
+  %m_fin, %l_fin, %a0_fin, %a1_fin = scf.for %p = [%p_main_end to %pos1 step %c1](
+      %m_cur = %m_mid : f32, %l_cur = %l_mid : f32, %a0 = %a0_mid : f32, %a1 = %a1_mid : f32) -> (f32, f32, f32, f32) {
+    %p_s = index.assume %p [ge(%p, 0), lt(%p, %max_seq)] : index
+    %slot_r = index.rem %p_s, %kv_cap : index
     %slot = index.assume %slot_r [ge(%slot_r, 0), lt(%slot_r, %max_seq)] : index
     %k0h = view.load %kcv[%slot, %kh, %lane] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
     %k1h = view.load %kcv[%slot, %kh, %d1] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
