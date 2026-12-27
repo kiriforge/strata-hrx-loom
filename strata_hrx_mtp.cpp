@@ -292,6 +292,7 @@ enum GgmlType : uint32_t {
   GGML_IQ4_XS = 23,
   GGML_IQ1_M = 29,
   GGML_BF16 = 30,
+  GGML_MXFP4 = 39,
 };
 
 static const char* ggml_type_name(uint32_t t) {
@@ -320,6 +321,7 @@ static const char* ggml_type_name(uint32_t t) {
     case 23: return "IQ4_XS";
     case 29: return "IQ1_M";
     case 30: return "BF16";
+    case 39: return "MXFP4";
     default: return "UNKNOWN";
   }
 }
@@ -327,7 +329,7 @@ static const char* ggml_type_name(uint32_t t) {
 static size_t ggml_type_block_elems(uint32_t t) {
   switch (t) {
     case GGML_F32: case GGML_F16: case GGML_BF16: return 1;
-    case GGML_Q4_0: case GGML_Q4_1: case GGML_Q5_0: case GGML_Q5_1: case GGML_Q8_0: case GGML_IQ4_NL: return 32;
+    case GGML_Q4_0: case GGML_Q4_1: case GGML_Q5_0: case GGML_Q5_1: case GGML_Q8_0: case GGML_IQ4_NL: case GGML_MXFP4: return 32;
     case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
     case GGML_IQ2_XXS: case GGML_IQ2_XS: case GGML_IQ3_XXS:
     case GGML_IQ1_S: case GGML_IQ1_M: case GGML_IQ3_S: case GGML_IQ2_S: case GGML_IQ4_XS: return 256;
@@ -357,6 +359,7 @@ static size_t ggml_type_block_bytes(uint32_t t) {
     case GGML_IQ3_S: return 110;
     case GGML_IQ2_S: return 82;
     case GGML_IQ4_XS: return 136;
+    case GGML_MXFP4: return 17;
     default: return 0;
   }
 }

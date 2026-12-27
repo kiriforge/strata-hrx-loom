@@ -351,9 +351,9 @@ inline int default_decode_kv_split(uint32_t n_head, int max_seq) {
 inline size_t dt_type_block_elems(uint32_t t) {
   switch (t) {
     case 0: case 1: case 30: return 1;            // F32, F16, BF16
-    case 2: case 3: case 6: case 7: case 8: case 20: return 32; // Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL
+    case 2: case 3: case 6: case 7: case 8: case 20: case 39: return 32; // Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4
     case 11: case 12: case 13: case 14:           // Q3_K, Q4_K, Q5_K, Q6_K
-    case 18: case 21: case 22: case 23: return 256; // IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS
+    case 16: case 18: case 21: case 22: case 23: return 256; // IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS
     default: return 0;
   }
 }
@@ -372,10 +372,12 @@ inline size_t dt_type_block_bytes(uint32_t t) {
     case 12: return 144; // Q4_K
     case 13: return 176; // Q5_K
     case 14: return 210; // Q6_K
+    case 16: return 66;  // IQ2_XXS
     case 18: return 98;  // IQ3_XXS
     case 21: return 110; // IQ3_S
     case 22: return 82;  // IQ2_S
     case 23: return 136; // IQ4_XS
+    case 39: return 17;  // MXFP4
     default: return 0;
   }
 }
@@ -1792,6 +1794,7 @@ struct DenseTransformerEngine {
 
   // Quant LUT (IQ4_XS always allocated; IQ3/IQ2 grids lazily allocated when needed)
   hrx_hal_buffer_t* b_iq4xs_pair = nullptr;
+  hrx_hal_buffer_t* b_iq2xxs_grid = nullptr;
   hrx_hal_buffer_t* b_iq3xxs_grid = nullptr;
   hrx_hal_buffer_t* b_iq3s_grid = nullptr;
   hrx_hal_buffer_t* b_iq2s_grid = nullptr;
@@ -2636,7 +2639,11 @@ struct DenseTransformerEngine {
       auto& lw = layers[l];
       lw.attn_norm = cfg.is_olmo2() ? upload_small_opt(pfx + "attn_norm.weight") : upload_small_required(pfx + "attn_norm.weight");
       lw.post_attn_norm = upload_small_opt(pfx + "post_attention_norm.weight");
-      lw.ffn_norm = cfg.is_olmo2() ? upload_small_opt(pfx + "ffn_norm.weight") : upload_small_required(pfx + "ffn_norm.weight");
+      lw.ffn_norm = (cfg.is_olmo2() || cfg.is_gpt_oss()) ? upload_small_opt(pfx + "ffn_norm.weight") : upload_small_required(pfx + "ffn_norm.weight");
+      if (cfg.is_gpt_oss() && !lw.ffn_norm && lw.post_attn_norm) {
+        lw.ffn_norm = lw.post_attn_norm;
+        lw.post_attn_norm = nullptr;
+      }
       lw.post_ffn_norm = upload_small_opt(pfx + "post_ffw_norm.weight");
       lw.q_norm = upload_small_opt(pfx + "attn_q_norm.weight");
       lw.k_norm = upload_small_opt(pfx + "attn_k_norm.weight");
@@ -3640,6 +3647,9 @@ struct DenseTransformerEngine {
       case 14: return "dm_moe_proj_q6_k";
       case 8:  return "dm_moe_proj_q8_0";
       case 2:  return "dm_moe_proj_q4_0";
+      case 16: return "dm_moe_proj_iq2_xxs";
+      case 18: return "dm_moe_proj_iq3_xxs";
+      case 39: return "dm_moe_proj_mxfp4";
       case 1:  return "dm_moe_proj_f16";
       case 0:  return "dm_moe_proj_f32";
       default: return nullptr;
@@ -3651,6 +3661,9 @@ struct DenseTransformerEngine {
       case 14: return "dm_moe_down_combine_q6_k";
       case 8:  return "dm_moe_down_combine_q8_0";
       case 2:  return "dm_moe_down_combine_q4_0";
+      case 16: return "dm_moe_down_combine_iq2_xxs";
+      case 18: return "dm_moe_down_combine_iq3_xxs";
+      case 39: return "dm_moe_down_combine_mxfp4";
       case 1:  return "dm_moe_down_combine_f16";
       case 0:  return "dm_moe_down_combine_f32";
       default: return nullptr;
@@ -3737,10 +3750,31 @@ struct DenseTransformerEngine {
       push(list, get_kernel("dense_moe_ops.loom", cfg_gu, "dm_router_topk_f32"),
            {x_norm, lw.w_router, moe_ids, moe_wts, meta_buf});
     }
-    push(list, get_kernel("dense_moe_ops.loom", cfg_gu, sg),
-         {wg, is_quant_type(tg.type) ? x_q8 : x_norm, moe_ids, moe_gate, meta_buf});
-    push(list, get_kernel("dense_moe_ops.loom", cfg_gu, su),
-         {wu, is_quant_type(tu.type) ? x_q8 : x_norm, moe_ids, moe_up, meta_buf});
+    auto ensure_moe_grid = [&](uint32_t type) -> hrx_hal_buffer_t* {
+      if (type == 16) {
+        if (!b_iq2xxs_grid) b_iq2xxs_grid = upload_new_vram(kIq2xxsGridU32, sizeof(kIq2xxsGridU32));
+        return b_iq2xxs_grid;
+      }
+      if (type == 18) {
+        if (!b_iq3xxs_grid) b_iq3xxs_grid = upload_new_vram(kIq3xxsGridU32, sizeof(kIq3xxsGridU32));
+        return b_iq3xxs_grid;
+      }
+      return nullptr;
+    };
+    if (auto* gg = ensure_moe_grid(tg.type)) {
+      push(list, get_kernel("dense_moe_ops.loom", cfg_gu, sg),
+           {wg, gg, x_q8, moe_ids, moe_gate, meta_buf});
+    } else {
+      push(list, get_kernel("dense_moe_ops.loom", cfg_gu, sg),
+           {wg, is_quant_type(tg.type) ? x_q8 : x_norm, moe_ids, moe_gate, meta_buf});
+    }
+    if (auto* gu = ensure_moe_grid(tu.type)) {
+      push(list, get_kernel("dense_moe_ops.loom", cfg_gu, su),
+           {wu, gu, x_q8, moe_ids, moe_up, meta_buf});
+    } else {
+      push(list, get_kernel("dense_moe_ops.loom", cfg_gu, su),
+           {wu, is_quant_type(tu.type) ? x_q8 : x_norm, moe_ids, moe_up, meta_buf});
+    }
     if (cfg.use_swiglu_oai()) {
       hrx_hal_buffer_t* gb = lw.bg_exps ? lw.bg_exps : b_moe_zero_exp_ff;
       hrx_hal_buffer_t* ub = lw.bu_exps ? lw.bu_exps : b_moe_zero_exp_ff;
@@ -3750,8 +3784,13 @@ struct DenseTransformerEngine {
       push(list, get_kernel("dense_moe_ops.loom", cfg_gu, "dm_moe_swiglu_q8_1"),
            {moe_gate, moe_up, moe_inter, moe_q8, meta_buf});
     }
-    push(list, get_kernel("dense_moe_ops.loom", cfg_dn, sd),
-         {wd, is_quant_type(td.type) ? moe_q8 : moe_inter, moe_ids, moe_wts, proj_out, meta_buf});
+    if (auto* gd = ensure_moe_grid(td.type)) {
+      push(list, get_kernel("dense_moe_ops.loom", cfg_dn, sd),
+           {wd, gd, moe_q8, moe_ids, moe_wts, proj_out, meta_buf});
+    } else {
+      push(list, get_kernel("dense_moe_ops.loom", cfg_dn, sd),
+           {wd, is_quant_type(td.type) ? moe_q8 : moe_inter, moe_ids, moe_wts, proj_out, meta_buf});
+    }
     if (lw.bd_exps) {
       push(list, get_kernel("dense_moe_ops.loom", cfg_dn, "dm_moe_add_down_bias_f32"),
            {proj_out, lw.bd_exps, moe_ids, moe_wts, meta_buf});
@@ -4390,8 +4429,8 @@ struct DenseTransformerEngine {
       if (sym == "dm_moe_swiglu_oai_bias_q8_1") return {it.bufs[5], it.bufs[6]};
       if (sym == "dm_moe_add_down_bias_f32") return {it.bufs[0]};
       if (sym.rfind("dm_gqa_decode_sinks_", 0) == 0) return {it.bufs[3]};
-      if (sym.rfind("dm_moe_proj_", 0) == 0) return {it.bufs[3]};
-      if (sym.rfind("dm_moe_down_combine_", 0) == 0) return {it.bufs[4]};
+      if (sym.rfind("dm_moe_proj_", 0) == 0 && it.bufs.size() >= 2) return {it.bufs[it.bufs.size() - 2]};
+      if (sym.rfind("dm_moe_down_combine_", 0) == 0 && it.bufs.size() >= 2) return {it.bufs[it.bufs.size() - 2]};
       if (sym == "dt_softcap_f32" || sym == "dt_logit_scale_softcap") return {it.bufs[0]};
       if (sym == "dt_argmax_stage1_f32") return {it.bufs[1], it.bufs[2]};
       if (sym == "dt_argmax_stage2_f32") return {it.bufs[2]};
@@ -6562,8 +6601,8 @@ struct DenseTransformerEngine {
       if (sym == "dm_moe_swiglu_oai_bias_q8_1") return {it.bufs[5], it.bufs[6]};
       if (sym == "dm_moe_add_down_bias_f32") return {it.bufs[0]};
       if (sym.rfind("dm_gqa_prefill_sinks_", 0) == 0) return {it.bufs[3]};
-      if (sym.rfind("dm_moe_proj_", 0) == 0) return {it.bufs[3]};
-      if (sym.rfind("dm_moe_down_combine_", 0) == 0) return {it.bufs[4]};
+      if (sym.rfind("dm_moe_proj_", 0) == 0 && it.bufs.size() >= 2) return {it.bufs[it.bufs.size() - 2]};
+      if (sym.rfind("dm_moe_down_combine_", 0) == 0 && it.bufs.size() >= 2) return {it.bufs[it.bufs.size() - 2]};
       if (sym == "pd_geglu_q8_1_batch" || sym == "pd_swiglu_q8_1_batch") return {it.bufs[0], it.bufs[2]};
       if (sym == "pd_residual_add_batch" || sym == "pf_residual_scaled_add_batch" || sym == "pd_residual_rmsnorm_add_batch") return {it.bufs[0]};
       if (sym == "pd_fused_postnorm_res_prenorm_f16" || sym == "pd_fused_postnorm_res_prenorm_q8_1_batch")
