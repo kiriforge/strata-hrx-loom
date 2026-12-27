@@ -2270,9 +2270,25 @@ struct DenseTransformerEngine {
       if (ti.type == 16) {
         if (!b_iq2xxs_grid) b_iq2xxs_grid = upload_new_vram(kIq2xxsGridU32, sizeof(kIq2xxsGridU32));
         grid = b_iq2xxs_grid; sym = "gemv_iq2_xxs_dp4a";
+        if ((hrx_hal_runtime_is_gfx12(rt) != 0) && env_flag("STRATA_HRX_FAST_MOE", true)) {
+          std::ostringstream dmx;
+          dmx << "config.def @dm.rows = " << rows << " : index\n"
+              << "config.def @dm.bpr256 = " << (cols / 256) << " : index\n"
+              << "config.def @dm.wg = 256 : index\n";
+          push(list, get_kernel("dense_moe_fast_gfx12.loom", dmx.str(), "gemv_iq2_xxs_dp4a_gfx12"), {wb, grid, x_q8, y});
+          return;
+        }
       } else {
         if (!b_iq2xs_grid) b_iq2xs_grid = upload_new_vram(kIq2xsGridU32, sizeof(kIq2xsGridU32));
         grid = b_iq2xs_grid; sym = "gemv_iq2_xs_dp4a";
+        if ((hrx_hal_runtime_is_gfx12(rt) != 0) && env_flag("STRATA_HRX_FAST_MOE", true)) {
+          std::ostringstream dmx;
+          dmx << "config.def @dm.rows = " << rows << " : index\n"
+              << "config.def @dm.bpr256 = " << (cols / 256) << " : index\n"
+              << "config.def @dm.wg = 256 : index\n";
+          push(list, get_kernel("dense_moe_fast_gfx12.loom", dmx.str(), "gemv_iq2_xs_dp4a_gfx12"), {wb, grid, x_q8, y});
+          return;
+        }
       }
       c << "config.def @dq2.rows = " << rows << " : index\n"
         << "config.def @dq2.bpr = " << (cols / 256) << " : index\n"
@@ -3946,13 +3962,14 @@ struct DenseTransformerEngine {
       push(list, get_kernel(moe_mod(tu.type), cfg_gu, su),
            {wu, is_quant_type(tu.type) ? x_q8 : x_norm, moe_ids, moe_up, meta_buf});
     }
+    const char* swiglu_mod = use_fast_moe ? "dense_moe_fast_gfx12.loom" : "dense_moe_ops.loom";
     if (cfg.use_swiglu_oai()) {
       hrx_hal_buffer_t* gb = lw.bg_exps ? lw.bg_exps : b_moe_zero_exp_ff;
       hrx_hal_buffer_t* ub = lw.bu_exps ? lw.bu_exps : b_moe_zero_exp_ff;
-      push(list, get_kernel("dense_moe_ops.loom", cfg_gu, "dm_moe_swiglu_oai_bias_q8_1"),
+      push(list, get_kernel(swiglu_mod, cfg_gu, "dm_moe_swiglu_oai_bias_q8_1"),
            {moe_gate, moe_up, gb, ub, moe_ids, moe_inter, moe_q8, meta_buf});
     } else {
-      push(list, get_kernel("dense_moe_ops.loom", cfg_gu, "dm_moe_swiglu_q8_1"),
+      push(list, get_kernel(swiglu_mod, cfg_gu, "dm_moe_swiglu_q8_1"),
            {moe_gate, moe_up, moe_inter, moe_q8, meta_buf});
     }
     if (auto* gd = fast_iq4xs(td.type) ? nullptr : ensure_moe_grid(td.type)) {
@@ -4036,7 +4053,7 @@ struct DenseTransformerEngine {
     uint32_t l_qdim = cfg.layer_q_dim((int)l);
     uint32_t l_kvdim = cfg.layer_kv_dim((int)l);
     std::string dc = base_dt_cfg_for_layer(l);
-    auto* k_norm_q8 = get_kernel("dense_transformer_ops.loom", dc, "dt_rmsnorm_q8_1");
+    auto* k_norm_q8 = fast_rmsnorm_q8_kernel(dc);
     const KvType l_kvt = layer_kv_type(l);
     const char* kv_wr_mod = (l_kvt == KV_FP8) ? "dense_kv_fp8.loom" : "dense_transformer_ops.loom";
     const char* kv_wr_sym = (l_kvt == KV_F16) ? "dt_qknorm_rope_kv_write_f16"
@@ -4188,7 +4205,7 @@ struct DenseTransformerEngine {
       push(list, fused_post_pre_norm_kernel(dc),
            {b_x, b_proj_out, lw.post_attn_norm, lw.ffn_norm, b_q8_embd, b_params_post_pre_norm});
     } else if (can_fuse_res_prenorm_decode_attn(l)) {
-      push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_res_scaled_prenorm_q8_1"),
+      push(list, fast_res_prenorm_kernel(pe_embd_cfg),
            {b_x, b_proj_out, lw.ffn_norm, b_q8_embd, b_params_res_scale});
     } else if (can_fuse_post_q8_decode_attn(l)) {
       push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
@@ -4260,9 +4277,24 @@ struct DenseTransformerEngine {
         const FastGemv* fast_gu = select_fast_gemv(tgd.type, tgd.dims[0], tgd.dims[1], /*gu=*/true,
                                                    gu_q8_sym && !rp_g && fast_gemv_enabled() &&
                                                    (tgd.type != 12 || use_fast_q4k_gu()), fast_gemv_skip());
-        auto* k_gu = fast_gu ? get_kernel(fast_gu->mod,
-                                          fast_gemv_cfg(tgd.dims[1], tgd.dims[0], cfg.is_geglu() ? 1 : 0), fast_gu->sym)
-                             : get_kernel(gu_mod, gc.str(), gu_sym);
+        const bool use_iq2_g12 = !rp_g && (tgd.type == 16 || tgd.type == 17) && gu_q8_sym &&
+                                 (hrx_hal_runtime_is_gfx12(rt) != 0) && env_flag("STRATA_HRX_FAST_MOE", true);
+        hrx_hal_kernel_t* k_gu = nullptr;
+        if (use_iq2_g12) {
+          int i2wg = 256;
+          if (const char* ew = std::getenv("STRATA_HRX_IQ2XS_GU_WG")) i2wg = (std::atoi(ew) == 512) ? 512 : 256;
+          std::ostringstream dmc;
+          dmc << "config.def @dm.rows = " << tgd.dims[1] << " : index\n"
+              << "config.def @dm.bpr256 = " << (tgd.dims[0] / 256) << " : index\n"
+              << "config.def @dm.wg = " << i2wg << " : index\n"
+              << "config.def @dm.norm_topk = " << (cfg.is_geglu() ? 1 : 0) << " : index\n";
+          const char* sym_g12 = (tgd.type == 16) ? "gemv_gu_act_iq2_xxs_q8_1_gfx12" : "gemv_gu_act_iq2_xs_q8_1_gfx12";
+          k_gu = get_kernel("dense_moe_fast_gfx12.loom", dmc.str(), sym_g12);
+        } else {
+          k_gu = fast_gu ? get_kernel(fast_gu->mod,
+                                      fast_gemv_cfg(tgd.dims[1], tgd.dims[0], cfg.is_geglu() ? 1 : 0), fast_gu->sym)
+                         : get_kernel(gu_mod, gc.str(), gu_sym);
+        }
         hrx_hal_buffer_t* gu_out = gu_q8_sym ? b_q8_ff : b_ff_gate;
         if (grid) push(list, k_gu, {wg, wu, grid, b_q8_embd, gu_out});
         else push(list, k_gu, {wg, wu, b_q8_embd, gu_out});
@@ -4289,7 +4321,7 @@ struct DenseTransformerEngine {
       push(list, fused_post_pre_norm_kernel(dc),
            {b_x, b_proj_out, lw.post_ffn_norm, layers[l + 1].attn_norm, b_q8_embd, b_params_post_pre_norm});
     } else if (can_fuse_res_prenorm_decode_ffn(l)) {
-      push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_res_scaled_prenorm_q8_1"),
+      push(list, fast_res_prenorm_kernel(pe_embd_cfg),
            {b_x, b_proj_out, layers[l + 1].attn_norm, b_q8_embd, b_params_res_scale});
     } else if (can_fuse_post_q8_decode_ffn_next(l)) {
       push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
@@ -4352,7 +4384,7 @@ struct DenseTransformerEngine {
 
   void emit_head(std::vector<DispatchItem>& list) {
     std::string dc = base_dt_cfg();
-    auto* k_norm_q8 = get_kernel("dense_transformer_ops.loom", dc, "dt_rmsnorm_q8_1");
+    auto* k_norm_q8 = fast_rmsnorm_q8_kernel(dc);
     push(list, k_norm_q8, {b_x, b_output_norm, b_xn, b_q8_embd, b_params_norm});
     emit_gemv_q8(list, tmeta.at(lm_head_name), b_lm_head, b_q8_embd, b_logits, b_xn, false, /*allow_fast=*/use_fast_lm_head());  // also used by prefill
     if (cfg.logit_scale != 1.0f) {
@@ -4375,7 +4407,7 @@ struct DenseTransformerEngine {
 
   void emit_head_topk(std::vector<DispatchItem>& list) {
     std::string dc = base_dt_cfg();
-    auto* k_norm_q8 = get_kernel("dense_transformer_ops.loom", dc, "dt_rmsnorm_q8_1");
+    auto* k_norm_q8 = fast_rmsnorm_q8_kernel(dc);
     push(list, k_norm_q8, {b_x, b_output_norm, b_xn, b_q8_embd, b_params_norm});
     emit_gemv_q8(list, tmeta.at(lm_head_name), b_lm_head, b_q8_embd, b_logits, b_xn, false, /*allow_fast=*/use_fast_lm_head());
     if (cfg.logit_scale != 1.0f) {
@@ -4586,7 +4618,7 @@ struct DenseTransformerEngine {
     auto is_mut = [&](hrx_hal_buffer_t* b) { return mut_bufs.find(b) != mut_bufs.end(); };
     auto get_ws = [&](const DispatchItem& it) -> std::vector<hrx_hal_buffer_t*> {
       const std::string& sym = kernel_sym[it.kernel];
-      if (sym == "dt_rmsnorm_q8_1") return {it.bufs[2], it.bufs[3]};
+      if (sym == "dt_rmsnorm_q8_1" || sym == "dn_rmsnorm_q8_1" || sym == "dn_rmsnorm_q8_1_tail") return {it.bufs[2], it.bufs[3]};
       if (sym == "dt_rmsnorm_inplace_f32") return {it.bufs[0]};
       if (sym == "dt_rmsnorm_unit_f32") return {it.bufs[1]};
       if (sym == "dt_add_bias_f32") return {it.bufs[0]};
@@ -4608,7 +4640,8 @@ struct DenseTransformerEngine {
       if (sym == "dt_residual_add_f32" || sym == "dt_residual_scaled_add_f32" || sym == "dt_residual_rmsnorm_add_f32") return {it.bufs[0]};
       if (sym == "dt_fused_postnorm_res_prenorm_q8_1" || sym == "dn_fused_postnorm_res_prenorm_q8_1") return {it.bufs[0], it.bufs[4]};
       if (sym == "dt_res_rn_scale_f32") return {it.bufs[0]};
-      if (sym == "dt_res_scaled_prenorm_q8_1" || sym == "dt_postnorm_res_q8_1") return {it.bufs[0], it.bufs[3]};
+      if (sym == "dt_res_scaled_prenorm_q8_1" || sym == "dn_res_scaled_prenorm_q8_1" ||
+          sym == "dn_res_scaled_prenorm_q8_1_tail" || sym == "dt_postnorm_res_q8_1") return {it.bufs[0], it.bufs[3]};
       if (sym == "dt_ple_gate_act_q8_1") return {it.bufs[3]};
       if (sym == "dt_geglu_q8_1" || sym == "dt_swiglu_q8_1") return {it.bufs[0], it.bufs[2]};
       if (sym == "dm_router_topk_f32") return {it.bufs[2], it.bufs[3]};
@@ -4707,25 +4740,30 @@ struct DenseTransformerEngine {
       full_cmd = compile_decode_minbar(full_items, full_descs, "FULL-DENSE", log_fp);
       if (env_flag("STRATA_HRX_PROFILE_DT", false) && !full_descs.empty()) {
         std::unordered_map<std::string, std::pair<int, double>> stats;
+        std::vector<hrx_hal_dispatch_desc_t> rep17(17);
         for (size_t i = 0; i < full_descs.size(); ++i) {
-          double rec = 0.0, ex = 0.0;
+          double rec = 0.0, ex1 = 0.0, ex17 = 0.0;
           char perr[256] = {};
           hrx_hal_dispatch_desc_t d = full_descs[i];
           d.barrier_after = 1;
-          (void)hrx_hal_run_command_buffer(rt, &d, 1, 1, &rec, &ex, perr, sizeof(perr));
-          (void)hrx_hal_run_command_buffer(rt, &d, 1, 1, &rec, &ex, perr, sizeof(perr));
+          for (int k = 0; k < 17; ++k) rep17[k] = d;
+          (void)hrx_hal_run_command_buffer(rt, &d, 1, 1, &rec, &ex1, perr, sizeof(perr));
+          (void)hrx_hal_run_command_buffer(rt, &d, 1, 1, &rec, &ex1, perr, sizeof(perr));
+          (void)hrx_hal_run_command_buffer(rt, rep17.data(), 17, 1, &rec, &ex17, perr, sizeof(perr));
+          double net_us = (ex17 - ex1) / 16.0;
+          if (net_us < 0.0) net_us = 0.0;
           auto& st = stats[kernel_sym[full_items[i].kernel]];
           st.first += 1;
-          st.second += ex;
+          st.second += net_us;
         }
         std::vector<std::pair<std::string, std::pair<int, double>>> rows(stats.begin(), stats.end());
         std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
         double tot_us = 0.0;
         for (const auto& r : rows) tot_us += r.second.second;
-        std::fprintf(stderr, "[PROF-DT] total(serialized)=%.2f ms across %zu dispatches:\n", tot_us / 1000.0, full_descs.size());
-        for (size_t i = 0; i < std::min<size_t>(12, rows.size()); ++i) {
+        std::fprintf(stderr, "[PROF-DT] net_gpu=%.2f ms across %zu dispatches (17-1)/16:\n", tot_us / 1000.0, full_descs.size());
+        for (size_t i = 0; i < std::min<size_t>(16, rows.size()); ++i) {
           const auto& r = rows[i];
-          std::fprintf(stderr, "  %-36s x%3d : %7.2f ms (%6.1f us/op, %4.1f%%)\n",
+          std::fprintf(stderr, "  %-36s x%3d : %7.3f ms (%6.2f us/op, %4.1f%%)\n",
                        r.first.c_str(), r.second.first, r.second.second / 1000.0,
                        r.second.second / r.second.first, tot_us > 0 ? 100.0 * r.second.second / tot_us : 0.0);
         }
@@ -5682,6 +5720,24 @@ struct DenseTransformerEngine {
       return get_kernel(mod, nc, "dn_fused_postnorm_res_prenorm_q8_1");
     }
     return get_kernel("dense_transformer_ops.loom", dc, "dt_fused_postnorm_res_prenorm_q8_1");
+  }
+  hrx_hal_kernel_t* fast_res_prenorm_kernel(const std::string& pe_cfg) {
+    if ((hrx_hal_runtime_is_gfx12(rt) != 0) && env_flag("STRATA_HRX_FAST_NORM", true) &&
+        cfg.n_embd >= 256 && cfg.n_embd <= 8192 && (cfg.n_embd % 32) == 0) {
+      std::string nc = "config.def @dn.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @dn.wg = 256 : index\n";
+      const char* sym = ((cfg.n_embd % 256) == 0) ? "dn_res_scaled_prenorm_q8_1" : "dn_res_scaled_prenorm_q8_1_tail";
+      return get_kernel("dense_decode_norm_gfx12.loom", nc, sym);
+    }
+    return get_kernel("dense_perf_ext.loom", pe_cfg, "dt_res_scaled_prenorm_q8_1");
+  }
+  hrx_hal_kernel_t* fast_rmsnorm_q8_kernel(const std::string& dc) {
+    if ((hrx_hal_runtime_is_gfx12(rt) != 0) && env_flag("STRATA_HRX_FAST_NORM", true) &&
+        cfg.n_embd >= 256 && cfg.n_embd <= 8192 && (cfg.n_embd % 32) == 0) {
+      std::string nc = "config.def @dn.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @dn.wg = 256 : index\n";
+      const char* sym = ((cfg.n_embd % 256) == 0) ? "dn_rmsnorm_q8_1" : "dn_rmsnorm_q8_1_tail";
+      return get_kernel("dense_decode_norm_gfx12.loom", nc, sym);
+    }
+    return get_kernel("dense_transformer_ops.loom", dc, "dt_rmsnorm_q8_1");
   }
   // STRATA_HRX_FAST_ATTN: 0 = generic split attention, 1 = dense_decode_attn_gfx12.loom wherever it applies, unset = only with
   // the KV cache in VRAM (with it in system memory PCIe is the limit and nothing is gained). Same bits either way.
