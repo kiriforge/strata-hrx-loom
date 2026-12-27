@@ -2322,7 +2322,8 @@ struct Engine {
                                 weights.at(pfx + "attn_q_norm.weight"),
                                 weights.at(pfx + "attn_k_norm.weight"),
                                 b_cos_sin, b_pos, b_q_rot, b_qsa_kcache[l], b_qsa_vcache[l]});
-        if (use_fuse_v2) {
+        auto is_q_t = [](uint32_t t) { return t != GGML_F32 && t != GGML_F16 && t != GGML_BF16; };
+        if (use_fuse_v2 && is_q_t(wmeta.at(pfx + "attn_output.weight").type)) {
           auto* k_qsa_attn_q8 = get_kernel("qwen4_layer_ops_fast.loom", "", std::string("qsa_decode_attn_gate_q8_1") + qsa_kv_suf_f32());
           push(list, k_qsa_attn_q8, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y, b_q8_4096});
           emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, true);
@@ -2339,7 +2340,8 @@ struct Engine {
         auto* k_gdn_d = get_kernel("qwen4_layer_ops_fast.loom", "", use_fuse_v2 ? "gdn_delta_tile8_reg_f32" : "gdn_delta_tile4_f32");
         push(list, k_gdn_d, {b_gdn_state[l], b_qkv_conv, b_ba,
                              weights.at(pfx + "ssm_dt.bias"), weights.at(pfx + "ssm_a"), b_gdn_y});
-        if (use_fuse_v2) {
+        auto is_q_t = [](uint32_t t) { return t != GGML_F32 && t != GGML_F16 && t != GGML_BF16; };
+        if (use_fuse_v2 && is_q_t(wmeta.at(pfx + "ssm_out.weight").type)) {
           auto* k_gdn_on_q8 = get_kernel("qwen4_layer_ops_fast.loom", "", "gdn_out_norm_gate_q8_1_f32");
           push(list, k_gdn_on_q8, {b_qkv_gate, weights.at(pfx + "ssm_norm.weight"), b_gdn_y, b_q8_4096});
           emit_dense_gemv(list, pfx + "ssm_out.weight", b_gdn_y, b_block_out, b_q8_4096, true);
@@ -2393,7 +2395,11 @@ struct Engine {
         emit_dense_gemv(list, pfx + "ffn_up_shexp.weight", b_mixed, b_moe_out, b_q8_mixed, true);
         push(list, get_kernel("qwen4_layer_ops_fast.loom", "", "swiglu_f32_512"), {b_ple_val, b_moe_out, b_sh_inter});
       }
-      auto* k_router = get_kernel("qwen4_layer_ops.loom", "", "router_topk8_shexp_f32");
+      const bool use_router_warp = use_fuse_v2 && hrx_hal_runtime_is_gfx12(rt) != 0 &&
+                                   (!std::getenv("STRATA_HRX_ROUTER_WARP") || std::string(std::getenv("STRATA_HRX_ROUTER_WARP")) != "0");
+      auto* k_router = use_router_warp
+                           ? get_kernel("qwen4_layer_ops_fast.loom", "", "router_topk8_shexp_warp_f32")
+                           : get_kernel("qwen4_layer_ops.loom", "", "router_topk8_shexp_f32");
       push(list, k_router, {b_router_logits, weights.at(pfx + "ffn_gate_inp_shexp.weight"),
                             b_mixed, b_topk_ids, b_topk_w, b_shexp_gate});
       if (!use_fuse_v2 && shexp_q8) push(list, k_qsh, {b_sh_inter, b_q8_sh});

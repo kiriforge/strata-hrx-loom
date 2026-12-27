@@ -118,6 +118,10 @@ kernel.def target(@rdna4_w32) @dt_gqa_attn_f16kv_split() {
   %s_hi = index.assume %s_hi_x [ge(%s_hi_x, 0), le(%s_hi_x, %max_seq)] : index
   %t_w0 = index.add %s_lo, %wid : index
   %cstep = index.constant 16 : index
+  %q0 = view.load %qv[%h, %d0] : view<[%nh]x[%hd]xf32> -> f32
+  %q1 = view.load %qv[%h, %d1] : view<[%nh]x[%hd]xf32> -> f32
+  %q2 = view.load %qv[%h, %d2] : view<[%nh]x[%hd]xf32> -> f32
+  %q3 = view.load %qv[%h, %d3] : view<[%nh]x[%hd]xf32> -> f32
   %m_fin, %l_fin, %a0, %a1, %a2, %a3 = scf.for %t = [%t_w0 to %s_hi step %cstep](%m = %neg_inf : f32, %l = %zero : f32, %c_0 = %zero : f32, %c_1 = %zero : f32, %c_2 = %zero : f32, %c_3 = %zero : f32) -> (f32, f32, f32, f32, f32, f32) {
     %sl0 = index.rem %t, %kv_cap : index
     %s0 = index.assume %sl0 [ge(%sl0, 0), lt(%sl0, %max_seq)] : index
@@ -148,10 +152,6 @@ kernel.def target(@rdna4_w32) @dt_gqa_attn_f16kv_split() {
     %sn3 = scf.select %wr3, %sm3, %sr3 : index
     %sq3 = scf.select %ok3, %sn3, %sl0 : index
     %s3 = index.assume %sq3 [ge(%sq3, 0), lt(%sq3, %max_seq)] : index
-    %q0 = view.load %qv[%h, %d0] : view<[%nh]x[%hd]xf32> -> f32
-    %q1 = view.load %qv[%h, %d1] : view<[%nh]x[%hd]xf32> -> f32
-    %q2 = view.load %qv[%h, %d2] : view<[%nh]x[%hd]xf32> -> f32
-    %q3 = view.load %qv[%h, %d3] : view<[%nh]x[%hd]xf32> -> f32
     %kh0_0 = view.load %kcv[%s0, %kh, %d0] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
     %kh0_1 = view.load %kcv[%s0, %kh, %d1] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
     %kh0_2 = view.load %kcv[%s0, %kh, %d2] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16

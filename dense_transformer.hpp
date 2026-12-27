@@ -4773,10 +4773,13 @@ struct DenseTransformerEngine {
 
   // STRATA_HRX_READ_AHEAD: KiB of the next large weight tensor to pull into L2 behind each small kernel of the decode graph
   // (default 1024, 0 = off; gfx12 with every weight in VRAM only).
+  // Gemma-4 PLE models run 139 extra ra_touch dispatches on tiny tensors where RA=0 beats RA=1024 (289.4 vs 285.2 t/s).
   int read_ahead_kib() const {
     if (hrx_hal_runtime_is_gfx12(rt) == 0 || n_layers_gtt > 0 || n_layers_staging > 0) return 0;
     const char* e = std::getenv("STRATA_HRX_READ_AHEAD");
-    return e && *e ? std::clamp(std::atoi(e), 0, 8192) : 1024;
+    if (e && *e) return std::clamp(std::atoi(e), 0, 8192);
+    if (has_ple) return 0;
+    return 1024;
   }
 
   // Index of the weight kernel behind the small kernel at |i| whose start a read-ahead can cover: the

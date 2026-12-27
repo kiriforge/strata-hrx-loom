@@ -644,7 +644,6 @@ kernel.def @gdn_out_norm_gate_q8_1_f32() {
   %zj = view.load %qgv[%z_h, %j] : view<[%h_qg]x[%s]xf32> -> f32
   %sz = func.call @sigmoid_f32(%zj) : (f32) -> (f32)
   %yj = scalar.mulf %ong, %sz : f32
-  view.store %yj, %yv[%h, %j] : f32, view<[%hv]x[%s]xf32>
   %nb_per_h = index.div %s, %c32 : index
   %qb0 = index.mul %h, %nb_per_h : index
   %blk_in_h = index.div %j, %c32 : index
@@ -1186,7 +1185,6 @@ kernel.def @qsa_decode_attn_gate_q8_1_f32() {
   %kcv = buffer.view %kc_na[%base] : buffer -> view<[%max_seq]x[%hkv]x[%hd]xf32>
   %vcv = buffer.view %vc_na[%base] : buffer -> view<[%max_seq]x[%hkv]x[%hd]xf32>
   %pbv = buffer.view %pb_na[%base] : buffer -> view<1xi32>
-  %yv = buffer.view %y_na[%base] : buffer -> view<[%hq]x[%hd]xf32>
   %pos_i = view.load %pbv[%c0] : view<1xi32> -> i32
   %pos_raw = index.cast %pos_i : i32 to index
   %pos = index.assume %pos_raw [ge(%pos_raw, 0), lt(%pos_raw, %max_seq)] : index
@@ -1215,7 +1213,6 @@ kernel.def @qsa_decode_attn_gate_q8_1_f32() {
   %gate = view.load %qfv[%h, %gd_idx] : view<[%hq]x[%hd2]xf32> -> f32
   %sg = func.call @sigmoid_f32(%gate) : (f32) -> (f32)
   %out = scalar.mulf %o, %sg : f32
-  view.store %out, %yv[%h, %d] : f32, view<[%hq]x[%hd]xf32>
   %nb_per_h = index.div %hd, %c32 : index
   %qb0 = index.mul %h, %nb_per_h : index
   %blk_in_h = index.div %d, %c32 : index
@@ -1619,7 +1616,6 @@ kernel.def @qsa_decode_attn_gate_q8_1_f16kv() {
   %kcv = buffer.view %kc_na[%base] : buffer -> view<[%max_seq]x[%hkv]x[%hd]xf16>
   %vcv = buffer.view %vc_na[%base] : buffer -> view<[%max_seq]x[%hkv]x[%hd]xf16>
   %pbv = buffer.view %pb_na[%base] : buffer -> view<1xi32>
-  %yv = buffer.view %y_na[%base] : buffer -> view<[%hq]x[%hd]xf32>
   %pos_i = view.load %pbv[%c0] : view<1xi32> -> i32
   %pos_raw = index.cast %pos_i : i32 to index
   %pos = index.assume %pos_raw [ge(%pos_raw, 0), lt(%pos_raw, %max_seq)] : index
@@ -1650,7 +1646,6 @@ kernel.def @qsa_decode_attn_gate_q8_1_f16kv() {
   %gate = view.load %qfv[%h, %gd_idx] : view<[%hq]x[%hd2]xf32> -> f32
   %sg = func.call @sigmoid_f32(%gate) : (f32) -> (f32)
   %out = scalar.mulf %o, %sg : f32
-  view.store %out, %yv[%h, %d] : f32, view<[%hq]x[%hd]xf32>
   %nb_per_h = index.div %hd, %c32 : index
   %qb0 = index.mul %h, %nb_per_h : index
   %blk_in_h = index.div %d, %c32 : index
@@ -1693,7 +1688,6 @@ kernel.def @qsa_decode_attn_gate_q8_1_q8kv() {
   %qrv = buffer.view %qr_na[%base] : buffer -> view<[%hq]x[%hd]xf32>
   %qfv = buffer.view %qf_na[%base] : buffer -> view<[%hq]x[%hd2]xf32>
   %pbv = buffer.view %pb_na[%base] : buffer -> view<1xi32>
-  %yv = buffer.view %y_na[%base] : buffer -> view<[%hq]x[%hd]xf32>
   %pos_i = view.load %pbv[%c0] : view<1xi32> -> i32
   %pos_raw = index.cast %pos_i : i32 to index
   %pos = index.assume %pos_raw [ge(%pos_raw, 0), lt(%pos_raw, %max_seq)] : index
@@ -1722,7 +1716,6 @@ kernel.def @qsa_decode_attn_gate_q8_1_q8kv() {
   %gate = view.load %qfv[%h, %gd_idx] : view<[%hq]x[%hd2]xf32> -> f32
   %sg = func.call @sigmoid_f32(%gate) : (f32) -> (f32)
   %out = scalar.mulf %o, %sg : f32
-  view.store %out, %yv[%h, %d] : f32, view<[%hq]x[%hd]xf32>
   %nb_per_h = index.div %hd, %c32 : index
   %qb0 = index.mul %h, %nb_per_h : index
   %blk_in_h = index.div %d, %c32 : index
