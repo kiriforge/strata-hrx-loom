@@ -4177,6 +4177,9 @@ struct DenseTransformerEngine {
       }
       push(list, get_kernel("prefill_moe_grouped_gfx12.loom", pcfg, "dm_moe_combine_f32"),
            {pf_moe_down_tmp, moe_wts, proj_out, meta_buf});
+    } else if (use_fast_moe && lw.bd_exps && td.type == 39 && env_flag("STRATA_HRX_FUSE_MOE_DOWN_BIAS", true)) {
+      push(list, get_kernel("dense_moe_fast_gfx12.loom", cfg_dn, "dm_moe_down_combine_mxfp4_bias"),
+           {wd, moe_q8, moe_ids, moe_wts, lw.bd_exps, proj_out, meta_buf});
     } else if (auto* gd = fast_iq4xs(td.type) ? nullptr : ensure_moe_grid(td.type)) {
       push(list, get_kernel(moe_mod(td.type), cfg_dn, sd),
            {wd, gd, moe_q8, moe_ids, moe_wts, proj_out, meta_buf});
@@ -4184,7 +4187,8 @@ struct DenseTransformerEngine {
       push(list, get_kernel(moe_mod(td.type), cfg_dn, sd),
            {wd, is_quant_type(td.type) ? moe_q8 : moe_inter, moe_ids, moe_wts, proj_out, meta_buf});
     }
-    if (lw.bd_exps) {
+    if (lw.bd_exps && !(use_fast_moe && td.type == 39 && env_flag("STRATA_HRX_FUSE_MOE_DOWN_BIAS", true) &&
+                        !(use_pf_grouped_wmma || (use_pf_grouped && pmd)))) {
       push(list, get_kernel("dense_moe_ops.loom", cfg_dn, "dm_moe_add_down_bias_f32"),
            {proj_out, lw.bd_exps, moe_ids, moe_wts, meta_buf});
     }
@@ -4214,6 +4218,13 @@ struct DenseTransformerEngine {
     std::string pfx = "blk." + std::to_string(l) + ".";
     return is_quant_type(tmeta.at(pfx + "ffn_gate.weight").type) &&
            is_quant_type(tmeta.at(pfx + "ffn_up.weight").type);
+  }
+
+  bool can_fuse_res_prenorm_f32_decode_attn(uint32_t l) const {
+    return layers[l].is_moe && !layers[l].post_attn_norm && layers[l].ffn_norm &&
+           (hrx_hal_runtime_is_gfx12(rt) != 0) && env_flag("STRATA_HRX_FAST_NORM", true) &&
+           env_flag("STRATA_HRX_MOE_NORM_FUSE", true) &&
+           cfg.n_embd >= 256 && cfg.n_embd <= 8192 && (cfg.n_embd % 32) == 0;
   }
 
   bool can_fuse_res_prenorm_decode_ffn(uint32_t l) const {
@@ -4332,21 +4343,24 @@ struct DenseTransformerEngine {
         push(list, k_q_embd, {b_x, b_q8_embd});
       }
     }
-    // 2. Q / K / V (/ optional attn_gate) projections (+ optional QKV biases for Qwen2/Qwen2.5)
+    // 2. Q / K / V (/ optional attn_gate) projections (+ optional QKV biases for Qwen2/Qwen2.5/gpt-oss)
+    const bool fuse_qkv_bias = (lw.bq && lw.bk && lw.bv && !lw.k_eq_v && lw.kv_donor < 0 &&
+                                !lw.qk_norm_whole && l_kvt == KV_F16 &&
+                                env_flag("STRATA_HRX_FUSE_QKV_BIAS", true));
     emit_gemv_q8(list, tmeta.at(pfx + "attn_q.weight"), wq, b_q8_embd, b_q, x_attn_f32, (wq == lw.wq) && ((lw.rp_mask & (1u << 0)) != 0));
-    if (lw.bq) {
+    if (lw.bq && !fuse_qkv_bias) {
       std::string bc = "config.def @dt.bias_len = " + std::to_string(l_qdim) + " : index\n";
       push(list, get_kernel("dense_transformer_ops.loom", bc, "dt_add_bias_f32"), {b_q, lw.bq});
     }
     if (lw.kv_donor < 0) {
       emit_gemv_q8(list, tmeta.at(pfx + "attn_k.weight"), wk, b_q8_embd, b_k, x_attn_f32, (wk == lw.wk) && ((lw.rp_mask & (1u << 1)) != 0));
-      if (lw.bk) {
+      if (lw.bk && !fuse_qkv_bias) {
         std::string bc = "config.def @dt.bias_len = " + std::to_string(l_kvdim) + " : index\n";
         push(list, get_kernel("dense_transformer_ops.loom", bc, "dt_add_bias_f32"), {b_k, lw.bk});
       }
       if (!lw.k_eq_v) {
         emit_gemv_q8(list, tmeta.at(pfx + "attn_v.weight"), wv, b_q8_embd, b_v, x_attn_f32, (wv == lw.wv) && ((lw.rp_mask & (1u << 2)) != 0));
-        if (lw.bv) {
+        if (lw.bv && !fuse_qkv_bias) {
           std::string bc = "config.def @dt.bias_len = " + std::to_string(l_kvdim) + " : index\n";
           push(list, get_kernel("dense_transformer_ops.loom", bc, "dt_add_bias_f32"), {b_v, lw.bv});
         }
@@ -4376,8 +4390,14 @@ struct DenseTransformerEngine {
     hrx_hal_buffer_t* cs_buf = cfg.layer_is_global((int)l) ? b_cos_sin_global : b_cos_sin_swa;
     hrx_hal_buffer_t* kc_wr = (lw.kv_donor >= 0) ? b_kv_discard : lw.kcache;
     hrx_hal_buffer_t* vc_wr = (lw.kv_donor >= 0) ? b_kv_discard : lw.vcache;
-    push(list, k_qknorm_rope, {b_q, b_k, b_v, qn, kn, cs_buf, kc_wr, vc_wr, b_pos,
-                               layer_qk_flags5[l]});
+    if (fuse_qkv_bias) {
+      push(list, get_kernel("dense_transformer_ops.loom", dc, "dt_qknorm_rope_kv_write_f16_bias"),
+           {b_q, b_k, b_v, qn, kn, cs_buf, kc_wr, vc_wr, b_pos,
+            layer_qk_flags5[l], lw.bq, lw.bk, lw.bv});
+    } else {
+      push(list, k_qknorm_rope, {b_q, b_k, b_v, qn, kn, cs_buf, kc_wr, vc_wr, b_pos,
+                                 layer_qk_flags5[l]});
+    }
     if (wgate) {
       emit_gemv_q8(list, tmeta.at(pfx + "attn_gate.weight"), wgate, b_q8_embd, b_attn_gate, x_attn_f32, (wgate == lw.wgate) && ((lw.rp_mask & (1u << 4)) != 0));
     }
@@ -4404,7 +4424,18 @@ struct DenseTransformerEngine {
       }
       gqa_fused_q8 = true;
     } else if (lw.attn_sinks) {
-      emit_gqa_sinks_decode(list, l, b_q, lw.kcache, lw.vcache, b_attn_out, lw.attn_sinks, b_pos, layer_attn_params4[l]);
+      if ((hrx_hal_runtime_is_gfx12(rt) != 0) && (layer_kv_type(l) == KV_F16) && (l_hd == 64) &&
+          !wgate && is_quant_type(tmeta.at(pfx + "attn_output.weight").type) &&
+          env_flag("STRATA_HRX_FUSED_SINKS_Q8", true)) {
+        std::string ac = "config.def @dt.n_head = " + std::to_string(cfg.n_head) + " : index\nconfig.def @dt.n_kv = " + std::to_string(l_nkv) +
+                         " : index\nconfig.def @dt.head_dim = " + std::to_string(l_hd) + " : index\nconfig.def @dt.max_seq = " + std::to_string(cfg.max_seq) +
+                         " : index\nconfig.def @dt.kv_split = 1 : index\n";
+        push(list, get_kernel("dense_decode_attn_hd64_gfx12.loom", ac, "dm_gqa_decode_sinks_f16kv_q8_1_hd64"),
+             {b_q, lw.kcache, lw.vcache, b_q8_qdim, lw.attn_sinks, b_pos, layer_attn_params4[l]});
+        gqa_fused_q8 = true;
+      } else {
+        emit_gqa_sinks_decode(list, l, b_q, lw.kcache, lw.vcache, b_attn_out, lw.attn_sinks, b_pos, layer_attn_params4[l]);
+      }
     } else if (dec_kv_split > 1 && b_kv_part && (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0 || layer_kv_type(l) == KV_Q4_0 || layer_kv_type(l) == KV_FP8)) {
       std::string dcs = dc + "config.def @dt.kv_split = " + std::to_string(dec_kv_split) + " : index\n";
       const char* sp_mod = (layer_kv_type(l) == KV_FP8) ? "dense_kv_fp8.loom" : "dense_transformer_ops.loom";
@@ -4456,7 +4487,11 @@ struct DenseTransformerEngine {
       }
     }
     emit_gemv_q8(list, tmeta.at(pfx + "attn_output.weight"), wo, b_q8_qdim, b_proj_out, b_attn_out, (wo == lw.wo) && ((lw.rp_mask & (1u << 3)) != 0));
-    if (lw.bo) {
+    const bool fuse_bo_res_prenorm = lw.bo &&
+                                     !can_fuse_post_pre_decode_attn(l) &&
+                                     !can_fuse_res_prenorm_decode_attn(l) &&
+                                     can_fuse_res_prenorm_f32_decode_attn(l);
+    if (lw.bo && !fuse_bo_res_prenorm) {
       std::string bc = "config.def @dt.bias_len = " + std::to_string(cfg.n_embd) + " : index\n";
       push(list, get_kernel("dense_transformer_ops.loom", bc, "dt_add_bias_f32"), {b_proj_out, lw.bo});
     }
@@ -4467,6 +4502,16 @@ struct DenseTransformerEngine {
     } else if (can_fuse_res_prenorm_decode_attn(l)) {
       push(list, fast_res_prenorm_kernel(pe_embd_cfg),
            {b_x, b_proj_out, lw.ffn_norm, b_q8_embd, b_params_res_scale});
+    } else if (can_fuse_res_prenorm_f32_decode_attn(l)) {
+      std::string nc = "config.def @dn.dim = " + std::to_string(cfg.n_embd) + " : index\nconfig.def @dn.wg = 256 : index\n";
+      if (fuse_bo_res_prenorm) {
+        push(list, get_kernel("dense_decode_norm_gfx12.loom", nc, "dn_res_scaled_prenorm_f32_q8_1_tail_bias"),
+             {b_x, b_proj_out, lw.bo, lw.ffn_norm, b_xn, b_q8_embd, b_params_res_scale});
+      } else {
+        const char* sym = ((cfg.n_embd % 256) == 0) ? "dn_res_scaled_prenorm_f32_q8_1" : "dn_res_scaled_prenorm_f32_q8_1_tail";
+        push(list, get_kernel("dense_decode_norm_gfx12.loom", nc, sym),
+             {b_x, b_proj_out, lw.ffn_norm, b_xn, b_q8_embd, b_params_res_scale});
+      }
     } else if (can_fuse_post_q8_decode_attn(l)) {
       push(list, get_kernel("dense_perf_ext.loom", pe_embd_cfg, "dt_postnorm_res_q8_1"),
            {b_x, b_proj_out, lw.post_attn_norm, b_q8_embd, b_params_post_norm});
@@ -4614,7 +4659,7 @@ struct DenseTransformerEngine {
     }
     if (has_layer_ple) {
       if (ple_res_rn_fused) {
-        int ple_wg = 128;
+        int ple_wg = 256;
         if (const char* ew = std::getenv("STRATA_HRX_PLE_WG")) {
           int v = std::atoi(ew);
           if (v == 64 || v == 128 || v == 256) ple_wg = v;
@@ -4939,7 +4984,8 @@ struct DenseTransformerEngine {
       if (sym == "dt_rmsnorm_unit_f32") return {it.bufs[1]};
       if (sym == "dt_add_bias_f32") return {it.bufs[0]};
       if (sym == "dt_qknorm_rope_kv_write_f32" || sym == "dt_qknorm_rope_kv_write_f32_ring" ||
-          sym == "dt_qknorm_rope_kv_write_f16" || sym == "dt_qknorm_rope_kv_write_q8_0" ||
+          sym == "dt_qknorm_rope_kv_write_f16" || sym == "dt_qknorm_rope_kv_write_f16_bias" ||
+          sym == "dt_qknorm_rope_kv_write_q8_0" ||
           sym == "dt_qknorm_rope_kv_write_q4_0" || sym == "fp8kv_qknorm_rope_write")
         return {it.bufs[0], it.bufs[1], it.bufs[6], it.bufs[7]};
       if (sym == "dt_gqa_decode_attn_f32" || sym == "dt_gqa_attn_f32kv_ring" ||
@@ -4963,6 +5009,10 @@ struct DenseTransformerEngine {
       if (sym == "dn_res_rn_scale_prenorm_q8_1_src") return {it.bufs[1], it.bufs[6]};
       if (sym == "dt_res_scaled_prenorm_q8_1" || sym == "dn_res_scaled_prenorm_q8_1" ||
           sym == "dn_res_scaled_prenorm_q8_1_tail" || sym == "dt_postnorm_res_q8_1") return {it.bufs[0], it.bufs[3]};
+      if (sym == "dn_res_scaled_prenorm_f32_q8_1" || sym == "dn_res_scaled_prenorm_f32_q8_1_tail")
+        return {it.bufs[0], it.bufs[3], it.bufs[4]};
+      if (sym == "dn_res_scaled_prenorm_f32_q8_1_tail_bias")
+        return {it.bufs[0], it.bufs[4], it.bufs[5]};
       if (sym == "dt_ple_gate_act_q8_1") return {it.bufs[3]};
       if (sym == "dt_ple_inp_gate_act_f32") return {it.bufs[4]};
       if (sym == "dt_ple_res_rn_inp_gate_act_f32") return {it.bufs[7], it.bufs[8]};

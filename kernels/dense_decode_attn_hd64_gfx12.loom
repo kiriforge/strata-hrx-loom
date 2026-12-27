@@ -457,3 +457,175 @@ kernel.def target(@rdna4_w32) @fp8kv_gqa_attn_split_hd64() {
   }
   kernel.return
 }
+
+// Barrier-free, LDS-free Wave32 fused GQA Attention with Sinks + direct Q8_1 output for head_dim == 64 (e.g. gpt-oss-20b).
+// Eliminates per-token LDS barriers in dm_gqa_decode_sinks_f16kv and removes quantize_f32_to_q8_1.
+kernel.def target(@rdna4_w32) @dm_gqa_decode_sinks_f16kv_q8_1_hd64() {
+  %u = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %nh = config.get @dt.n_head : index
+  kernel.launch.config workgroups(%nh, %u, %u) workgroup_size(%c32, %u, %u) : index
+} launch(%q_buf: buffer, %kc_buf: buffer, %vc_buf: buffer, %q8_out: buffer, %sinks_buf: buffer, %pos_buf: buffer, %pa_buf: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c32 = index.constant 32 : index
+  %c0_i = scalar.constant 0 : i32
+  %blk_b = index.constant 36 : offset
+  %qs_off = index.constant 4 : offset
+  %zf = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %c127 = scalar.constant 127.0 : f32
+  %c_neg127 = scalar.constant -127.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %neg_half = scalar.constant -0.5 : f32
+
+  %nh = config.get @dt.n_head : index
+  %nkv = config.get @dt.n_kv : index
+  %hd = config.get @dt.head_dim : index
+  %max_seq = config.get @dt.max_seq : index
+  %gqa = index.div %nh, %nkv : index
+
+  %h_raw = kernel.workgroup.id<x> : index
+  %h = index.assume %h_raw [ge(%h_raw, 0), lt(%h_raw, %nh)] : index
+  %lane_raw = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_raw [ge(%lane_raw, 0), lt(%lane_raw, 32)] : index
+  %kh_raw = index.div %h, %gqa : index
+  %kh = index.assume %kh_raw [ge(%kh_raw, 0), lt(%kh_raw, %nkv)] : index
+  %d1_raw = index.add %lane, %c32 : index
+  %d1 = index.assume %d1_raw [ge(%d1_raw, 32), lt(%d1_raw, 64)] : index
+
+  %q_na, %kc_na, %vc_na, %q8_na, %sk_na, %pb_na, %pa_na = buffer.assume.noalias %q_buf, %kc_buf, %vc_buf, %q8_out, %sinks_buf, %pos_buf, %pa_buf : buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %qv = buffer.view %q_na[%base] : buffer -> view<[%nh]x[%hd]xf32>
+  %kcv = buffer.view %kc_na[%base] : buffer -> view<[%max_seq]x[%nkv]x[%hd]xf16>
+  %vcv = buffer.view %vc_na[%base] : buffer -> view<[%max_seq]x[%nkv]x[%hd]xf16>
+  %skv = buffer.view %sk_na[%base] : buffer -> view<[%nh]xf32>
+  %pbv = buffer.view %pb_na[%base] : buffer -> view<1xi32>
+  %paf = buffer.view %pa_na[%base] : buffer -> view<4xf32>
+  %pai = buffer.view %pa_na[%base] : buffer -> view<4xi32>
+
+  %scale = view.load %paf[%c0] : view<4xf32> -> f32
+  %swa_i = view.load %pai[%c2] : view<4xi32> -> i32
+  %kcap_i = view.load %pai[%c3] : view<4xi32> -> i32
+  %pos_i = view.load %pbv[%c0] : view<1xi32> -> i32
+  %pos_raw = index.cast %pos_i : i32 to index
+  %pos = index.assume %pos_raw [ge(%pos_raw, 0), lt(%pos_raw, %max_seq)] : index
+  %pos1 = index.add %pos, %c1 : index
+
+  %use_swa = scalar.cmpi sgt, %swa_i, %c0_i : i32
+  %swa_idx = index.cast %swa_i : i32 to index
+  %swa_active = index.cmp ugt, %pos1, %swa_idx : index
+  %swa_on = scalar.andi %use_swa, %swa_active : i1
+  %p_sub = index.sub %pos1, %swa_idx : index
+  %p_start_raw = scf.select %swa_on, %p_sub, %c0 : index
+  %p_start = index.assume %p_start_raw [ge(%p_start_raw, 0), lt(%p_start_raw, %max_seq)] : index
+
+  %cap_pos = scalar.cmpi sgt, %kcap_i, %c0_i : i32
+  %cap_cast = index.cast %kcap_i : i32 to index
+  %kv_cap_r = scf.select %cap_pos, %cap_cast, %max_seq : index
+  %kv_cap = index.assume %kv_cap_r [ge(%kv_cap_r, 1), le(%kv_cap_r, %max_seq)] : index
+
+  %q0 = view.load %qv[%h, %lane] : view<[%nh]x[%hd]xf32> -> f32
+  %q1 = view.load %qv[%h, %d1] : view<[%nh]x[%hd]xf32> -> f32
+  %sink_val = view.load %skv[%h] : view<[%nh]xf32> -> f32
+
+  %m_fin, %l_fin, %a0_fin, %a1_fin = scf.for %p = [%p_start to %pos1 step %c1](
+      %m_cur = %sink_val : f32, %l_cur = %one : f32, %a0 = %zf : f32, %a1 = %zf : f32) -> (f32, f32, f32, f32) {
+    %slot_r = index.rem %p, %kv_cap : index
+    %slot = index.assume %slot_r [ge(%slot_r, 0), lt(%slot_r, %max_seq)] : index
+    %k0h = view.load %kcv[%slot, %kh, %lane] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %k1h = view.load %kcv[%slot, %kh, %d1] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %v0h = view.load %vcv[%slot, %kh, %lane] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %v1h = view.load %vcv[%slot, %kh, %d1] : view<[%max_seq]x[%nkv]x[%hd]xf16> -> f16
+    %k0 = scalar.extf %k0h : f16 to f32
+    %k1 = scalar.extf %k1h : f16 to f32
+    %v0 = scalar.extf %v0h : f16 to f32
+    %v1 = scalar.extf %v1h : f16 to f32
+    %p0 = scalar.mulf %q0, %k0 : f32
+    %p1 = scalar.mulf %q1, %k1 : f32
+    %pdot = scalar.addf<reassoc|contract> %p0, %p1 : f32
+    %dot = kernel.subgroup.reduce<addf> %pdot : f32
+    %score = scalar.mulf %dot, %scale : f32
+    %gt_m = scalar.cmpf ogt, %score, %m_cur : f32
+    %m_new = scf.select %gt_m, %score, %m_cur : f32
+    %dm = scalar.subf %m_cur, %m_new : f32
+    %ds = scalar.subf %score, %m_new : f32
+    %alpha = scalar.expf<afn> %dm : f32
+    %beta = scalar.expf<afn> %ds : f32
+    %l_sc = scalar.mulf %l_cur, %alpha : f32
+    %l_new = scalar.addf %l_sc, %beta : f32
+    %o0s = scalar.mulf %a0, %alpha : f32
+    %b0v = scalar.mulf %beta, %v0 : f32
+    %a0n = scalar.addf<reassoc|contract> %o0s, %b0v : f32
+    %o1s = scalar.mulf %a1, %alpha : f32
+    %b1v = scalar.mulf %beta, %v1 : f32
+    %a1n = scalar.addf<reassoc|contract> %o1s, %b1v : f32
+    scf.yield %m_new, %l_new, %a0n, %a1n : f32, f32, f32, f32
+  }
+
+  %inv_l = scalar.divf %one, %l_fin : f32
+  %o0 = scalar.mulf %a0_fin, %inv_l : f32
+  %o1 = scalar.mulf %a1_fin, %inv_l : f32
+  %is0 = index.cmp eq, %lane, %c0 : index
+
+  // Q8_1 block 0 (elems 0..31)
+  %ao0 = scalar.absf %o0 : f32
+  %am0 = kernel.subgroup.reduce<maxnumf> %ao0 : f32
+  %s0 = kernel.subgroup.reduce<addf> %o0 : f32
+  %dq0 = scalar.divf %am0, %c127 : f32
+  %nz0 = scalar.cmpf ogt, %dq0, %zf : f32
+  %id0r = scalar.divf %c127, %am0 : f32
+  %id0 = scf.select %nz0, %id0r, %zf : f32
+  %sc0 = scalar.mulf %o0, %id0 : f32
+  %c0a = scalar.maxnumf %sc0, %c_neg127 : f32
+  %c0b = scalar.minnumf %c0a, %c127 : f32
+  %n0 = scalar.cmpf olt, %c0b, %zf : f32
+  %bs0 = scf.select %n0, %neg_half, %half : f32
+  %r0 = scalar.addf %c0b, %bs0 : f32
+  %qi0 = scalar.fptosi %r0 : f32 to i32
+  %qb0 = scalar.trunci %qi0 : i32 to i8
+  %qb_idx0 = index.mul %h, %c2 : index
+  %bo0 = index.scale %qb_idx0, %blk_b : index, offset -> offset
+  %qa0 = index.add %bo0, %qs_off : offset
+  %qv0 = buffer.view %q8_na[%qa0] : buffer -> view<32xi8>
+  view.store %qb0, %qv0[%lane] : i8, view<32xi8>
+  scf.if %is0 {
+    %hv0 = buffer.view %q8_na[%bo0] : buffer -> view<2xf16>
+    %df0 = scalar.fptrunc %dq0 : f32 to f16
+    %sf0 = scalar.fptrunc %s0 : f32 to f16
+    %hh0 = vector.from_elements %df0, %sf0 : vector<2xf16>
+    vector.store %hh0, %hv0[%c0] : vector<2xf16>, view<2xf16>
+  }
+
+  // Q8_1 block 1 (elems 32..63)
+  %ao1 = scalar.absf %o1 : f32
+  %am1 = kernel.subgroup.reduce<maxnumf> %ao1 : f32
+  %s1 = kernel.subgroup.reduce<addf> %o1 : f32
+  %dq1 = scalar.divf %am1, %c127 : f32
+  %nz1 = scalar.cmpf ogt, %dq1, %zf : f32
+  %id1r = scalar.divf %c127, %am1 : f32
+  %id1 = scf.select %nz1, %id1r, %zf : f32
+  %sc1 = scalar.mulf %o1, %id1 : f32
+  %c1a = scalar.maxnumf %sc1, %c_neg127 : f32
+  %c1b = scalar.minnumf %c1a, %c127 : f32
+  %n1 = scalar.cmpf olt, %c1b, %zf : f32
+  %bs1 = scf.select %n1, %neg_half, %half : f32
+  %r1 = scalar.addf %c1b, %bs1 : f32
+  %qi1 = scalar.fptosi %r1 : f32 to i32
+  %qb1 = scalar.trunci %qi1 : i32 to i8
+  %qb_idx1 = index.add %qb_idx0, %c1 : index
+  %bo1 = index.scale %qb_idx1, %blk_b : index, offset -> offset
+  %qa1 = index.add %bo1, %qs_off : offset
+  %qv1 = buffer.view %q8_na[%qa1] : buffer -> view<32xi8>
+  view.store %qb1, %qv1[%lane] : i8, view<32xi8>
+  scf.if %is0 {
+    %hv1 = buffer.view %q8_na[%bo1] : buffer -> view<2xf16>
+    %df1 = scalar.fptrunc %dq1 : f32 to f16
+    %sf1 = scalar.fptrunc %s1 : f32 to f16
+    %hh1 = vector.from_elements %df1, %sf1 : vector<2xf16>
+    vector.store %hh1, %hv1[%c0] : vector<2xf16>, view<2xf16>
+  }
+  kernel.return
+}

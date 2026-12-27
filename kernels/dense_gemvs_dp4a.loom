@@ -1358,8 +1358,10 @@ kernel.def @gemv_iq4_xs_dp4a_lds() {
   %bpi2 = index.mul %bpi, %c2 : index
   %rem_b = index.rem %bpr, %bpi2 : index
   %bpr_even = index.sub %bpr, %rem_b : index
+  %depth = index.constant 2 : index
+  %factor = index.constant 2 : index
   %sum = scf.if %valid -> (f32) {
-    %acc0 = scf.for %bi = [%lblk to %bpr_even step %bpi2](%a = %zero : f32) -> (f32) {
+    %acc0 = scf.for %bi = [%lblk to %bpr_even step %bpi2](%a = %zero : f32) -> (f32) pipeline(%depth) unroll(%factor) schedule(linear) {
       %bi_n = index.add %bi, %bpi : index
       %lb0 = index.add %rblk, %bi : index
       %lb1 = index.add %rblk, %bi_n : index
