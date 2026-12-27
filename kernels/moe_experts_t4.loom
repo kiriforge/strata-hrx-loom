@@ -10,7 +10,7 @@ config.def @md.dn_rows = 2048 : index
 config.def @md.dn_bpr = 2 : index
 config.def @md.topk = 8 : index
 config.def @md.wg = 256 : index
-config.def @mq8.wg = 512 : index
+config.def @mq8.wg = 256 : index
 
 func.def inline @swar_signed_word(%gw: i32, %sgn: i32) -> (i32) {
   %sp = scalar.constant 2113665 : i32

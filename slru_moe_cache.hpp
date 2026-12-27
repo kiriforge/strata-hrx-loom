@@ -483,6 +483,32 @@ class SlruMoeCache {
     return admit(layer, expert_id);
   }
 
+  // O(1) pin a resident slot so it cannot be evicted or demoted while active in a step.
+  // Reference-counted (uint8_t) with overflow guard; returns false for invalid/free/saturated slots.
+  bool pin_slot(int32_t slot_id) noexcept {
+    if (slot_id < 0 || slot_id >= total_capacity_) return false;
+    SlotNode& node = slots_[static_cast<size_t>(slot_id)];
+    if (node.segment == Segment::Free) return false;
+    if (node.pin_count == std::numeric_limits<uint8_t>::max()) return false;
+    ++node.pin_count;
+    return true;
+  }
+
+  // O(1) unpin a previously pinned slot; returns false if out of range or pin_count is already 0.
+  bool unpin_slot(int32_t slot_id) noexcept {
+    if (slot_id < 0 || slot_id >= total_capacity_) return false;
+    SlotNode& node = slots_[static_cast<size_t>(slot_id)];
+    if (node.pin_count == 0) return false;
+    --node.pin_count;
+    return true;
+  }
+
+  // O(1) query whether a slot is currently pinned.
+  bool is_pinned(int32_t slot_id) const noexcept {
+    if (slot_id < 0 || slot_id >= total_capacity_) return false;
+    return slots_[static_cast<size_t>(slot_id)].pin_count > 0;
+  }
+
   // O(1) explicit eviction of one victim slot back to the Free list.
   // In PerLayer mode, `layer_for_pool` selects which layer's partition to evict from.
   std::optional<EvictResult> evict(int32_t layer_for_pool = 0) noexcept {
@@ -500,6 +526,7 @@ class SlruMoeCache {
     hash_erase(victim);
     node.key = ExpertKey{};
     node.segment = Segment::Free;
+    node.pin_count = 0;
     push_front(pool.free_list, victim);
     record_eviction(res.evicted_key.layer);
     return res;
@@ -517,6 +544,7 @@ class SlruMoeCache {
     hash_erase(idx);
     node.key = ExpertKey{};
     node.segment = Segment::Free;
+    node.pin_count = 0;
     push_front(pool.free_list, idx);
     return idx;
   }
@@ -593,7 +621,9 @@ class SlruMoeCache {
     for (int32_t i = 0; i < total_capacity_; ++i) {
       const SlotNode& n = slots_[static_cast<size_t>(i)];
       if (n.segment == Segment::Free) {
-        if (n.hash_prev != kInvalidIdx || n.hash_next != kInvalidIdx) return false;
+        if (n.hash_prev != kInvalidIdx || n.hash_next != kInvalidIdx || n.pin_count != 0) {
+          return false;
+        }
       } else {
         if (find_slot(n.key) != i) return false;
       }
@@ -605,6 +635,7 @@ class SlruMoeCache {
   struct SlotNode {
     ExpertKey key{};
     Segment segment = Segment::Free;
+    uint8_t pin_count = 0;
     int32_t prev = kInvalidIdx;
     int32_t next = kInvalidIdx;
     int32_t hash_prev = kInvalidIdx;
@@ -816,26 +847,39 @@ class SlruMoeCache {
     }
   }
 
-  // Select LRU tail victim with bounded O(1) outer-layer bypass in Global mode.
+  // Select LRU tail victim, skipping pinned slots and using bounded O(1) outer-layer bypass in
+  // Global mode. Returns kInvalidIdx if every node in `lst` is pinned.
   int32_t pick_tail_prefer_inner(const List& lst) const noexcept {
     if (lst.tail == kInvalidIdx) return kInvalidIdx;
     const int32_t bypass = (cfg_.mode == PartitionMode::Global) ? cfg_.outer_evict_bypass_limit : 0;
-    if (bypass <= 0 || !is_outer_layer(slots_[static_cast<size_t>(lst.tail)].key.layer)) {
-      return lst.tail;
-    }
+    int32_t first_unpinned = kInvalidIdx;
+    int32_t outer_skipped = 0;
     int32_t cur = lst.tail;
-    for (int32_t step = 0; step < bypass && cur != kInvalidIdx; ++step) {
-      if (!is_outer_layer(slots_[static_cast<size_t>(cur)].key.layer)) {
-        return cur;
+    while (cur != kInvalidIdx) {
+      const SlotNode& n = slots_[static_cast<size_t>(cur)];
+      if (n.pin_count == 0) {
+        if (first_unpinned == kInvalidIdx) first_unpinned = cur;
+        if (bypass <= 0 || !is_outer_layer(n.key.layer)) {
+          return cur;
+        }
+        ++outer_skipped;
+        if (outer_skipped >= bypass) {
+          return first_unpinned;
+        }
       }
-      cur = slots_[static_cast<size_t>(cur)].prev;
+      cur = n.prev;
     }
-    return lst.tail;
+    return first_unpinned;
   }
 
   int32_t select_evict_candidate(const Pool& pool) const noexcept {
-    if (pool.probation.count > 0) return pick_tail_prefer_inner(pool.probation);
-    if (pool.protected_list.count > 0) return pick_tail_prefer_inner(pool.protected_list);
+    if (pool.probation.count > 0) {
+      const int32_t victim = pick_tail_prefer_inner(pool.probation);
+      if (victim != kInvalidIdx) return victim;
+    }
+    if (pool.protected_list.count > 0) {
+      return pick_tail_prefer_inner(pool.protected_list);
+    }
     return kInvalidIdx;
   }
 
@@ -870,16 +914,24 @@ class SlruMoeCache {
       return;
     }
 
-    remove_node(pool.probation, idx);
     if (pool.protected_list.count >= pool.protected_cap) {
       const int32_t dem = pick_tail_prefer_inner(pool.protected_list);
-      if (dem != kInvalidIdx) {
-        remove_node(pool.protected_list, dem);
-        slots_[static_cast<size_t>(dem)].segment = Segment::Probation;
-        push_front(pool.probation, dem);
-        stats_.demotions++;
-        out_demoted = true;
+      if (dem == kInvalidIdx) {
+        // Every Protected slot is pinned; keep hit slot at Probation MRU to preserve capacity.
+        if (pool.probation.head != idx) {
+          remove_node(pool.probation, idx);
+          push_front(pool.probation, idx);
+        }
+        return;
       }
+      remove_node(pool.probation, idx);
+      remove_node(pool.protected_list, dem);
+      slots_[static_cast<size_t>(dem)].segment = Segment::Probation;
+      push_front(pool.probation, dem);
+      stats_.demotions++;
+      out_demoted = true;
+    } else {
+      remove_node(pool.probation, idx);
     }
     n.segment = Segment::Protected;
     push_front(pool.protected_list, idx);

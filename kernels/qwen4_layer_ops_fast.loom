@@ -2354,3 +2354,234 @@ kernel.def @fused_router_gemv_topk8_shexp_f32() {
   }
   kernel.return
 }
+
+// ---------------------------------------------------------------------------
+// 11. Multi-WG Fused Router GEMV (F32 [256, n_embd]) + Top-8 Softmax + Shared Expert Gate
+//     Uses Last-CTA device-scope completion counter (self-cleaning: resets counter to 0)
+//     plus 1 dedicated parallel WG for shexp_gate (hides shexp_w 8KB dot off critical path).
+//     Saves 40 disp / 40 bar while keeping full multi-CU bandwidth on w_router (2 MiB).
+//     Wave32 & Wave64 safe (gx = 32+1 on Wave32, 64+1 on Wave64, wg = 256, LDS = 0 B).
+//     Args: (w_router, shexp_w, mixed, topk_ids, topk_w, shexp_gate, logits_scratch, cta_counter)
+//       - logits_scratch: >= 1024 B (256 x f32; may reuse existing b_router_logits)
+//       - cta_counter:    >= 4 B (1 x i32, zero-initialized once; reset to 0 by Last-CTA)
+//     Note: requires n_embd % (subgroup_size * 4) == 0 (e.g., 2048 on Wave32 & Wave64).
+// ---------------------------------------------------------------------------
+kernel.def @fused_router_gemv_topk8_shexp_mwg_f32() {
+  %u = index.constant 1 : index
+  %ne = index.constant 256 : index
+  %wg = config.get @qf.wg256 : index
+  %sg_sz = target.subgroup.size : index
+  %spw = index.div %wg, %sg_sz : index
+  %gx_router = index.div %ne, %spw : index
+  %gx_total = index.add %gx_router, %u : index
+  kernel.launch.config workgroups(%gx_total, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%w_router: buffer, %shexp_w: buffer, %mixed: buffer, %topk_ids: buffer, %topk_w: buffer, %shexp_gate: buffer, %logits_scratch: buffer, %cta_counter: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %ne = index.constant 256 : index
+  %topk = index.constant 8 : index
+  %dim = config.get @qf.n_embd : index
+  %wg = config.get @qf.wg256 : index
+  %sg_sz = target.subgroup.size : index
+  %spw = index.div %wg, %sg_sz : index
+  %gx_router = index.div %ne, %spw : index
+  %last_idx = index.sub %gx_router, %c1 : index
+  %last_i32 = index.cast %last_idx : index to i32
+  %step4 = index.mul %sg_sz, %c4 : index
+
+  %bx = kernel.workgroup.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %l4 = index.mul %lane, %c4 : index
+  %is_l0 = index.cmp eq, %lane, %c0 : index
+  %is_sg0 = index.cmp eq, %subg, %c0 : index
+  %is_shexp_wg = index.cmp eq, %bx, %gx_router : index
+
+  %zero = scalar.constant 0.0 : f32
+  %neg_inf = scalar.constant -1e+30 : f32
+  %eps_sum = scalar.constant 6.103515625e-5 : f32
+  %c0_i = scalar.constant 0 : i32
+  %c1_i = scalar.constant 1 : i32
+  %c32_i = scalar.constant 32 : i32
+  %c256_i = scalar.constant 256 : i32
+
+  %wr_na, %sw_na, %m_na, %id_na, %w_na, %sg_na, %lg_na, %ct_na = buffer.assume.noalias %w_router, %shexp_w, %mixed, %topk_ids, %topk_w, %shexp_gate, %logits_scratch, %cta_counter : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %wrv = buffer.view %wr_na[%base] : buffer -> view<256x[%dim]xf32>
+  %swv = buffer.view %sw_na[%base] : buffer -> view<[%dim]xf32>
+  %mv = buffer.view %m_na[%base] : buffer -> view<[%dim]xf32>
+  %idv = buffer.view %id_na[%base] : buffer -> view<8xi32>
+  %wv = buffer.view %w_na[%base] : buffer -> view<8xf32>
+  %sgv = buffer.view %sg_na[%base] : buffer -> view<1xf32>
+  %lgv = buffer.view %lg_na[%base] : buffer -> view<256xf32>
+  %ctv = buffer.view %ct_na[%base] : buffer -> view<1xi32>
+
+  scf.if %is_shexp_wg {
+    // Dedicated parallel WG: compute shared expert gate completely off the Last-CTA critical path.
+    // Does not touch logits_scratch or cta_counter.
+    scf.if %is_sg0 {
+      %sh_part = scf.for %d = [%l4 to %dim step %step4](%acc = %zero : f32) -> (f32) {
+        %sw = vector.load %swv[%d] : view<[%dim]xf32> -> vector<4xf32>
+        %mx = vector.load %mv[%d] : view<[%dim]xf32> -> vector<4xf32>
+        %nd = vector.dotf %sw, %mx, %acc : vector<4xf32>, vector<4xf32>, f32
+        scf.yield %nd : f32
+      }
+      %sh_dot = kernel.subgroup.reduce<addf> %sh_part : f32
+      scf.if %is_l0 {
+        %sg = func.call @sigmoid_f32(%sh_dot) : (f32) -> (f32)
+        view.store %sg, %sgv[%c0] : f32, view<1xf32>
+      }
+    }
+  } else {
+    // Router WGs: 1 subgroup per row (LDS = 0 B; mixed[dim] hits L0/L1/L2 cache).
+    %rbase = index.mul %bx, %spw : index
+    %row = index.add %rbase, %subg : index
+    %sum = scf.for %c = [%l4 to %dim step %step4](%acc = %zero : f32) -> (f32) {
+      %ww = vector.load %wrv[%row, %c] : view<256x[%dim]xf32> -> vector<4xf32>
+      %xx = vector.load %mv[%c] : view<[%dim]xf32> -> vector<4xf32>
+      %nd = vector.dotf %ww, %xx, %acc : vector<4xf32>, vector<4xf32>, f32
+      scf.yield %nd : f32
+    }
+    %dot = kernel.subgroup.reduce<addf> %sum : f32
+    scf.if %is_l0 {
+      view.store %dot, %lgv[%row] : f32, view<256xf32>
+    }
+    // Ensure every wave's logit store is drained to device-visible memory before WG barrier & atomic increment.
+    buffer.fence scope(device) ordering(release)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    // Single subgroup checks Last-CTA completion counter via device-scope acq_rel atomic add.
+    scf.if %is_sg0 {
+      %is_last_i = scf.if %is_l0 -> (i32) {
+        %old = view.atomic.rmw<addi> %c1_i, %ctv[%c0] {ordering = acq_rel, scope = device} : i32, view<1xi32> -> i32
+        %eq_last = scalar.cmpi eq, %old, %last_i32 : i32
+        %flag = scf.select %eq_last, %c1_i, %c0_i : i32
+        scf.yield %flag : i32
+      } else {
+        scf.yield %c0_i : i32
+      }
+      // Register-only broadcast to entire subgroup (zero extra LDS / zero extra WG barrier).
+      %last_bcast = kernel.subgroup.reduce<ori> %is_last_i : i32
+      %is_last_wave = scalar.cmpi ne, %last_bcast, %c0_i : i32
+
+      scf.if %is_last_wave {
+        // Acquire device visibility across all lanes in subg0 before reading logits_scratch.
+        buffer.fence scope(device) ordering(acquire)
+
+        // Lanes 0..31 load 8 logits each (lanes 32..63 on Wave64 get -inf).
+        %is_lo32 = index.cmp ult, %lane, %c32 : index
+        %v0_init, %v1_init, %v2_init, %v3_init, %v4_init, %v5_init, %v6_init, %v7_init =
+            scf.if %is_lo32 -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+          %i1 = index.add %lane, %c32 : index
+          %i2 = index.add %i1, %c32 : index
+          %i3 = index.add %i2, %c32 : index
+          %i4 = index.add %i3, %c32 : index
+          %i5 = index.add %i4, %c32 : index
+          %i6 = index.add %i5, %c32 : index
+          %i7 = index.add %i6, %c32 : index
+          %l0 = view.load %lgv[%lane] : view<256xf32> -> f32
+          %l1 = view.load %lgv[%i1] : view<256xf32> -> f32
+          %l2 = view.load %lgv[%i2] : view<256xf32> -> f32
+          %l3 = view.load %lgv[%i3] : view<256xf32> -> f32
+          %l4v = view.load %lgv[%i4] : view<256xf32> -> f32
+          %l5 = view.load %lgv[%i5] : view<256xf32> -> f32
+          %l6 = view.load %lgv[%i6] : view<256xf32> -> f32
+          %l7 = view.load %lgv[%i7] : view<256xf32> -> f32
+          scf.yield %l0, %l1, %l2, %l3, %l4v, %l5, %l6, %l7 : f32, f32, f32, f32, f32, f32, f32, f32
+        } else {
+          scf.yield %neg_inf, %neg_inf, %neg_inf, %neg_inf, %neg_inf, %neg_inf, %neg_inf, %neg_inf : f32, f32, f32, f32, f32, f32, f32, f32
+        }
+
+        // Self-clean counter to 0 overlapped with Top-8 computation (all other WGs already finished counter updates).
+        scf.if %is_l0 {
+          view.atomic.store %c0_i, %ctv[%c0] {ordering = relaxed, scope = device} : i32, view<1xi32>
+        }
+
+        %id0 = index.cast %lane : index to i32
+        %id1 = scalar.addi %id0, %c32_i : i32
+        %id2 = scalar.addi %id1, %c32_i : i32
+        %id3 = scalar.addi %id2, %c32_i : i32
+        %id4 = scalar.addi %id3, %c32_i : i32
+        %id5 = scalar.addi %id4, %c32_i : i32
+        %id6 = scalar.addi %id5, %c32_i : i32
+        %id7 = scalar.addi %id6, %c32_i : i32
+
+        %fv0, %fv1, %fv2, %fv3, %fv4, %fv5, %fv6, %fv7, %fmax, %fsum = scf.for %k = [%c0 to %topk step %c1](
+          %a0 = %v0_init : f32, %a1 = %v1_init : f32, %a2 = %v2_init : f32, %a3 = %v3_init : f32,
+          %a4 = %v4_init : f32, %a5 = %v5_init : f32, %a6 = %v6_init : f32, %a7 = %v7_init : f32,
+          %gmax = %neg_inf : f32, %esum = %zero : f32
+        ) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+          %g01 = scalar.cmpf ogt, %a1, %a0 : f32
+          %m01 = scf.select %g01, %a1, %a0 : f32
+          %j01 = scf.select %g01, %id1, %id0 : i32
+          %g23 = scalar.cmpf ogt, %a3, %a2 : f32
+          %m23 = scf.select %g23, %a3, %a2 : f32
+          %j23 = scf.select %g23, %id3, %id2 : i32
+          %g45 = scalar.cmpf ogt, %a5, %a4 : f32
+          %m45 = scf.select %g45, %a5, %a4 : f32
+          %j45 = scf.select %g45, %id5, %id4 : i32
+          %g67 = scalar.cmpf ogt, %a7, %a6 : f32
+          %m67 = scf.select %g67, %a7, %a6 : f32
+          %j67 = scf.select %g67, %id7, %id6 : i32
+
+          %g03 = scalar.cmpf ogt, %m23, %m01 : f32
+          %m03 = scf.select %g03, %m23, %m01 : f32
+          %j03 = scf.select %g03, %j23, %j01 : i32
+          %g47 = scalar.cmpf ogt, %m67, %m45 : f32
+          %m47 = scf.select %g47, %m67, %m45 : f32
+          %j47 = scf.select %g47, %j67, %j45 : i32
+
+          %gall = scalar.cmpf ogt, %m47, %m03 : f32
+          %lm_raw = scf.select %gall, %m47, %m03 : f32
+          %lj = scf.select %gall, %j47, %j03 : i32
+          %lm = scf.select %is_lo32, %lm_raw, %neg_inf : f32
+
+          %best = kernel.subgroup.reduce<maxnumf> %lm : f32
+          %eq_b = scalar.cmpf oeq, %lm, %best : f32
+          %cid_ok = scalar.andi %is_lo32, %eq_b : i1
+          %cid = scf.select %cid_ok, %lj, %c256_i : i32
+          %win_id = kernel.subgroup.reduce<minsi> %cid : i32
+
+          %is_k0 = index.cmp eq, %k, %c0 : index
+          %ngmax = scf.select %is_k0, %best, %gmax : f32
+          %diff = scalar.subf %best, %ngmax : f32
+          %ev = scalar.expf<afn> %diff : f32
+          %nesum = scalar.addf %esum, %ev : f32
+
+          scf.if %is_l0 {
+            view.store %win_id, %idv[%k] : i32, view<8xi32>
+            view.store %ev, %wv[%k] : f32, view<8xf32>
+          }
+
+          %w0 = scalar.cmpi eq, %id0, %win_id : i32
+          %w1 = scalar.cmpi eq, %id1, %win_id : i32
+          %w2 = scalar.cmpi eq, %id2, %win_id : i32
+          %w3 = scalar.cmpi eq, %id3, %win_id : i32
+          %w4 = scalar.cmpi eq, %id4, %win_id : i32
+          %w5 = scalar.cmpi eq, %id5, %win_id : i32
+          %w6 = scalar.cmpi eq, %id6, %win_id : i32
+          %w7 = scalar.cmpi eq, %id7, %win_id : i32
+          %na0 = scf.select %w0, %neg_inf, %a0 : f32
+          %na1 = scf.select %w1, %neg_inf, %a1 : f32
+          %na2 = scf.select %w2, %neg_inf, %a2 : f32
+          %na3 = scf.select %w3, %neg_inf, %a3 : f32
+          %na4 = scf.select %w4, %neg_inf, %a4 : f32
+          %na5 = scf.select %w5, %neg_inf, %a5 : f32
+          %na6 = scf.select %w6, %neg_inf, %a6 : f32
+          %na7 = scf.select %w7, %neg_inf, %a7 : f32
+          scf.yield %na0, %na1, %na2, %na3, %na4, %na5, %na6, %na7, %ngmax, %nesum : f32, f32, f32, f32, f32, f32, f32, f32, f32, f32
+        }
+        %in_tk = index.cmp ult, %lane, %topk : index
+        scf.if %in_tk {
+          %ev = view.load %wv[%lane] : view<8xf32> -> f32
+          %den = scalar.maxnumf %fsum, %eps_sum : f32
+          %wn = scalar.divf %ev, %den : f32
+          view.store %wn, %wv[%lane] : f32, view<8xf32>
+        }
+      }
+    }
+  }
+  kernel.return
+}

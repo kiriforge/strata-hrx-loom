@@ -9,6 +9,7 @@
 #include "vision_mmproj.hpp"
 #include "dflash_drafter.hpp"
 #include "adaptive_spec_controller.hpp"
+#include "slru_moe_cache.hpp"
 #include "suffix_drafter.hpp"
 #include "draft_vocab_map.hpp"
 #include "stream_text_filter.hpp"
@@ -1324,10 +1325,16 @@ struct Engine {
     uint32_t gu_type = 0, dn_type = 0;
   };
   HostMoeLayer moe_host[41];
-  hrx_hal_buffer_t* b_moe_stg_gate = nullptr;
-  hrx_hal_buffer_t* b_moe_stg_up = nullptr;
-  hrx_hal_buffer_t* b_moe_stg_down = nullptr;
+  hrx_hal_buffer_t* b_moe_stg_gate[41] = {};
+  hrx_hal_buffer_t* b_moe_stg_up[41] = {};
+  hrx_hal_buffer_t* b_moe_stg_down[41] = {};
   hrx_hal_buffer_t* b_topk_ids_0_7 = nullptr;
+  strata::moe::SlruMoeCache moe_slru_cache;
+  bool use_moe_slru = false;
+  int stg_layer_to_pool[41] = {};
+  int moe_slru_cap[41] = {};
+  uint64_t moe_slru_dma_uploads = 0;
+  uint64_t moe_slru_dma_skips = 0;
   struct DispatchItem {
     hrx_hal_kernel_t* kernel = nullptr;
     std::vector<hrx_hal_buffer_t*> bufs;
@@ -1392,6 +1399,7 @@ struct Engine {
   hrx_hal_buffer_t* b_pos = nullptr;         // [1] i32
   // MoE scratch
   hrx_hal_buffer_t* b_router_logits = nullptr; // [256] f32
+  hrx_hal_buffer_t* b_router_cta_ctr = nullptr; // [1] i32 (self-clearing Last-CTA counter)
   hrx_hal_buffer_t* b_topk_ids = nullptr;      // [8] i32
   hrx_hal_buffer_t* b_topk_w = nullptr;        // [8] f32
   hrx_hal_buffer_t* b_shexp_gate = nullptr;    // [1] f32
@@ -1942,6 +1950,7 @@ struct Engine {
     b_pos = alloc_buf(4, true);
 
     b_router_logits = alloc_buf(256 * 4, false);
+    { int32_t z0 = 0; b_router_cta_ctr = upload_new(&z0, sizeof(z0)); }
     b_topk_ids = alloc_buf(8 * 4, false);
     b_topk_w = alloc_buf(8 * 4, false);
     b_shexp_gate = alloc_buf(4, false);
@@ -2235,9 +2244,52 @@ struct Engine {
     }
 
     if (n_moe_staging > 0) {
-      b_moe_stg_gate = alloc_buf((size_t)max_stg_gu, false);
-      b_moe_stg_up = alloc_buf((size_t)max_stg_gu, false);
-      b_moe_stg_down = alloc_buf((size_t)max_stg_dn, false);
+      for (int i = 0; i < 41; ++i) { stg_layer_to_pool[i] = -1; moe_slru_cap[i] = 8; }
+      std::vector<int> stg_exec_layers;
+      for (int l = 0; l < 40; ++l) {
+        if (moe_loc[l] == MOE_STAGING) stg_exec_layers.push_back(l);
+      }
+      int req_slru_slots = 0;
+      if (const char* es = std::getenv("STRATA_HRX_SLRU_SLOTS")) {
+        if (*es) req_slru_slots = std::max(0, std::atoi(es));
+      }
+      if (req_slru_slots > 0 && !stg_exec_layers.empty()) {
+        const int32_t n_stg = (int32_t)stg_exec_layers.size();
+        const int32_t total_slots = std::max<int32_t>(req_slru_slots, n_stg * 8);
+        const int32_t outer_front = std::min<int32_t>(2, n_stg);
+        const int32_t outer_back = std::min<int32_t>(2, std::max<int32_t>(0, n_stg - outer_front));
+        auto quotas = strata::moe::compute_outer_layer_quotas(n_stg, total_slots, outer_front, outer_back, 2.0f, 8);
+        if ((int32_t)quotas.size() == n_stg) {
+          strata::moe::SlruConfig sc;
+          sc.mode = strata::moe::PartitionMode::PerLayer;
+          sc.num_layers = n_stg;
+          sc.per_layer_capacities = quotas;
+          sc.probation_ratio = 0.35f;
+          sc.outer_front_layers = outer_front;
+          sc.outer_back_layers = outer_back;
+          moe_slru_cache.init(sc);
+          if (moe_slru_cache.capacity() >= n_stg * 8) {
+            use_moe_slru = true;
+            for (int i = 0; i < n_stg; ++i) {
+              int l = stg_exec_layers[(size_t)i];
+              stg_layer_to_pool[l] = i;
+              moe_slru_cap[l] = quotas[(size_t)i];
+            }
+            std::printf("[SLRU-MOE] enabled PerLayer layers=%d total_slots=%d (outer=%d+%d)\n",
+                        n_stg, total_slots, outer_front, outer_back);
+          }
+        }
+      }
+      for (int l = 0; l < 41; ++l) {
+        if (moe_loc[l] != MOE_STAGING) continue;
+        const auto& mh = moe_host[l];
+        size_t cap = (size_t)std::max(8, moe_slru_cap[l]);
+        if (use_moe_slru || l < 40) {
+          b_moe_stg_gate[l] = alloc_buf(cap * (size_t)mh.exp_bytes_gu, false);
+          b_moe_stg_up[l] = alloc_buf(cap * (size_t)mh.exp_bytes_gu, false);
+          b_moe_stg_down[l] = alloc_buf(cap * (size_t)mh.exp_bytes_dn, false);
+        }
+      }
       int32_t ids07[8] = {0, 1, 2, 3, 4, 5, 6, 7};
       b_topk_ids_0_7 = upload_new(ids07, sizeof(ids07));
       use_moe_staging = true;
@@ -2414,10 +2466,28 @@ struct Engine {
                        wmeta.at(pfx + "ffn_up_shexp.weight").type == GGML_Q8_0 &&
                        wmeta.at(pfx + "ffn_down_shexp.weight").type == GGML_Q8_0);
       const auto& t_router_w = wmeta.at(pfx + "ffn_gate_inp.weight");
-      const bool use_fused_router = use_fuse_v2 && (t_router_w.type == GGML_F32) && (t_router_w.dims[0] == 2048) &&
+      const bool use_fused_router_mwg = use_fuse_v2 && (t_router_w.type == GGML_F32) && (t_router_w.dims[0] == 2048) &&
+                                        (t_router_w.dims[1] == 256) &&
+                                        (!std::getenv("STRATA_HRX_FUSED_ROUTER_MWG") || std::string(std::getenv("STRATA_HRX_FUSED_ROUTER_MWG")) != "0");
+      const bool use_fused_router = !use_fused_router_mwg && use_fuse_v2 && (t_router_w.type == GGML_F32) && (t_router_w.dims[0] == 2048) &&
                                     (t_router_w.dims[1] == 256) &&
                                     (std::getenv("STRATA_HRX_FUSED_ROUTER") && std::string(std::getenv("STRATA_HRX_FUSED_ROUTER")) == "1");
-      if (use_fused_router) {
+      if (use_fused_router_mwg) {
+        auto* k_fr = get_kernel("qwen4_layer_ops_fast.loom", "", "fused_router_gemv_topk8_shexp_mwg_f32");
+        push(list, k_fr, {weights.at(pfx + "ffn_gate_inp.weight"),
+                          weights.at(pfx + "ffn_gate_inp_shexp.weight"),
+                          b_mixed, b_topk_ids, b_topk_w, b_shexp_gate,
+                          b_router_logits, b_router_cta_ctr});
+        if (shexp_q8) {
+          auto* k_sh_gu = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_gu_swiglu_q8_dp4a");
+          push(list, k_sh_gu, {weights.at(pfx + "ffn_gate_shexp.weight"),
+                               weights.at(pfx + "ffn_up_shexp.weight"), b_q8_mixed, b_sh_inter});
+        } else {
+          emit_dense_gemv(list, pfx + "ffn_gate_shexp.weight", b_mixed, b_ple_val, b_q8_mixed, true);
+          emit_dense_gemv(list, pfx + "ffn_up_shexp.weight", b_mixed, b_moe_out, b_q8_mixed, true);
+          push(list, get_kernel("qwen4_layer_ops_fast.loom", "", "swiglu_f32_512"), {b_ple_val, b_moe_out, b_sh_inter});
+        }
+      } else if (use_fused_router) {
         auto* k_fr = get_kernel("qwen4_layer_ops_fast.loom", "", "fused_router_gemv_topk8_shexp_f32");
         push(list, k_fr, {weights.at(pfx + "ffn_gate_inp.weight"),
                           weights.at(pfx + "ffn_gate_inp_shexp.weight"),
@@ -2456,9 +2526,9 @@ struct Engine {
       uint32_t dn_type = wmeta.at(pfx + "ffn_down_exps.weight").type;
       bool stg = (moe_loc[l] == MOE_STAGING);
       std::vector<DispatchItem>& ml = (stg && moe_out_list) ? *moe_out_list : list;
-      hrx_hal_buffer_t* wg = stg ? b_moe_stg_gate : weights.at(pfx + "ffn_gate_exps.weight");
-      hrx_hal_buffer_t* wu = stg ? b_moe_stg_up : weights.at(pfx + "ffn_up_exps.weight");
-      hrx_hal_buffer_t* wd = stg ? b_moe_stg_down : weights.at(pfx + "ffn_down_exps.weight");
+      hrx_hal_buffer_t* wg = stg ? b_moe_stg_gate[l] : weights.at(pfx + "ffn_gate_exps.weight");
+      hrx_hal_buffer_t* wu = stg ? b_moe_stg_up[l] : weights.at(pfx + "ffn_up_exps.weight");
+      hrx_hal_buffer_t* wd = stg ? b_moe_stg_down[l] : weights.at(pfx + "ffn_down_exps.weight");
       hrx_hal_buffer_t* kids = stg ? b_topk_ids_0_7 : b_topk_ids;
       const bool use_moe_gu_q8 = use_fuse_v3 && (hrx_hal_runtime_is_gfx12(rt) != 0) &&
                                  (gu_type == GGML_IQ2_XS || gu_type == GGML_IQ2_S) &&
@@ -2694,7 +2764,7 @@ struct Engine {
           b == b_ple_key || b == b_ple_val || b == b_ple_gated || b == b_ple_norm || b == b_ple_hist ||
           b == b_qkv_gate || b == b_qkv_conv || b == b_ba || b == b_gdn_y ||
           b == b_q_full || b == b_k_raw || b == b_v_raw || b == b_q_rot || b == b_qsa_y ||
-          b == b_router_logits || b == b_topk_ids || b == b_topk_w || b == b_shexp_gate ||
+          b == b_router_logits || b == b_router_cta_ctr || b == b_topk_ids || b == b_topk_w || b == b_shexp_gate ||
           b == b_moe_inter || b == b_moe_out || b == b_sh_inter ||
           b == b_logits || b == b_arg_val || b == b_arg_idx || b == b_out_id) return true;
       for (int l = 0; l < 40; ++l) {
@@ -2720,6 +2790,7 @@ struct Engine {
       if (sym == "gdn_out_norm_gate_q8_1_f32") return {it.bufs[2], it.bufs[3]};
       if (sym.rfind("qsa_prep_rope_kv", 0) == 0) return {it.bufs[7], it.bufs[8], it.bufs[9]};
       if (sym.rfind("qsa_decode_attn_gate_q8_1", 0) == 0) return {it.bufs[5], it.bufs[6]};
+      if (sym == "fused_router_gemv_topk8_shexp_mwg_f32") return {it.bufs[3], it.bufs[4], it.bufs[5], it.bufs[6], it.bufs[7]};
       if (sym == "router_topk8_shexp_f32" || sym == "router_topk8_shexp_warp_f32" || sym == "fused_router_gemv_topk8_shexp_f32") return {it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym == "argmax_stage1_f32") return {it.bufs[1], it.bufs[2]};
       if (sym == "hc_write_f32") return {it.bufs[0]};
@@ -2933,6 +3004,7 @@ struct Engine {
       if (sym.find("gdn_out_norm_gate_q8_1") != std::string::npos) return {it.bufs[2], it.bufs[3]};
       if (sym.find("qsa_prep_rope_kv") != std::string::npos) return {it.bufs[7], it.bufs[8], it.bufs[9]};
       if (sym.find("qsa_decode_attn_gate_q8_1") != std::string::npos) return {it.bufs[5], it.bufs[6]};
+      if (sym == "fused_router_gemv_topk8_shexp_mwg_f32") return {it.bufs[3], it.bufs[4], it.bufs[5], it.bufs[6], it.bufs[7]};
       if (sym.find("router_topk8_shexp") != std::string::npos || sym == "fused_router_gemv_topk8_shexp_f32") return {it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym.find("argmax_stage1") != std::string::npos) return {it.bufs[1], it.bufs[2]};
       if (sym == "hc_write_f32") return {it.bufs[0]};
@@ -3106,7 +3178,7 @@ struct Engine {
       uint32_t dn_type = wmeta.at(pfx + "ffn_down_exps.weight").type;
       const bool allow_moe_gu_q8_t4 =
           (!std::getenv("STRATA_HRX_MOE_GU_Q8") || std::string(std::getenv("STRATA_HRX_MOE_GU_Q8")) != "0") &&
-          (std::getenv("STRATA_HRX_MOE_GU_Q8_T4") && std::string(std::getenv("STRATA_HRX_MOE_GU_Q8_T4")) == "1");
+          (!std::getenv("STRATA_HRX_MOE_GU_Q8_T4") || std::string(std::getenv("STRATA_HRX_MOE_GU_Q8_T4")) != "0");
       const bool use_moe_gu_q8_t4 =
           allow_moe_gu_q8_t4 &&
           (gu_type == GGML_IQ2_XS || gu_type == GGML_IQ2_S || gu_type == GGML_Q4_K);
@@ -4678,13 +4750,79 @@ struct Engine {
         }
         const auto& mh = moe_host[st.layer];
         int32_t max_e = (mh.n_exp > 0) ? (int32_t)(mh.n_exp - 1) : 0;
+        const int pl = use_moe_slru ? stg_layer_to_pool[st.layer] : -1;
+        if (pl >= 0) {
+          int32_t eids[8] = {};
+          int32_t uniq_eid[8] = {};
+          int32_t uniq_slot[8] = {};
+          int n_uniq = 0;
+          for (int e = 0; e < 8; ++e) {
+            int32_t eid = std::max(0, std::min(max_e, topk_h[e]));
+            eids[e] = eid;
+            bool seen = false;
+            for (int u = 0; u < n_uniq; ++u) {
+              if (uniq_eid[u] == eid) { seen = true; break; }
+            }
+            if (!seen) { uniq_eid[n_uniq] = eid; uniq_slot[n_uniq] = -1; n_uniq++; }
+          }
+          // Pass 1: touch all unique experts and pin hits so admit() cannot self-evict them.
+          for (int u = 0; u < n_uniq; ++u) {
+            auto hit_slot = moe_slru_cache.touch(pl, uniq_eid[u]);
+            if (hit_slot.has_value()) {
+              uniq_slot[u] = *hit_slot;
+              moe_slru_cache.pin_slot(*hit_slot);
+              moe_slru_dma_skips++;
+            }
+          }
+          const int32_t base_off = moe_slru_cache.layer_slot_offset(pl);
+          // Pass 2: admit misses, pin, and DMA only missed experts.
+          for (int u = 0; u < n_uniq; ++u) {
+            if (uniq_slot[u] >= 0) continue;
+            auto ar = moe_slru_cache.admit(pl, uniq_eid[u]);
+            if (ar.slot_id < 0) {
+              std::fprintf(stderr, "FATAL moe SLRU admit failed layer %d eid %d\n", st.layer, uniq_eid[u]);
+              std::exit(1);
+            }
+            uniq_slot[u] = ar.slot_id;
+            moe_slru_cache.pin_slot(ar.slot_id);
+            const size_t lslot = (size_t)(ar.slot_id - base_off);
+            const size_t eid = (size_t)uniq_eid[u];
+            if (hrx_hal_buffer_upload_slice(rt, b_moe_stg_gate[st.layer], lslot * mh.exp_bytes_gu,
+                                            mh.gate.data() + eid * mh.exp_bytes_gu, mh.exp_bytes_gu, err, sizeof(err)) != 0 ||
+                hrx_hal_buffer_upload_slice(rt, b_moe_stg_up[st.layer], lslot * mh.exp_bytes_gu,
+                                            mh.up.data() + eid * mh.exp_bytes_gu, mh.exp_bytes_gu, err, sizeof(err)) != 0 ||
+                hrx_hal_buffer_upload_slice(rt, b_moe_stg_down[st.layer], lslot * mh.exp_bytes_dn,
+                                            mh.down.data() + eid * mh.exp_bytes_dn, mh.exp_bytes_dn, err, sizeof(err)) != 0) {
+              std::fprintf(stderr, "FATAL moe SLRU upload layer %d eid=%zu lslot=%zu: %s\n", st.layer, eid, lslot, err);
+              std::exit(1);
+            }
+            moe_slru_dma_uploads++;
+          }
+          int32_t slot_ids_stg[8] = {};
+          for (int e = 0; e < 8; ++e) {
+            for (int u = 0; u < n_uniq; ++u) {
+              if (uniq_eid[u] == eids[e]) { slot_ids_stg[e] = uniq_slot[u] - base_off; break; }
+            }
+          }
+          if (hrx_hal_buffer_upload(rt, b_topk_ids_0_7, slot_ids_stg, sizeof(slot_ids_stg), err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL moe SLRU upload slot_ids layer %d: %s\n", st.layer, err);
+            std::exit(1);
+          }
+          if (hrx_hal_cmdbuf_execute(rt, st.moe_cmd, &u, err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL moe_cmd layer %d: %s\n", st.layer, err);
+            std::exit(1);
+          }
+          for (int u = 0; u < n_uniq; ++u) moe_slru_cache.unpin_slot(uniq_slot[u]);
+          gpu_us += u;
+          continue;
+        }
         for (int e = 0; e < 8; ++e) {
           int32_t eid = std::max(0, std::min(max_e, topk_h[e]));
-          if (hrx_hal_buffer_upload_slice(rt, b_moe_stg_gate, (size_t)e * mh.exp_bytes_gu,
+          if (hrx_hal_buffer_upload_slice(rt, b_moe_stg_gate[st.layer], (size_t)e * mh.exp_bytes_gu,
                                           mh.gate.data() + (size_t)eid * mh.exp_bytes_gu, mh.exp_bytes_gu, err, sizeof(err)) != 0 ||
-              hrx_hal_buffer_upload_slice(rt, b_moe_stg_up, (size_t)e * mh.exp_bytes_gu,
+              hrx_hal_buffer_upload_slice(rt, b_moe_stg_up[st.layer], (size_t)e * mh.exp_bytes_gu,
                                           mh.up.data() + (size_t)eid * mh.exp_bytes_gu, mh.exp_bytes_gu, err, sizeof(err)) != 0 ||
-              hrx_hal_buffer_upload_slice(rt, b_moe_stg_down, (size_t)e * mh.exp_bytes_dn,
+              hrx_hal_buffer_upload_slice(rt, b_moe_stg_down[st.layer], (size_t)e * mh.exp_bytes_dn,
                                           mh.down.data() + (size_t)eid * mh.exp_bytes_dn, mh.exp_bytes_dn, err, sizeof(err)) != 0) {
             std::fprintf(stderr, "FATAL moe staging upload layer %d expert %d (eid=%d): %s\n", st.layer, e, eid, err);
             std::exit(1);
@@ -8067,6 +8205,14 @@ int main(int argc, char** argv) {
     jf << "  ]\n";
     jf << "}\n";
     std::printf("[SAVED] %s\n", json_out.c_str());
+  }
+  if (eng.use_moe_slru) {
+    const auto st = eng.moe_slru_cache.stats();
+    const uint64_t tot = eng.moe_slru_dma_uploads + eng.moe_slru_dma_skips;
+    std::printf("[SLRU-MOE] hit_rate=%.1f%% (hits=%llu misses=%llu evict=%llu) | dma_skip=%llu/%llu (%.1f%%)\n",
+                st.hit_rate() * 100.0, (unsigned long long)st.hits, (unsigned long long)st.misses,
+                (unsigned long long)st.evictions, (unsigned long long)eng.moe_slru_dma_skips,
+                (unsigned long long)tot, tot ? (100.0 * eng.moe_slru_dma_skips / tot) : 0.0);
   }
 
   return 0;
