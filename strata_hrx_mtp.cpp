@@ -2250,8 +2250,36 @@ struct Engine {
         if (moe_loc[l] == MOE_STAGING) stg_exec_layers.push_back(l);
       }
       int req_slru_slots = 0;
+      bool slru_auto = true;
       if (const char* es = std::getenv("STRATA_HRX_SLRU_SLOTS")) {
-        if (*es) req_slru_slots = std::max(0, std::atoi(es));
+        if (*es) {
+          if (std::string(es) == "auto") {
+            slru_auto = true;
+          } else {
+            slru_auto = false;
+            req_slru_slots = std::max(0, std::atoi(es));
+          }
+        }
+      }
+      if (slru_auto && !stg_exec_layers.empty() && vram_budget_bytes > 0) {
+        uint64_t min_bytes = 0;
+        uint64_t sum_exp_bytes = 0;
+        for (int l : stg_exec_layers) {
+          const uint64_t eb = moe_host[l].exp_bytes_gu * 2ULL + moe_host[l].exp_bytes_dn;
+          min_bytes += eb * 8ULL;
+          sum_exp_bytes += eb;
+        }
+        const uint64_t avg_eb = sum_exp_bytes / (uint64_t)stg_exec_layers.size();
+        const uint64_t used_base = (uint64_t)total_vram_bytes + min_bytes;
+        if (avg_eb > 0 && vram_budget_bytes > used_base) {
+          const uint64_t avail = vram_budget_bytes - used_base;
+          const uint64_t cap_bytes = std::min<uint64_t>(avail * 9ULL / 10ULL, 1024ULL * 1024ULL * 1024ULL);
+          const uint64_t extra = cap_bytes / avg_eb;
+          if (extra > 0) {
+            const uint64_t max_possible = (uint64_t)stg_exec_layers.size() * 256ULL;
+            req_slru_slots = (int)std::min<uint64_t>((uint64_t)stg_exec_layers.size() * 8ULL + extra, max_possible);
+          }
+        }
       }
       if (req_slru_slots > 0 && !stg_exec_layers.empty()) {
         const int32_t n_stg = (int32_t)stg_exec_layers.size();
@@ -2275,8 +2303,8 @@ struct Engine {
               stg_layer_to_pool[l] = i;
               moe_slru_cap[l] = quotas[(size_t)i];
             }
-            std::printf("[SLRU-MOE] enabled PerLayer layers=%d total_slots=%d (outer=%d+%d)\n",
-                        n_stg, total_slots, outer_front, outer_back);
+            std::printf("[SLRU-MOE] enabled PerLayer%s layers=%d total_slots=%d (outer=%d+%d)\n",
+                        slru_auto ? " (auto)" : "", n_stg, total_slots, outer_front, outer_back);
           }
         }
       }
@@ -2461,10 +2489,32 @@ struct Engine {
         push(list, k_hc_mix_q8, {b_xn, b_hc_up, b_mixed, b_q8_mixed});
       }
 
-      // 6. MoE Router + Shared Gate + Routed Top-8 DP4A + Shared Expert (Q8_0 fused or generic fallback!)
-      bool shexp_q8 = (wmeta.at(pfx + "ffn_gate_shexp.weight").type == GGML_Q8_0 &&
-                       wmeta.at(pfx + "ffn_up_shexp.weight").type == GGML_Q8_0 &&
-                       wmeta.at(pfx + "ffn_down_shexp.weight").type == GGML_Q8_0);
+      // 6. MoE Router + Shared Gate + Routed Top-8 DP4A + Shared Expert (Q8_0/Q5_K/Q4_K fused or generic fallback!)
+      const uint32_t sh_g_t = wmeta.at(pfx + "ffn_gate_shexp.weight").type;
+      const uint32_t sh_u_t = wmeta.at(pfx + "ffn_up_shexp.weight").type;
+      const uint32_t sh_d_t = wmeta.at(pfx + "ffn_down_shexp.weight").type;
+      bool shexp_q8 = (sh_g_t == GGML_Q8_0 && sh_u_t == GGML_Q8_0 && sh_d_t == GGML_Q8_0);
+      const bool allow_shexp_kq = (!std::getenv("STRATA_HRX_SHEXP_KQ_FUSE") || std::string(std::getenv("STRATA_HRX_SHEXP_KQ_FUSE")) != "0");
+      bool shexp_q5k = allow_shexp_kq && use_fuse_v3 && (sh_g_t == GGML_Q5_K && sh_u_t == GGML_Q5_K && sh_d_t == GGML_Q5_K);
+      bool shexp_q4k = allow_shexp_kq && use_fuse_v3 && (sh_g_t == GGML_Q4_K && sh_u_t == GGML_Q4_K && sh_d_t == GGML_Q4_K);
+      bool shexp_kq_fused = (shexp_q5k || shexp_q4k);
+      const char* shexp_kq_suf = shexp_q5k ? "q5_k" : "q4_k";
+      auto emit_shexp_gu = [&]() {
+        if (shexp_q8) {
+          auto* k_sh_gu = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_gu_swiglu_q8_dp4a");
+          push(list, k_sh_gu, {weights.at(pfx + "ffn_gate_shexp.weight"),
+                               weights.at(pfx + "ffn_up_shexp.weight"), b_q8_mixed, b_sh_inter});
+        } else if (shexp_kq_fused) {
+          auto* k_sh_gu = get_kernel("qwen4_shexp_kquant.loom", "",
+                                     std::string("fused_shared_gu_swiglu_") + shexp_kq_suf + "_dp4a");
+          push(list, k_sh_gu, {weights.at(pfx + "ffn_gate_shexp.weight"),
+                               weights.at(pfx + "ffn_up_shexp.weight"), b_q8_mixed, b_sh_inter});
+        } else {
+          emit_dense_gemv(list, pfx + "ffn_gate_shexp.weight", b_mixed, b_ple_val, b_q8_mixed, true);
+          emit_dense_gemv(list, pfx + "ffn_up_shexp.weight", b_mixed, b_moe_out, b_q8_mixed, true);
+          push(list, get_kernel("qwen4_layer_ops_fast.loom", "", "swiglu_f32_512"), {b_ple_val, b_moe_out, b_sh_inter});
+        }
+      };
       const auto& t_router_w = wmeta.at(pfx + "ffn_gate_inp.weight");
       const bool use_fused_router_mwg = use_fuse_v2 && (t_router_w.type == GGML_F32) && (t_router_w.dims[0] == 2048) &&
                                         (t_router_w.dims[1] == 256) &&
@@ -2478,40 +2528,16 @@ struct Engine {
                           weights.at(pfx + "ffn_gate_inp_shexp.weight"),
                           b_mixed, b_topk_ids, b_topk_w, b_shexp_gate,
                           b_router_logits, b_router_cta_ctr});
-        if (shexp_q8) {
-          auto* k_sh_gu = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_gu_swiglu_q8_dp4a");
-          push(list, k_sh_gu, {weights.at(pfx + "ffn_gate_shexp.weight"),
-                               weights.at(pfx + "ffn_up_shexp.weight"), b_q8_mixed, b_sh_inter});
-        } else {
-          emit_dense_gemv(list, pfx + "ffn_gate_shexp.weight", b_mixed, b_ple_val, b_q8_mixed, true);
-          emit_dense_gemv(list, pfx + "ffn_up_shexp.weight", b_mixed, b_moe_out, b_q8_mixed, true);
-          push(list, get_kernel("qwen4_layer_ops_fast.loom", "", "swiglu_f32_512"), {b_ple_val, b_moe_out, b_sh_inter});
-        }
+        emit_shexp_gu();
       } else if (use_fused_router) {
         auto* k_fr = get_kernel("qwen4_layer_ops_fast.loom", "", "fused_router_gemv_topk8_shexp_f32");
         push(list, k_fr, {weights.at(pfx + "ffn_gate_inp.weight"),
                           weights.at(pfx + "ffn_gate_inp_shexp.weight"),
                           b_mixed, b_topk_ids, b_topk_w, b_shexp_gate});
-        if (shexp_q8) {
-          auto* k_sh_gu = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_gu_swiglu_q8_dp4a");
-          push(list, k_sh_gu, {weights.at(pfx + "ffn_gate_shexp.weight"),
-                               weights.at(pfx + "ffn_up_shexp.weight"), b_q8_mixed, b_sh_inter});
-        } else {
-          emit_dense_gemv(list, pfx + "ffn_gate_shexp.weight", b_mixed, b_ple_val, b_q8_mixed, true);
-          emit_dense_gemv(list, pfx + "ffn_up_shexp.weight", b_mixed, b_moe_out, b_q8_mixed, true);
-          push(list, get_kernel("qwen4_layer_ops_fast.loom", "", "swiglu_f32_512"), {b_ple_val, b_moe_out, b_sh_inter});
-        }
+        emit_shexp_gu();
       } else {
         emit_dense_gemv(list, pfx + "ffn_gate_inp.weight", b_mixed, b_router_logits, b_q8_mixed, true);
-        if (shexp_q8) {
-          auto* k_sh_gu = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_gu_swiglu_q8_dp4a");
-          push(list, k_sh_gu, {weights.at(pfx + "ffn_gate_shexp.weight"),
-                               weights.at(pfx + "ffn_up_shexp.weight"), b_q8_mixed, b_sh_inter});
-        } else {
-          emit_dense_gemv(list, pfx + "ffn_gate_shexp.weight", b_mixed, b_ple_val, b_q8_mixed, true);
-          emit_dense_gemv(list, pfx + "ffn_up_shexp.weight", b_mixed, b_moe_out, b_q8_mixed, true);
-          push(list, get_kernel("qwen4_layer_ops_fast.loom", "", "swiglu_f32_512"), {b_ple_val, b_moe_out, b_sh_inter});
-        }
+        emit_shexp_gu();
         const bool use_router_warp = use_fuse_v2 && hrx_hal_runtime_is_gfx12(rt) != 0 &&
                                      (!std::getenv("STRATA_HRX_ROUTER_WARP") || std::string(std::getenv("STRATA_HRX_ROUTER_WARP")) != "0");
         auto* k_router = use_router_warp
@@ -2542,6 +2568,13 @@ struct Engine {
       }
       if (use_fuse_v3 && shexp_q8) {
         auto* k_sh_dn_out = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_down_q8_f32_out");
+        push(ml, k_sh_dn_out, {weights.at(pfx + "ffn_down_shexp.weight"),
+                               b_sh_inter, b_shexp_gate, b_hc_up});
+        if (!use_moe_gu_q8) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
+        push_moe_dn_addsh(ml, dn_type, false, wd, kids, b_topk_w, b_q8_4096, b_hc_up, b_block_out);
+      } else if (shexp_kq_fused) {
+        auto* k_sh_dn_out = get_kernel("qwen4_shexp_kquant.loom", "",
+                                       std::string("fused_shared_down_") + shexp_kq_suf + "_f32_out");
         push(ml, k_sh_dn_out, {weights.at(pfx + "ffn_down_shexp.weight"),
                                b_sh_inter, b_shexp_gate, b_hc_up});
         if (!use_moe_gu_q8) push(ml, k_q4k, {b_moe_inter, b_q8_4096});

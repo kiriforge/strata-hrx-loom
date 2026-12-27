@@ -6115,6 +6115,11 @@ struct DenseTransformerEngine {
            {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
       return;
     }
+    if (l_hd == 128 && layer_kv_type(l) == KV_F16 && env_flag("STRATA_HRX_FA2_HD128_TR_1P", false)) {
+      push(list, get_kernel("prefill_wmma_attn_hd128_transposed_gfx12.loom", ac.str(), "wmma_fa2_gqa_f16kv_hd128_transposed_1p"),
+           {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
+      return;
+    }
     if (l_hd == 128 && layer_kv_type(l) == KV_F16 && env_flag("STRATA_HRX_FA2_HD128_TRANSPOSED", false)) {
       push(list, get_kernel("prefill_wmma_attn_hd128_transposed_gfx12.loom", ac.str(), "wmma_fa2_gqa_f16kv_hd128_transposed"),
            {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
@@ -7941,6 +7946,7 @@ struct DenseTransformerEngine {
           sym == "wmma_fa2_gqa_causal_f16_f16kv" || sym == "wmma_fa2_gqa_causal_f16_q8kv" ||
           sym == "wmma_fa2_gqa_causal_f16_f16kv_hd128" ||
           sym == "wmma_fa2_gqa_f16kv_hd128_transposed" ||
+          sym == "wmma_fa2_gqa_f16kv_hd128_transposed_1p" ||
           sym == "wmma_fa2_gqa_hd512_f16kv" ||
           sym == "wmma_fa2_gqa_hd512_q8kv" ||
           sym == "wmma_fa2_gqa_hd512_q4rot" ||
