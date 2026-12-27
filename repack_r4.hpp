@@ -28,10 +28,16 @@
 //     4-bit code c in 0..15 -> {-31,-26,-22,-18,-14,-10,-6,-2,+2,+6,+10,+14,+18,+22,+26,+31}
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "ggml_quant_tables_all.h"
@@ -180,8 +186,220 @@ inline void repack_iq3s_block_to_rp136(const uint8_t* blk, RepackIq3sBlock& dst)
   }
 }
 
+// Reusable header-only thread pool for block-range repack workloads.
+// Uses (b0, b1) static chunk ranges, zero per-job heap allocation, and keeps
+// worker threads alive across tensors to eliminate std::thread create/join overhead.
+// Calling thread executes chunk 0 while (nt - 1) workers execute chunks 1..nt-1.
+class RepackThreadPool {
+ public:
+  explicit RepackThreadPool(int num_threads = 0) {
+    int total = num_threads > 0 ? num_threads : static_cast<int>(std::thread::hardware_concurrency());
+    if (total < 1) total = 1;
+    int num_workers = total - 1;
+    workers_.reserve(static_cast<size_t>(num_workers));
+    try {
+      for (int i = 0; i < num_workers; ++i) {
+        workers_.emplace_back([this] { worker_loop(); });
+      }
+    } catch (...) {
+      shutdown();
+      throw;
+    }
+  }
+
+  ~RepackThreadPool() noexcept { shutdown(); }
+
+  RepackThreadPool(const RepackThreadPool&) = delete;
+  RepackThreadPool& operator=(const RepackThreadPool&) = delete;
+  RepackThreadPool(RepackThreadPool&&) = delete;
+  RepackThreadPool& operator=(RepackThreadPool&&) = delete;
+
+  int thread_count() const noexcept {
+    return static_cast<int>(workers_.size()) + 1;
+  }
+
+  template <typename Fn>
+  void parallel_for(size_t n_blocks, Fn&& fn, int max_threads = 0) {
+    if (n_blocks == 0) return;
+
+    const int pool_threads = thread_count();
+    int nt = (max_threads > 0 && max_threads < pool_threads) ? max_threads : pool_threads;
+    if (nt < 1) nt = 1;
+
+    // Preserve existing single-thread threshold to avoid wakeup overhead on tiny tensors.
+    if (n_blocks < 1024 || nt == 1 || workers_.empty()) {
+      fn(0, n_blocks);
+      return;
+    }
+    if (static_cast<size_t>(nt) > n_blocks) nt = static_cast<int>(n_blocks);
+
+    const size_t chunk = (n_blocks + static_cast<size_t>(nt) - 1) / static_cast<size_t>(nt);
+    const size_t actual_nt = (n_blocks + chunk - 1) / chunk;
+    if (actual_nt <= 1) {
+      fn(0, n_blocks);
+      return;
+    }
+
+    using FnType = std::remove_reference_t<Fn>;
+    TaskThunk thunk = [](void* ctx, size_t b0, size_t b1) {
+      (*static_cast<FnType*>(ctx))(b0, b1);
+    };
+    void* ctx = static_cast<void*>(std::addressof(fn));
+
+    // Serialize concurrent submissions on the same pool instance.
+    std::lock_guard<std::mutex> call_lk(call_mu_);
+
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      job_thunk_ = thunk;
+      job_ctx_ = ctx;
+      job_n_blocks_ = n_blocks;
+      job_chunk_ = chunk;
+      job_active_workers_ = actual_nt - 1;
+      remaining_workers_ = job_active_workers_;
+      next_worker_idx_ = 0;
+      job_exception_ = nullptr;
+      ++generation_;
+    }
+    cv_work_.notify_all();
+
+    std::exception_ptr caller_ex;
+    try {
+      fn(0, std::min(n_blocks, chunk));
+    } catch (...) {
+      caller_ex = std::current_exception();
+    }
+
+    std::exception_ptr rethrow_ex;
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      if (caller_ex && !job_exception_) {
+        job_exception_ = std::move(caller_ex);
+      }
+      cv_done_.wait(lk, [this] { return remaining_workers_ == 0; });
+      job_thunk_ = nullptr;
+      job_ctx_ = nullptr;
+      rethrow_ex = std::move(job_exception_);
+      job_exception_ = nullptr;
+    }
+
+    if (rethrow_ex) {
+      std::rethrow_exception(rethrow_ex);
+    }
+  }
+
+ private:
+  using TaskThunk = void (*)(void* ctx, size_t b0, size_t b1);
+
+  void shutdown() noexcept {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+    }
+    cv_work_.notify_all();
+    for (auto& w : workers_) {
+      if (w.joinable()) w.join();
+    }
+    workers_.clear();
+  }
+
+  void worker_loop() noexcept {
+    uint64_t seen_gen = 0;
+    for (;;) {
+      TaskThunk thunk = nullptr;
+      void* ctx = nullptr;
+      size_t b0 = 0;
+      size_t b1 = 0;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_work_.wait(lk, [this, seen_gen] { return stop_ || generation_ != seen_gen; });
+        if (stop_) return;
+        seen_gen = generation_;
+        if (next_worker_idx_ >= job_active_workers_) {
+          continue;
+        }
+        const size_t slot = ++next_worker_idx_; // 1..job_active_workers_
+        b0 = slot * job_chunk_;
+        b1 = std::min(job_n_blocks_, b0 + job_chunk_);
+        thunk = job_thunk_;
+        ctx = job_ctx_;
+      }
+
+      std::exception_ptr captured;
+      if (b0 < b1) {
+        try {
+          thunk(ctx, b0, b1);
+        } catch (...) {
+          captured = std::current_exception();
+        }
+      }
+
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (captured && !job_exception_) {
+          job_exception_ = std::move(captured);
+        }
+        if (--remaining_workers_ == 0) {
+          cv_done_.notify_one();
+        }
+      }
+    }
+  }
+
+  std::mutex call_mu_;
+  std::mutex mu_;
+  std::condition_variable cv_work_;
+  std::condition_variable cv_done_;
+  std::vector<std::thread> workers_;
+
+  uint64_t generation_ = 0;
+  bool stop_ = false;
+  TaskThunk job_thunk_ = nullptr;
+  void* job_ctx_ = nullptr;
+  size_t job_n_blocks_ = 0;
+  size_t job_chunk_ = 0;
+  size_t job_active_workers_ = 0;
+  size_t remaining_workers_ = 0;
+  size_t next_worker_idx_ = 0;
+  std::exception_ptr job_exception_;
+};
+
+template <typename Fn>
+inline void dispatch_repack_ranges(size_t n_blocks, Fn fn, int max_threads,
+                                   RepackThreadPool* pool) {
+  if (pool != nullptr) {
+    pool->parallel_for(n_blocks, fn, max_threads);
+    return;
+  }
+  int nt = max_threads > 0 ? max_threads : (int)std::thread::hardware_concurrency();
+  if (nt < 1) nt = 1;
+  if (n_blocks < 1024 || nt == 1) {
+    fn(0, n_blocks);
+    return;
+  }
+  if ((size_t)nt > n_blocks) nt = (int)n_blocks;
+  std::vector<std::thread> ths;
+  ths.reserve((size_t)nt);
+  size_t chunk = (n_blocks + (size_t)nt - 1) / (size_t)nt;
+  try {
+    for (int t = 0; t < nt; ++t) {
+      size_t b0 = (size_t)t * chunk;
+      if (b0 >= n_blocks) break;
+      size_t b1 = std::min(n_blocks, b0 + chunk);
+      ths.emplace_back(fn, b0, b1);
+    }
+  } catch (...) {
+    for (auto& th : ths) {
+      if (th.joinable()) th.join();
+    }
+    throw;
+  }
+  for (auto& th : ths) th.join();
+}
+
 inline bool repack_iq3s_to_rp136_parallel(const uint8_t* src, size_t n_blocks,
-                                          std::vector<uint8_t>& out, int max_threads = 0) {
+                                          std::vector<uint8_t>& out, int max_threads = 0,
+                                          RepackThreadPool* pool = nullptr) {
   out.resize(n_blocks * sizeof(RepackIq3sBlock));
   if (n_blocks == 0) return true;
   auto* dst = reinterpret_cast<RepackIq3sBlock*>(out.data());
@@ -190,23 +408,7 @@ inline bool repack_iq3s_to_rp136_parallel(const uint8_t* src, size_t n_blocks,
       repack_iq3s_block_to_rp136(src + b * kIq3sSrcBlockBytes, dst[b]);
     }
   };
-  int nt = max_threads > 0 ? max_threads : (int)std::thread::hardware_concurrency();
-  if (nt < 1) nt = 1;
-  if (n_blocks < 1024 || nt == 1) {
-    work(0, n_blocks);
-    return true;
-  }
-  if ((size_t)nt > n_blocks) nt = (int)n_blocks;
-  std::vector<std::thread> ths;
-  ths.reserve((size_t)nt);
-  size_t chunk = (n_blocks + (size_t)nt - 1) / (size_t)nt;
-  for (int t = 0; t < nt; ++t) {
-    size_t b0 = (size_t)t * chunk;
-    if (b0 >= n_blocks) break;
-    size_t b1 = std::min(n_blocks, b0 + chunk);
-    ths.emplace_back(work, b0, b1);
-  }
-  for (auto& th : ths) th.join();
+  dispatch_repack_ranges(n_blocks, work, max_threads, pool);
   return true;
 }
 
@@ -343,7 +545,8 @@ inline void repack_iq3xxs_block_to_rp136(const uint8_t* blk, RepackIq3xxsBlock& 
 
 template <typename DstBlock, typename Fn>
 inline bool repack_blocks_parallel(const uint8_t* src, size_t src_blk_bytes, size_t n_blocks,
-                                   std::vector<uint8_t>& out, Fn fn, int max_threads = 0) {
+                                   std::vector<uint8_t>& out, Fn fn, int max_threads = 0,
+                                   RepackThreadPool* pool = nullptr) {
   out.resize(n_blocks * sizeof(DstBlock));
   if (n_blocks == 0) return true;
   auto* dst = reinterpret_cast<DstBlock*>(out.data());
@@ -352,36 +555,23 @@ inline bool repack_blocks_parallel(const uint8_t* src, size_t src_blk_bytes, siz
       fn(src + b * src_blk_bytes, dst[b]);
     }
   };
-  int nt = max_threads > 0 ? max_threads : (int)std::thread::hardware_concurrency();
-  if (nt < 1) nt = 1;
-  if (n_blocks < 1024 || nt == 1) {
-    work(0, n_blocks);
-    return true;
-  }
-  if ((size_t)nt > n_blocks) nt = (int)n_blocks;
-  std::vector<std::thread> ths;
-  ths.reserve((size_t)nt);
-  size_t chunk = (n_blocks + (size_t)nt - 1) / (size_t)nt;
-  for (int t = 0; t < nt; ++t) {
-    size_t b0 = (size_t)t * chunk;
-    if (b0 >= n_blocks) break;
-    size_t b1 = std::min(n_blocks, b0 + chunk);
-    ths.emplace_back(work, b0, b1);
-  }
-  for (auto& th : ths) th.join();
+  dispatch_repack_ranges(n_blocks, work, max_threads, pool);
   return true;
 }
 
 inline bool repack_iq2s_to_rp108_parallel(const uint8_t* src, size_t n_blocks,
-                                          std::vector<uint8_t>& out, int max_threads = 0) {
+                                          std::vector<uint8_t>& out, int max_threads = 0,
+                                          RepackThreadPool* pool = nullptr) {
   return repack_blocks_parallel<RepackIq2sBlock>(src, kIq2sSrcBlockBytes, n_blocks, out,
-                                                 repack_iq2s_block_to_rp108, max_threads);
+                                                 repack_iq2s_block_to_rp108, max_threads, pool);
 }
 
 inline bool repack_iq3xxs_to_rp136_parallel(const uint8_t* src, size_t n_blocks,
-                                            std::vector<uint8_t>& out, int max_threads = 0) {
+                                            std::vector<uint8_t>& out, int max_threads = 0,
+                                            RepackThreadPool* pool = nullptr) {
   return repack_blocks_parallel<RepackIq3xxsBlock>(src, kIq3xxsSrcBlockBytes, n_blocks, out,
-                                                   repack_iq3xxs_block_to_rp136, max_threads);
+                                                   repack_iq3xxs_block_to_rp136, max_threads,
+                                                   pool);
 }
 
 inline bool dequant_rp_iq2s_row_f32(const uint8_t* src, size_t cols, float* out) noexcept {

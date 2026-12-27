@@ -3,6 +3,7 @@
 #include "hrx_kernel_cache.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,6 +138,12 @@ static int fail_loomc_result(const loomc_result_t* res, const char* stage,
   return -1;
 }
 
+typedef struct hrx_loom_cache_entry_t {
+  char* path;
+  uint8_t* bytes;
+  size_t len;
+} hrx_loom_cache_entry_t;
+
 struct hrx_hal_runtime_t {
   iree_async_proactor_pool_t* proactor_pool;
   iree_async_frontier_tracker_t* frontier_tracker;
@@ -156,6 +163,19 @@ struct hrx_hal_runtime_t {
   const iree_hal_executable_target_t* executable_target;
   loomc_compiler_t* compiler;
   loomc_pass_program_t* pipeline;
+  // Pre-resolved kernel cache metadata (avoids repeated getenv/_stat64 per kernel).
+  int kcache_enabled;
+  int kcache_dir_ready;
+  char kcache_dir[1024];
+  char kcache_target_key[256];
+  char kcache_ver_buf[256];
+  // In-memory cache of .loom source files (owned until hrx_hal_runtime_destroy).
+  hrx_loom_cache_entry_t* loom_cache;
+  size_t loom_cache_count;
+  size_t loom_cache_cap;
+  // Reusable timeline semaphore for synchronous load-time uploads (single-threaded).
+  iree_hal_semaphore_t* upload_sem;
+  uint64_t upload_sem_val;
 };
 
 struct hrx_hal_kernel_t {
@@ -204,6 +224,48 @@ static uint8_t* read_entire_file(const char* path, size_t* out_size) {
   }
   *out_size = (size_t)sz;
   return buf;
+}
+
+static int loom_cache_get(hrx_hal_runtime_t* rt, const char* path,
+                          const uint8_t** out_bytes, size_t* out_len) {
+  *out_bytes = NULL;
+  *out_len = 0;
+  for (size_t i = 0; i < rt->loom_cache_count; ++i) {
+    if (strcmp(rt->loom_cache[i].path, path) == 0) {
+      *out_bytes = rt->loom_cache[i].bytes;
+      *out_len = rt->loom_cache[i].len;
+      return 0;
+    }
+  }
+  size_t len = 0;
+  uint8_t* bytes = read_entire_file(path, &len);
+  if (!bytes) return -1;
+  size_t plen = strlen(path);
+  char* pcopy = (char*)malloc(plen + 1);
+  if (!pcopy) {
+    free(bytes);
+    return -1;
+  }
+  memcpy(pcopy, path, plen + 1);
+  if (rt->loom_cache_count == rt->loom_cache_cap) {
+    size_t ncap = rt->loom_cache_cap ? rt->loom_cache_cap * 2 : 16;
+    hrx_loom_cache_entry_t* ne = (hrx_loom_cache_entry_t*)realloc(
+        rt->loom_cache, ncap * sizeof(*ne));
+    if (!ne) {
+      free(pcopy);
+      free(bytes);
+      return -1;
+    }
+    rt->loom_cache = ne;
+    rt->loom_cache_cap = ncap;
+  }
+  rt->loom_cache[rt->loom_cache_count].path = pcopy;
+  rt->loom_cache[rt->loom_cache_count].bytes = bytes;
+  rt->loom_cache[rt->loom_cache_count].len = len;
+  rt->loom_cache_count++;
+  *out_bytes = bytes;
+  *out_len = len;
+  return 0;
 }
 
 int hrx_hal_runtime_create(const char* device_uri,
@@ -426,20 +488,41 @@ int hrx_hal_runtime_create(const char* device_uri,
   }
   loomc_result_release(res);
 
-  {
-    char cache_dir[1024];
-    if (hrx_kcache_resolve_dir(cache_dir, sizeof(cache_dir))) {
-      (void)hrx_kcache_cleanup_stale_tmp(cache_dir);
-      uint64_t max_mb = HRX_KCACHE_DEFAULT_MAX_MB;
-      const char* env_max = getenv("STRATA_HRX_KCACHE_MAX_MB");
-      if (env_max && env_max[0] != '\0') {
-        char* endp = NULL;
-        unsigned long long v = strtoull(env_max, &endp, 10);
-        if (endp && *endp == '\0') max_mb = (uint64_t)v;
-      }
-      if (max_mb > 0) {
-        (void)hrx_kcache_prune_dir(cache_dir, max_mb * 1024ULL * 1024ULL);
-      }
+  hrx_hal_runtime_target_key(rt, rt->kcache_target_key, sizeof(rt->kcache_target_key));
+  if (hrx_kcache_resolve_dir(rt->kcache_dir, sizeof(rt->kcache_dir))) {
+    rt->kcache_enabled = 1;
+    rt->kcache_dir_ready = 0;
+#ifdef STRATA_HRX_VERSION
+    const char* base_ver = STRATA_HRX_VERSION;
+#else
+    const char* base_ver = "0.3.0";
+#endif
+#ifdef STRATA_HRX_LOOMC_PATH
+    const char* loomc_lib_path = STRATA_HRX_LOOMC_PATH;
+#else
+    const char* loomc_lib_path = "";
+#endif
+#ifdef STRATA_HRX_IREE_PATH
+    const char* iree_lib_path = STRATA_HRX_IREE_PATH;
+#else
+    const char* iree_lib_path = "";
+#endif
+    char loomc_fp[64], iree_fp[64];
+    hrx_kcache_file_fingerprint(loomc_lib_path, loomc_fp, sizeof(loomc_fp));
+    hrx_kcache_file_fingerprint(iree_lib_path, iree_fp, sizeof(iree_fp));
+    snprintf(rt->kcache_ver_buf, sizeof(rt->kcache_ver_buf),
+             "%s|kcache-v2|prepared-low|loomc=%s|iree=%s",
+             base_ver, loomc_fp, iree_fp);
+    (void)hrx_kcache_cleanup_stale_tmp(rt->kcache_dir);
+    uint64_t max_mb = HRX_KCACHE_DEFAULT_MAX_MB;
+    const char* env_max = getenv("STRATA_HRX_KCACHE_MAX_MB");
+    if (env_max && env_max[0] != '\0') {
+      char* endp = NULL;
+      unsigned long long v = strtoull(env_max, &endp, 10);
+      if (endp && *endp == '\0') max_mb = (uint64_t)v;
+    }
+    if (max_mb > 0) {
+      (void)hrx_kcache_prune_dir(rt->kcache_dir, max_mb * 1024ULL * 1024ULL);
     }
   }
 
@@ -449,6 +532,12 @@ int hrx_hal_runtime_create(const char* device_uri,
 
 void hrx_hal_runtime_destroy(hrx_hal_runtime_t* rt) {
   if (!rt) return;
+  for (size_t i = 0; i < rt->loom_cache_count; ++i) {
+    free(rt->loom_cache[i].path);
+    free(rt->loom_cache[i].bytes);
+  }
+  free(rt->loom_cache);
+  iree_hal_semaphore_release(rt->upload_sem);
   loomc_pass_program_release(rt->pipeline);
   loomc_compiler_release(rt->compiler);
   loomc_target_profile_release(rt->profile);
@@ -505,44 +594,22 @@ int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
     return -1;
   }
   size_t src_len = 0;
-  uint8_t* src_bytes = read_entire_file(loom_path, &src_len);
-  if (!src_bytes) {
+  const uint8_t* src_bytes = NULL;
+  if (loom_cache_get(rt, loom_path, &src_bytes, &src_len) != 0 || !src_bytes) {
     if (err_buf && err_cap > 0) {
       snprintf(err_buf, err_cap, "failed to read loom source: %s", loom_path);
     }
     return -1;
   }
 
-  char cache_dir[1024];
   char cache_path[1088];
-  int cache_enabled = hrx_kcache_resolve_dir(cache_dir, sizeof(cache_dir));
+  int cache_enabled = rt->kcache_enabled;
   if (cache_enabled) {
-    char target_key[256];
     char key_hex[33];
-    hrx_hal_runtime_target_key(rt, target_key, sizeof(target_key));
-#ifdef STRATA_HRX_VERSION
-    const char* base_ver = STRATA_HRX_VERSION;
-#else
-    const char* base_ver = "0.3.0";
-#endif
-#ifdef STRATA_HRX_LOOMC_PATH
-    const char* loomc_lib_path = STRATA_HRX_LOOMC_PATH;
-#else
-    const char* loomc_lib_path = "";
-#endif
-#ifdef STRATA_HRX_IREE_PATH
-    const char* iree_lib_path = STRATA_HRX_IREE_PATH;
-#else
-    const char* iree_lib_path = "";
-#endif
-    char loomc_fp[64], iree_fp[64], ver_buf[256];
-    hrx_kcache_file_fingerprint(loomc_lib_path, loomc_fp, sizeof(loomc_fp));
-    hrx_kcache_file_fingerprint(iree_lib_path, iree_fp, sizeof(iree_fp));
-    snprintf(ver_buf, sizeof(ver_buf), "%s|kcache-v2|prepared-low|loomc=%s|iree=%s",
-             base_ver, loomc_fp, iree_fp);
-    hrx_kcache_make_key(ver_buf, target_key, kernel_symbol, config_text,
+    hrx_kcache_make_key(rt->kcache_ver_buf, rt->kcache_target_key,
+                        kernel_symbol, config_text,
                         src_bytes, src_len, key_hex, sizeof(key_hex));
-    if (hrx_kcache_build_path(cache_dir, key_hex, cache_path, sizeof(cache_path)) != 0) {
+    if (hrx_kcache_build_path(rt->kcache_dir, key_hex, cache_path, sizeof(cache_path)) != 0) {
       cache_enabled = 0;
     }
   }
@@ -579,7 +646,6 @@ int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
             if (out_load_ms) *out_load_ms = (tc1 - tc0) / 1000.0;
             if (out_hsaco_bytes) *out_hsaco_bytes = cached_len;
             *out_kernel = ck;
-            free(src_bytes);
             return 0;
           }
         }
@@ -870,9 +936,26 @@ int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
   st = iree_hal_executable_lookup_function_by_name(
       exec, iree_make_cstring_view(kernel_symbol), &fn);
   if (iree_status_is_ok(st) && cache_enabled) {
-    (void)hrx_kcache_write_atomic(cache_dir, cache_path, gx, gy, gz,
-                                  (const uint8_t*)contents.data,
-                                  contents.data_length);
+    if (!rt->kcache_dir_ready) {
+      if (hrx_kcache_mkdir_p(rt->kcache_dir) == 0) {
+        rt->kcache_dir_ready = 1;
+      }
+    }
+    if (rt->kcache_dir_ready) {
+      errno = 0;
+      if (hrx_kcache_write_atomic_no_mkdir(cache_path, gx, gy, gz,
+                                           (const uint8_t*)contents.data,
+                                           contents.data_length) != 0 &&
+          errno == ENOENT) {
+        rt->kcache_dir_ready = 0;
+        if (hrx_kcache_mkdir_p(rt->kcache_dir) == 0) {
+          rt->kcache_dir_ready = 1;
+          (void)hrx_kcache_write_atomic_no_mkdir(cache_path, gx, gy, gz,
+                                                 (const uint8_t*)contents.data,
+                                                 contents.data_length);
+        }
+      }
+    }
   }
   loomc_allocator_free(lalloc, (void*)contents.data);
   double t5 = now_us();
@@ -905,7 +988,6 @@ done:
   loomc_module_release(mod);
   loomc_source_release(src);
   free(specs);
-  free(src_bytes);
   return rc;
 }
 
@@ -1234,6 +1316,20 @@ static int validate_buf_range(const hrx_hal_buffer_t* buf, size_t offset,
   return 0;
 }
 
+static int ensure_upload_sem(hrx_hal_runtime_t* rt, char* err_buf, size_t err_cap) {
+  if (rt->upload_sem) return 0;
+  iree_status_t st = iree_hal_semaphore_create(
+      rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
+      IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &rt->upload_sem);
+  if (!iree_status_is_ok(st)) {
+    rt->upload_sem = NULL;
+    rt->upload_sem_val = 0;
+    return fail_status(st, "sem_create_upload", err_buf, err_cap);
+  }
+  rt->upload_sem_val = 0;
+  return 0;
+}
+
 int hrx_hal_buffer_upload(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
                           const void* src, size_t byte_size, char* err_buf,
                           size_t err_cap) {
@@ -1244,25 +1340,26 @@ int hrx_hal_buffer_upload(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
   if (validate_buf_range(buf, 0, byte_size, "hrx_hal_buffer_upload", err_buf, err_cap) != 0) {
     return -1;
   }
-  iree_hal_semaphore_t* sem = NULL;
-  iree_status_t st = iree_hal_semaphore_create(
-      rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
-      IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &sem);
-  if (!iree_status_is_ok(st)) {
-    return fail_status(st, "sem_create_upload", err_buf, err_cap);
+  if (ensure_upload_sem(rt, err_buf, err_cap) != 0) {
+    return -1;
   }
-  uint64_t val = 1;
-  iree_hal_semaphore_list_t sig = {1, &sem, &val};
+  uint64_t val = rt->upload_sem_val + 1;
+  iree_hal_semaphore_list_t sig = {1, &rt->upload_sem, &val};
   iree_hal_queue_t* q = (hrx_hal_fast_sync_io() && rt->dispatch_queue_has_transfer)
                             ? rt->dispatch_queue
                             : rt->transfer_queue;
-  st = iree_hal_queue_upload_linear(q,
-                                    iree_hal_semaphore_list_empty(), sig, src,
-                                    buf->handle, 0, byte_size, NULL);
+  iree_status_t st = iree_hal_queue_upload_linear(
+      q, iree_hal_semaphore_list_empty(), sig, src,
+      buf->handle, 0, byte_size, NULL);
   if (iree_status_is_ok(st)) {
-    st = hrx_hal_sync_wait_sz(sem, 1, byte_size);
+    rt->upload_sem_val = val;
+    st = hrx_hal_sync_wait_sz(rt->upload_sem, val, byte_size);
+    if (!iree_status_is_ok(st)) {
+      iree_hal_semaphore_release(rt->upload_sem);
+      rt->upload_sem = NULL;
+      rt->upload_sem_val = 0;
+    }
   }
-  iree_hal_semaphore_release(sem);
   if (!iree_status_is_ok(st)) {
     return fail_status(st, "buffer_upload", err_buf, err_cap);
   }
@@ -1300,6 +1397,76 @@ int hrx_hal_buffer_download(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
   iree_hal_semaphore_release(sem);
   if (!iree_status_is_ok(st)) {
     return fail_status(st, "buffer_download", err_buf, err_cap);
+  }
+  return 0;
+}
+
+int hrx_hal_buffers_download_batch(hrx_hal_runtime_t* rt,
+                                   const hrx_hal_host_read_t* reads,
+                                   size_t read_count,
+                                   char* err_buf, size_t err_cap) {
+  if (!rt) {
+    write_err(err_buf, err_cap, "hrx_hal_buffers_download_batch: NULL runtime");
+    return -1;
+  }
+  if (read_count == 0) return 0;
+  if (!reads || read_count > HRX_HAL_MAX_HOST_READS) {
+    write_err(err_buf, err_cap, "hrx_hal_buffers_download_batch: invalid argument");
+    return -1;
+  }
+  iree_hal_transfer_region_t d_regions[HRX_HAL_MAX_HOST_READS];
+  iree_hal_transfer_operation_t d_ops[HRX_HAL_MAX_HOST_READS];
+  memset(d_regions, 0, sizeof(d_regions));
+  memset(d_ops, 0, sizeof(d_ops));
+  size_t op_count = 0;
+  size_t total_bytes = 0;
+  for (size_t i = 0; i < read_count; ++i) {
+    if (reads[i].byte_size == 0) continue;
+    if (!reads[i].dst) {
+      write_err(err_buf, err_cap, "hrx_hal_buffers_download_batch: NULL dst");
+      return -1;
+    }
+    if (validate_buf_range(reads[i].buffer, reads[i].src_offset, reads[i].byte_size,
+                           "hrx_hal_buffers_download_batch", err_buf, err_cap) != 0) {
+      return -1;
+    }
+    d_regions[op_count].row_length = reads[i].byte_size;
+    d_regions[op_count].row_count = 1;
+    d_regions[op_count].slice_count = 1;
+    d_ops[op_count].type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD;
+    d_ops[op_count].download.source_buffer = reads[i].buffer->handle;
+    d_ops[op_count].download.source_offset = reads[i].src_offset;
+    d_ops[op_count].download.target = reads[i].dst;
+    d_ops[op_count].download.region = &d_regions[op_count];
+    op_count++;
+    if (reads[i].byte_size > SIZE_MAX - total_bytes) {
+      total_bytes = SIZE_MAX;
+    } else {
+      total_bytes += reads[i].byte_size;
+    }
+  }
+  if (op_count == 0) return 0;
+
+  iree_hal_semaphore_t* sem = NULL;
+  iree_status_t st = iree_hal_semaphore_create(
+      rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
+      IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &sem);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "sem_create_download_batch", err_buf, err_cap);
+  }
+  uint64_t val = 1;
+  iree_hal_semaphore_list_t sig = {1, &sem, &val};
+  iree_hal_queue_t* q = (hrx_hal_fast_sync_io() && rt->dispatch_queue_has_transfer)
+                            ? rt->dispatch_queue
+                            : rt->transfer_queue;
+  st = iree_hal_queue_transfer(q, iree_hal_semaphore_list_empty(), sig,
+                               op_count, d_ops, NULL);
+  if (iree_status_is_ok(st)) {
+    st = hrx_hal_sync_wait_sz(sem, 1, total_bytes);
+  }
+  iree_hal_semaphore_release(sem);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "buffers_download_batch", err_buf, err_cap);
   }
   return 0;
 }
@@ -1486,25 +1653,26 @@ int hrx_hal_buffer_upload_slice(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
   if (validate_buf_range(buf, dst_offset, byte_size, "hrx_hal_buffer_upload_slice", err_buf, err_cap) != 0) {
     return -1;
   }
-  iree_hal_semaphore_t* sem = NULL;
-  iree_status_t st = iree_hal_semaphore_create(
-      rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
-      IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &sem);
-  if (!iree_status_is_ok(st)) {
-    return fail_status(st, "sem_create_upload_slice", err_buf, err_cap);
+  if (ensure_upload_sem(rt, err_buf, err_cap) != 0) {
+    return -1;
   }
-  uint64_t val = 1;
-  iree_hal_semaphore_list_t sig = {1, &sem, &val};
+  uint64_t val = rt->upload_sem_val + 1;
+  iree_hal_semaphore_list_t sig = {1, &rt->upload_sem, &val};
   iree_hal_queue_t* q = (hrx_hal_fast_sync_io() && rt->dispatch_queue_has_transfer)
                             ? rt->dispatch_queue
                             : rt->transfer_queue;
-  st = iree_hal_queue_upload_linear(q,
-                                    iree_hal_semaphore_list_empty(), sig, src,
-                                    buf->handle, dst_offset, byte_size, NULL);
+  iree_status_t st = iree_hal_queue_upload_linear(
+      q, iree_hal_semaphore_list_empty(), sig, src,
+      buf->handle, dst_offset, byte_size, NULL);
   if (iree_status_is_ok(st)) {
-    st = hrx_hal_sync_wait_sz(sem, 1, byte_size);
+    rt->upload_sem_val = val;
+    st = hrx_hal_sync_wait_sz(rt->upload_sem, val, byte_size);
+    if (!iree_status_is_ok(st)) {
+      iree_hal_semaphore_release(rt->upload_sem);
+      rt->upload_sem = NULL;
+      rt->upload_sem_val = 0;
+    }
   }
-  iree_hal_semaphore_release(sem);
   if (!iree_status_is_ok(st)) {
     return fail_status(st, "buffer_upload_slice", err_buf, err_cap);
   }
@@ -1857,17 +2025,17 @@ int hrx_hal_cmdbuf_execute(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
   return 0;
 }
 
-int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
-                             const hrx_hal_host_write_t* writes, size_t write_count,
-                             hrx_hal_buffer_t* read_buffer, void* read_dst, size_t read_size,
-                             char* err_buf, size_t err_cap) {
+int hrx_hal_cmdbuf_submit_io_multi(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
+                                   const hrx_hal_host_write_t* writes, size_t write_count,
+                                   const hrx_hal_host_read_t* reads, size_t read_count,
+                                   char* err_buf, size_t err_cap) {
   if (!rt || !c || !writes || !write_count || write_count > HRX_HAL_MAX_HOST_WRITES ||
-      (read_size > 0 && (!read_buffer || !read_dst))) {
-    write_err(err_buf, err_cap, "hrx_hal_cmdbuf_submit_io: invalid argument");
+      read_count > HRX_HAL_MAX_HOST_READS || (read_count > 0 && !reads)) {
+    write_err(err_buf, err_cap, "hrx_hal_cmdbuf_submit_io_multi: invalid argument");
     return -1;
   }
   if (c->io_pending) {
-    write_err(err_buf, err_cap, "hrx_hal_cmdbuf_submit_io: previous submission not waited for");
+    write_err(err_buf, err_cap, "hrx_hal_cmdbuf_submit_io_multi: previous submission not waited for");
     return -1;
   }
   iree_hal_transfer_region_t regions[HRX_HAL_MAX_HOST_WRITES];
@@ -1876,8 +2044,8 @@ int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
   memset(ops, 0, sizeof(ops));
   for (size_t i = 0; i < write_count; ++i) {
     if (!writes[i].src || !writes[i].byte_size ||
-        validate_buf_range(writes[i].buffer, 0, writes[i].byte_size, "hrx_hal_cmdbuf_submit_io(write)", err_buf, err_cap) != 0) {
-      if (!writes[i].src || !writes[i].byte_size) write_err(err_buf, err_cap, "hrx_hal_cmdbuf_submit_io: empty write");
+        validate_buf_range(writes[i].buffer, 0, writes[i].byte_size, "hrx_hal_cmdbuf_submit_io_multi(write)", err_buf, err_cap) != 0) {
+      if (!writes[i].src || !writes[i].byte_size) write_err(err_buf, err_cap, "hrx_hal_cmdbuf_submit_io_multi: empty write");
       return -1;
     }
     regions[i].row_length = writes[i].byte_size;
@@ -1889,10 +2057,34 @@ int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
     ops[i].upload.target_offset = 0;
     ops[i].upload.region = &regions[i];
   }
-  if (read_size > 0 &&
-      validate_buf_range(read_buffer, 0, read_size, "hrx_hal_cmdbuf_submit_io(read)", err_buf, err_cap) != 0) return -1;
 
-  // upload (v1) -> execute (v2) [-> download (v3)]; default (NULL) transfer barriers keep system visibility on both ends.
+  iree_hal_transfer_region_t d_regions[HRX_HAL_MAX_HOST_READS];
+  iree_hal_transfer_operation_t d_ops[HRX_HAL_MAX_HOST_READS];
+  memset(d_regions, 0, sizeof(d_regions));
+  memset(d_ops, 0, sizeof(d_ops));
+  size_t d_count = 0;
+  for (size_t i = 0; i < read_count; ++i) {
+    if (reads[i].byte_size == 0) continue;
+    if (!reads[i].dst) {
+      write_err(err_buf, err_cap, "hrx_hal_cmdbuf_submit_io_multi: NULL read dst");
+      return -1;
+    }
+    if (validate_buf_range(reads[i].buffer, reads[i].src_offset, reads[i].byte_size,
+                           "hrx_hal_cmdbuf_submit_io_multi(read)", err_buf, err_cap) != 0) {
+      return -1;
+    }
+    d_regions[d_count].row_length = reads[i].byte_size;
+    d_regions[d_count].row_count = 1;
+    d_regions[d_count].slice_count = 1;
+    d_ops[d_count].type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD;
+    d_ops[d_count].download.source_buffer = reads[i].buffer->handle;
+    d_ops[d_count].download.source_offset = reads[i].src_offset;
+    d_ops[d_count].download.target = reads[i].dst;
+    d_ops[d_count].download.region = &d_regions[d_count];
+    d_count++;
+  }
+
+  // upload (v1) -> execute (v2) [-> download batch (v3)]; default (NULL) transfer barriers keep system visibility on both ends.
   // Use dispatch_queue for per-token synchronous IO when STRATA_HRX_IO_SAME_QUEUE=1 (default) to avoid
   // 2 cross-queue semaphore handoffs (~0.68 ms/tok on Muse-30B-IQ3_XXS) while keeping transfer_queue distinct for async H2D streaming.
   static int io_same_queue_cached = -1;
@@ -1915,13 +2107,13 @@ int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
     st = iree_hal_queue_execute(rt->dispatch_queue, s1, s2, c->cmd,
                                 iree_hal_buffer_binding_table_empty(), IREE_HAL_QUEUE_EXECUTE_FLAG_NONE);
   }
-  if (iree_status_is_ok(st) && read_size > 0) {
+  if (iree_status_is_ok(st) && d_count > 0) {
     accepted = v2;
     stage = "io_download";
-    st = iree_hal_queue_download_linear(io_q, s2, s3, read_buffer->handle, 0, read_dst, read_size, NULL);
+    st = iree_hal_queue_transfer(io_q, s2, s3, d_count, d_ops, NULL);
   }
   if (iree_status_is_ok(st)) {
-    uint64_t done_v = (read_size > 0) ? v3 : v2;
+    uint64_t done_v = (d_count > 0) ? v3 : v2;
     c->timeline = done_v;
     c->io_pending = done_v;
     return 0;
@@ -1932,6 +2124,30 @@ int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
   }
   c->timeline = accepted;
   return fail_status(st, stage, err_buf, err_cap);
+}
+
+int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
+                             const hrx_hal_host_write_t* writes, size_t write_count,
+                             hrx_hal_buffer_t* read_buffer, void* read_dst, size_t read_size,
+                             char* err_buf, size_t err_cap) {
+  if (read_size > 0 && (!read_buffer || !read_dst)) {
+    write_err(err_buf, err_cap, "hrx_hal_cmdbuf_submit_io: invalid argument");
+    return -1;
+  }
+  hrx_hal_host_read_t r = {read_buffer, 0, read_dst, read_size};
+  return hrx_hal_cmdbuf_submit_io_multi(rt, c, writes, write_count,
+                                        read_size > 0 ? &r : NULL,
+                                        read_size > 0 ? 1 : 0,
+                                        err_buf, err_cap);
+}
+
+int hrx_hal_cmdbuf_execute_io_multi(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
+                                    const hrx_hal_host_write_t* writes, size_t write_count,
+                                    const hrx_hal_host_read_t* reads, size_t read_count,
+                                    double* out_total_us, char* err_buf, size_t err_cap) {
+  int rc = hrx_hal_cmdbuf_submit_io_multi(rt, c, writes, write_count,
+                                          reads, read_count, err_buf, err_cap);
+  return rc != 0 ? rc : hrx_hal_cmdbuf_wait_io(rt, c, out_total_us, err_buf, err_cap);
 }
 
 int hrx_hal_cmdbuf_wait_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,

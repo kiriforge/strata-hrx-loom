@@ -2,7 +2,6 @@
 // Portability: All shapes externalized via config.def (@vis.*).
 // Strictly Wave32 & Wave64 safe (LDS reductions, no wave-width assumptions).
 
-config.def @vis.n_tok = 4 : index
 config.def @vis.dim = 128 : index
 config.def @vis.rows = 128 : index
 config.def @vis.cols = 128 : index
@@ -18,10 +17,9 @@ config.def @vis.cls_skip = 0 : index
 // meta[0] = f32 eps (as raw bits via f32 view)
 // ===========================================================================
 kernel.def @vis_layernorm_f32() {
-  %n_tok = config.get @vis.n_tok : index
   %c1 = index.constant 1 : index
   %wg = index.constant 64 : index
-  kernel.launch.config workgroups(%n_tok, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
 } launch(%x_buf: buffer, %w_buf: buffer, %b_buf: buffer, %out_buf: buffer, %meta_buf: buffer) {
   %dim = config.get @vis.dim : index
   %c0 = index.constant 0 : index
@@ -117,14 +115,13 @@ kernel.def @vis_layernorm_f32() {
 // 2. Add Bias In-Place: x[t, i] += b[i]
 // ===========================================================================
 kernel.def @vis_add_bias_f32() {
-  %n_tok = config.get @vis.n_tok : index
   %dim = config.get @vis.dim : index
   %c1 = index.constant 1 : index
   %c127 = index.constant 127 : index
   %wg = index.constant 128 : index
   %gxp = index.add %dim, %c127 : index
   %gx = index.div %gxp, %wg : index
-  kernel.launch.config workgroups(%gx, %n_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
 } launch(%x_buf: buffer, %b_buf: buffer) {
   %dim = config.get @vis.dim : index
   %c0 = index.constant 0 : index
@@ -156,14 +153,13 @@ kernel.def @vis_add_bias_f32() {
 // 3. Add Pos-Embd / Residual In-Place: x[t, i] += y[t, i]
 // ===========================================================================
 kernel.def @vis_add_tensor_f32() {
-  %n_tok = config.get @vis.n_tok : index
   %dim = config.get @vis.dim : index
   %c1 = index.constant 1 : index
   %c127 = index.constant 127 : index
   %wg = index.constant 128 : index
   %gxp = index.add %dim, %c127 : index
   %gx = index.div %gxp, %wg : index
-  kernel.launch.config workgroups(%gx, %n_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
 } launch(%x_buf: buffer, %y_buf: buffer) {
   %dim = config.get @vis.dim : index
   %c0 = index.constant 0 : index
@@ -195,14 +191,13 @@ kernel.def @vis_add_tensor_f32() {
 //    tanh(u) = (1 - exp(-2u)) / (1 + exp(-2u)) using clamp for numerical stability
 // ===========================================================================
 kernel.def @vis_gelu_tanh_f32() {
-  %n_tok = config.get @vis.n_tok : index
   %dim = config.get @vis.dim : index
   %c1 = index.constant 1 : index
   %c127 = index.constant 127 : index
   %wg = index.constant 128 : index
   %gxp = index.add %dim, %c127 : index
   %gx = index.div %gxp, %wg : index
-  kernel.launch.config workgroups(%gx, %n_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
 } launch(%x_buf: buffer) {
   %dim = config.get @vis.dim : index
   %c0 = index.constant 0 : index
@@ -251,7 +246,6 @@ kernel.def @vis_gelu_tanh_f32() {
 // 5. Batched Linear Projection (F32 weights): out[t, r] = sum_k x[t, k] * w[r, k]
 // ===========================================================================
 kernel.def @vis_gemm_f32() {
-  %n_tok = config.get @vis.n_tok : index
   %rows = config.get @vis.rows : index
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
@@ -259,7 +253,7 @@ kernel.def @vis_gemm_f32() {
   %wg = index.constant 128 : index
   %gxp = index.add %rows, %c3 : index
   %gx = index.div %gxp, %c4 : index
-  kernel.launch.config workgroups(%gx, %n_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
 } launch(%w_buf: buffer, %x_buf: buffer, %out_buf: buffer) {
   %rows = config.get @vis.rows : index
   %cols = config.get @vis.cols : index
@@ -328,7 +322,6 @@ kernel.def @vis_gemm_f32() {
 // 6. Batched Linear Projection (F16 weights): out[t, r] = sum_k x[t, k] * f16(w[r, k])
 // ===========================================================================
 kernel.def @vis_gemm_f16() {
-  %n_tok = config.get @vis.n_tok : index
   %rows = config.get @vis.rows : index
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
@@ -336,7 +329,7 @@ kernel.def @vis_gemm_f16() {
   %wg = index.constant 128 : index
   %gxp = index.add %rows, %c3 : index
   %gx = index.div %gxp, %c4 : index
-  kernel.launch.config workgroups(%gx, %n_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
 } launch(%w_buf: buffer, %x_buf: buffer, %out_buf: buffer) {
   %rows = config.get @vis.rows : index
   %cols = config.get @vis.cols : index
@@ -407,7 +400,6 @@ kernel.def @vis_gemm_f16() {
 // 7. Batched Linear Projection (Q8_0 weights): out[t, r] = sum_k x[t, k] * q8_0(w[r, k])
 // ===========================================================================
 kernel.def @vis_gemm_q8_0() {
-  %n_tok = config.get @vis.n_tok : index
   %rows = config.get @vis.rows : index
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
@@ -415,7 +407,7 @@ kernel.def @vis_gemm_q8_0() {
   %wg = index.constant 128 : index
   %gxp = index.add %rows, %c3 : index
   %gx = index.div %gxp, %c4 : index
-  kernel.launch.config workgroups(%gx, %n_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
 } launch(%w_buf: buffer, %x_buf: buffer, %out_buf: buffer) {
   %rows = config.get @vis.rows : index
   %cols = config.get @vis.cols : index
@@ -496,16 +488,15 @@ kernel.def @vis_gemm_q8_0() {
 // 8. Bidirectional Multi-Head Self-Attention (ViT):
 //    q, k, v, out: [n_tok, n_head * head_dim] f32
 //    meta[0] = f32 attention scale (1 / sqrt(head_dim))
+//    meta[1] = u32/i32 n_tok (raw bits)
 //    Supports head_dim <= 256 (matching original 1024 B LDS accumulator limit).
 // ===========================================================================
 kernel.def @vis_mha_bidir_f32() {
   %n_head = config.get @vis.n_head : index
-  %n_tok = config.get @vis.n_tok : index
   %c1 = index.constant 1 : index
   %wg = index.constant 64 : index
-  kernel.launch.config workgroups(%n_head, %n_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+  kernel.launch.config workgroups(%n_head, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
 } launch(%q_buf: buffer, %k_buf: buffer, %v_buf: buffer, %out_buf: buffer, %meta_buf: buffer) {
-  %n_tok = config.get @vis.n_tok : index
   %n_head = config.get @vis.n_head : index
   %hd = config.get @vis.head_dim : index
   %c0 = index.constant 0 : index
@@ -526,6 +517,9 @@ kernel.def @vis_mha_bidir_f32() {
   %ninf = scalar.constant -1.0e30 : f32
   %mv = buffer.view %meta_na[%zero_off] : buffer -> view<4xf32>
   %scale = view.load %mv[%c0] : view<4xf32> -> f32
+  %miv = buffer.view %meta_na[%zero_off] : buffer -> view<4xi32>
+  %n_tok_i = view.load %miv[%c1] : view<4xi32> -> i32
+  %n_tok = index.cast %n_tok_i : i32 to index
 
   %dim = index.mul %n_head, %hd : index
   %q_tok_b = index.mul %qt, %dim : index
@@ -728,14 +722,13 @@ kernel.def @vis_mha_bidir_f32() {
 //    (OpenAI CLIP / LLaVA ViT standard)
 // ===========================================================================
 kernel.def @vis_quick_gelu_f32() {
-  %n_tok = config.get @vis.n_tok : index
   %dim = config.get @vis.dim : index
   %c1 = index.constant 1 : index
   %c127 = index.constant 127 : index
   %wg = index.constant 128 : index
   %gxp = index.add %dim, %c127 : index
   %gx = index.div %gxp, %wg : index
-  kernel.launch.config workgroups(%gx, %n_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
 } launch(%x_buf: buffer) {
   %dim = config.get @vis.dim : index
   %c0 = index.constant 0 : index
@@ -856,10 +849,9 @@ kernel.def @vis_spatial_merge_2x2_f32() {
 //     Used by Qwen2.5-VL / Qwen3-VL ViT blocks (strictly Wave32 & Wave64 safe)
 // ===========================================================================
 kernel.def @vis_rmsnorm_f32() {
-  %n_tok = config.get @vis.n_tok : index
   %c1 = index.constant 1 : index
   %wg = index.constant 64 : index
-  kernel.launch.config workgroups(%n_tok, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
 } launch(%x_buf: buffer, %w_buf: buffer, %out_buf: buffer, %meta_buf: buffer) {
   %dim = config.get @vis.dim : index
   %c0 = index.constant 0 : index
@@ -939,14 +931,13 @@ kernel.def @vis_rmsnorm_f32() {
 //     silu(g) = g / (1 + exp(-clamp(g, -20, 20)))
 // ===========================================================================
 kernel.def @vis_swiglu_f32() {
-  %n_tok = config.get @vis.n_tok : index
   %dim = config.get @vis.dim : index
   %c1 = index.constant 1 : index
   %c127 = index.constant 127 : index
   %wg = index.constant 128 : index
   %gxp = index.add %dim, %c127 : index
   %gx = index.div %gxp, %wg : index
-  kernel.launch.config workgroups(%gx, %n_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
 } launch(%gate_buf: buffer, %up_buf: buffer) {
   %dim = config.get @vis.dim : index
   %c0 = index.constant 0 : index
@@ -993,7 +984,6 @@ kernel.def @vis_swiglu_f32() {
 //       out1 = x0 * sin[t, k] + x1 * cos[t, k]
 // ===========================================================================
 kernel.def @vis_rope_2d_f32() {
-  %n_tok = config.get @vis.n_tok : index
   %n_head = config.get @vis.n_head : index
   %head_dim = config.get @vis.head_dim : index
   %c1 = index.constant 1 : index
@@ -1004,7 +994,7 @@ kernel.def @vis_rope_2d_f32() {
   %tot_pairs = index.mul %n_head, %half_hd : index
   %gxp = index.add %tot_pairs, %c127 : index
   %gx = index.div %gxp, %wg : index
-  kernel.launch.config workgroups(%gx, %n_tok, %c1) workgroup_size(%wg, %c1, %c1) : index
+  kernel.launch.config workgroups(%gx, %c1, %c1) workgroup_size(%wg, %c1, %c1) : index
 } launch(%x_buf: buffer, %cos_buf: buffer, %sin_buf: buffer) {
   %n_head = config.get @vis.n_head : index
   %head_dim = config.get @vis.head_dim : index

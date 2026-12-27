@@ -110,7 +110,16 @@ inline void select_dflash2_path_greedy(
   if (block_size <= 1 || top_k == 0 || rank == 0 || vocab_size == 0) return;
   draft_out.reserve((size_t)(block_size - 1));
 
-  std::vector<float> cond(rank, 0.0f);
+  constexpr uint32_t kCondStackMax = 512;
+  float cond_stack[kCondStackMax];
+  std::vector<float> cond_heap;
+  float* cond = cond_stack;
+  if (rank > kCondStackMax) {
+    cond_heap.assign(rank, 0.0f);
+    cond = cond_heap.data();
+  } else {
+    std::fill(cond_stack, cond_stack + rank, 0.0f);
+  }
   int32_t prev_tok = anchor_id;
 
   for (uint32_t pos = 1; pos < block_size; ++pos) {
@@ -121,7 +130,7 @@ inline void select_dflash2_path_greedy(
         cond[r] = dt::dt_bf16_to_f32(prow[r]) * grow[r];
       }
     } else {
-      std::fill(cond.begin(), cond.end(), 0.0f);
+      std::fill(cond, cond + rank, 0.0f);
     }
 
     const int32_t* crows = cand_ids + (size_t)pos * top_k;
@@ -1282,6 +1291,8 @@ struct DFlashDrafter {
   std::vector<hrx_hal_dispatch_desc_t> inj_ver_descs;
 
   // Draft block buffers (B = cfg.block_size)
+  // dr_x_init holds immutable mask_token_id rows [1..B-1] uploaded once; only row 0 (anchor) is updated per round.
+  hrx_hal_buffer_t* dr_x_init = nullptr;
   hrx_hal_buffer_t* dr_x = nullptr;
   hrx_hal_buffer_t* dr_xn = nullptr;
   hrx_hal_buffer_t* dr_q8_embd = nullptr;
@@ -1322,6 +1333,7 @@ struct DFlashDrafter {
   std::vector<dt::DenseTransformerEngine::DispatchItem> inj_and_draft_items_t1;
   std::vector<hrx_hal_dispatch_desc_t> inj_and_draft_descs_t1;
   bool fuse_inj_draft_enabled = true;
+  bool io_multi_enabled = true;
   bool has_pending_inj_ver = false;
   int pending_inj_ver_m = 0;
   int32_t pending_inj_ver_pos = 0;
@@ -1543,6 +1555,7 @@ struct DFlashDrafter {
       if (sym == "pd_swiglu_q8_1_batch") return {it.bufs[0], it.bufs[2]};
       if (sym == "pf_quantize_f32_to_q8_1_batch") return {it.bufs[1]};
       if (sym == "pd_residual_add_batch") return {it.bufs[0]};
+      if (sym == "pd_residual_add_out_batch") return {it.bufs[2]};
       if (sym == "df_grouped_dyn_conv_f32" || sym == "df_grouped_dyn_conv_f16" || sym == "df_grouped_dyn_conv_q8_1") return {it.bufs[3]};
       if (sym == "df_inject_kv_f32" || sym == "df_inject_kv_f16" || sym == "df_inject_kv_q8_0") return {it.bufs[4], it.bufs[5]};
       if (sym == "df_qknorm_rope_blk") return {it.bufs[0], it.bufs[1]};
@@ -1678,6 +1691,19 @@ struct DFlashDrafter {
     inj_ver_cmd = compile_minbar(inj_ver_items, inj_ver_descs, "DF-INJECT-VER", nullptr, log_fp);
 
     // Draft block buffers (B=16)
+    const size_t total_emb_init = (size_t)B * (size_t)cfg.n_embd;
+    if (cached_mask_emb.size() != (size_t)cfg.n_embd && cfg.mask_token_id >= 0) {
+      target_eng.read_embed_row_raw(cfg.mask_token_id, cached_mask_emb, false);
+    }
+    h_dr_emb_buf.assign(total_emb_init, 0.0f);
+    if (cached_mask_emb.size() == (size_t)cfg.n_embd) {
+      for (int t = 0; t < B; ++t) {
+        std::memcpy(h_dr_emb_buf.data() + (size_t)t * (size_t)cfg.n_embd,
+                    cached_mask_emb.data(), (size_t)cfg.n_embd * sizeof(float));
+      }
+    }
+    dr_x_init = upload_new_vram(h_dr_emb_buf.data(), total_emb_init * sizeof(float));
+    h_dr_emb_mask_ready = true;
     dr_x = alloc_pref_vram((size_t)B * (size_t)cfg.n_embd * 4ULL, g);
     dr_xn = alloc_pref_vram((size_t)B * (size_t)cfg.n_embd * 4ULL, g);
     dr_q8_embd = alloc_pref_vram((size_t)B * ((size_t)cfg.n_embd / 32ULL) * 36ULL, g);
@@ -1713,6 +1739,7 @@ struct DFlashDrafter {
     auto* k_swiglu_f16 = get_kernel("prefill_dense_ops.loom", pbc, "pd_swiglu_f16_batch");
     auto* k_swiglu_q8 = get_kernel("prefill_dense_ops.loom", pbc, "pd_swiglu_q8_1_batch");
     auto* k_res_add = get_kernel("prefill_dense_ops.loom", pbc, "pd_residual_add_batch");
+    auto* k_res_add_out = get_kernel("prefill_dense_ops.loom", pbc, "pd_residual_add_out_batch");
     auto* k_conv_f16 = get_kernel("dflash_ops.loom", dbc, "df_grouped_dyn_conv_f16");
     auto* k_conv_f32 = get_kernel("dflash_ops.loom", dbc, "df_grouped_dyn_conv_f32");
     auto* k_conv_q8 = get_kernel("dflash_ops.loom", dbc, "df_grouped_dyn_conv_q8_1");
@@ -1753,11 +1780,12 @@ struct DFlashDrafter {
       std::string pfx = "blk." + std::to_string(l) + ".";
       auto& lw = layers[l];
       // Attn sub-layer
+      hrx_hal_buffer_t* attn_x_in = (l == 0) ? dr_x_init : dr_x;
       if (k_norm_f32_f16) {
-        push_item(draft_items, k_norm_f32_f16, {dr_x, lw.attn_norm, dr_xn, dr_x_f16, b_params_norm, dr_meta});
+        push_item(draft_items, k_norm_f32_f16, {attn_x_in, lw.attn_norm, dr_xn, dr_x_f16, b_params_norm, dr_meta});
       } else {
-        push_item(draft_items, k_norm_q8, {dr_x, lw.attn_norm, dr_xn, dr_q8_embd, b_params_norm, dr_meta});
-        push_item(draft_items, k_norm_f16, {dr_x, lw.attn_norm, dr_x_f16, b_params_norm, dr_meta});
+        push_item(draft_items, k_norm_q8, {attn_x_in, lw.attn_norm, dr_xn, dr_q8_embd, b_params_norm, dr_meta});
+        push_item(draft_items, k_norm_f16, {attn_x_in, lw.attn_norm, dr_x_f16, b_params_norm, dr_meta});
       }
       emit_wmma(draft_items, gguf.tensors.at(pfx + "attn_conv_proj.weight"), lw.attn_conv_proj, dr_x_f16, dr_dyn, dr_meta, B, target_eng);
       if (draft_use_q8_pipe) {
@@ -1778,7 +1806,11 @@ struct DFlashDrafter {
         emit_wmma(draft_items, gguf.tensors.at(pfx + "attn_output.weight"), lw.wo, dr_qdim_f16, dr_proj_out, dr_meta, B, target_eng);
       }
       push_item(draft_items, k_conv_f32, {dr_proj_out, dr_dyn, lw.attn_conv_base, dr_conv_f32, dr_conv_meta_s1});
-      push_item(draft_items, k_res_add, {dr_x, dr_conv_f32, dr_meta});
+      if (l == 0) {
+        push_item(draft_items, k_res_add_out, {dr_x_init, dr_conv_f32, dr_x, dr_meta});
+      } else {
+        push_item(draft_items, k_res_add, {dr_x, dr_conv_f32, dr_meta});
+      }
 
       // FFN sub-layer
       if (k_norm_f32_f16) {
@@ -1957,6 +1989,7 @@ struct DFlashDrafter {
                                     nullptr, log_fp, &target_eng);
     }
 
+    io_multi_enabled = dt::DenseTransformerEngine::env_flag("STRATA_HRX_DF_IO_MULTI", true);
     fuse_inj_draft_enabled = true;
     if (const char* ef = std::getenv("STRATA_HRX_DF_FUSE_INJ_DRAFT")) {
       if (std::string(ef) == "0") fuse_inj_draft_enabled = false;
@@ -2092,79 +2125,85 @@ struct DFlashDrafter {
                        double* out_gpu_us = nullptr) {
     char err[512] = {};
     int B = (int)cfg.block_size;
-    uint32_t D = target_eng.cfg.n_embd;
 
     // IMPORTANT: DFlash2 uses RAW token_embd without unit RMSNorm! (llama_dflash.cpp:519)
-    // Cache mask_token_id embedding and pre-fill host rows [1..B-1] once so each round only updates row 0.
-    const size_t total_emb = (size_t)B * (size_t)D;
-    if (cached_mask_emb.size() != (size_t)D && cfg.mask_token_id >= 0) {
-      target_eng.read_embed_row_raw(cfg.mask_token_id, cached_mask_emb, false);
-      h_dr_emb_mask_ready = false;
-    }
-    if (h_dr_emb_buf.size() != total_emb) {
-      h_dr_emb_buf.resize(total_emb);
-      h_dr_emb_mask_ready = false;
-    }
-    if (!h_dr_emb_mask_ready) {
-      if (cached_mask_emb.size() == (size_t)D) {
-        for (int t = 1; t < B; ++t) {
-          std::memcpy(h_dr_emb_buf.data() + (size_t)t * (size_t)D, cached_mask_emb.data(), (size_t)D * sizeof(float));
-        }
-        h_dr_emb_mask_ready = true;
-      } else {
-        for (int t = 1; t < B; ++t) {
-          target_eng.read_embed_row_raw(cfg.mask_token_id, h_dr_anchor_buf, false);
-          std::memcpy(h_dr_emb_buf.data() + (size_t)t * (size_t)D, h_dr_anchor_buf.data(), (size_t)D * sizeof(float));
-        }
-      }
-    }
+    // dr_x_init rows [1..B-1] are pre-filled once in ensure_graphs and stay read-only; upload row 0 only.
+    const size_t anchor_bytes = (size_t)cfg.n_embd * 4ULL;
     target_eng.read_embed_row_raw(anchor_id, h_dr_anchor_buf, false);
-    std::memcpy(h_dr_emb_buf.data(), h_dr_anchor_buf.data(), (size_t)D * sizeof(float));
-    // Full upload is required because pd_residual_add_batch mutates dr_x in-place across all rows [0..B-1].
-    if (hrx_hal_buffer_upload(rt, dr_x, h_dr_emb_buf.data(), h_dr_emb_buf.size() * sizeof(float), err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL [DFLASH] upload dr_x: %s\n", err);
-      std::exit(1);
-    }
     int32_t meta[4] = {B, base_pos, max_seq_cap, 0};
-    if (hrx_hal_buffer_upload(rt, dr_meta, meta, sizeof(meta), err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL [DFLASH] upload dr_meta: %s\n", err);
-      std::exit(1);
-    }
-
-    double gu = 0.0;
-    hrx_hal_cmdbuf_t* id_cb = (use_two_tier_dv && active_dv_tier == 1 && inj_and_draft_cmd_t1) ? inj_and_draft_cmd_t1 : inj_and_draft_cmd;
-    hrx_hal_cmdbuf_t* d_cb = (use_two_tier_dv && active_dv_tier == 1 && draft_cmd_t1) ? draft_cmd_t1 : draft_cmd;
-    if (has_pending_inj_ver && id_cb) {
-      int32_t imeta[4] = {pending_inj_ver_m, pending_inj_ver_pos, max_seq_cap, 0};
-      if (hrx_hal_buffer_upload(rt, inj_ver_meta, imeta, sizeof(imeta), err, sizeof(err)) != 0) {
-        std::fprintf(stderr, "FATAL [DFLASH] upload inj_ver_meta (fused): %s\n", err);
-        std::exit(1);
-      }
-      discard_pending_inject();
-      if (hrx_hal_cmdbuf_execute(rt, id_cb, &gu, err, sizeof(err)) != 0) {
-        std::fprintf(stderr, "FATAL [DFLASH] inj_and_draft_cmd exec: %s\n", err);
-        std::exit(1);
-      }
-    } else {
-      if (has_pending_inj_ver) flush_pending_inject(nullptr);
-      if (hrx_hal_cmdbuf_execute(rt, d_cb, &gu, err, sizeof(err)) != 0) {
-        std::fprintf(stderr, "FATAL [DFLASH] draft_cmd exec: %s\n", err);
-        std::exit(1);
-      }
-    }
-    if (out_gpu_us) *out_gpu_us = gu;
 
     uint32_t K = cfg.selector_top_k;
     uint32_t R = cfg.selector_rank;
     h_dr_cands_buf.resize((size_t)B * K);
     h_dr_unary_buf.resize((size_t)B * K);
     h_dr_gates_buf.resize((size_t)B * R);
-    if (hrx_hal_buffer_download(rt, dr_cand_ids, h_dr_cands_buf.data(), h_dr_cands_buf.size() * 4ULL, err, sizeof(err)) != 0 ||
-        hrx_hal_buffer_download(rt, dr_unary_vals, h_dr_unary_buf.data(), h_dr_unary_buf.size() * 4ULL, err, sizeof(err)) != 0 ||
-        hrx_hal_buffer_download(rt, dr_gate, h_dr_gates_buf.data(), h_dr_gates_buf.size() * 4ULL, err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL [DFLASH] download selector inputs: %s\n", err);
-      std::exit(1);
+
+    double gu = 0.0;
+    hrx_hal_cmdbuf_t* id_cb = (use_two_tier_dv && active_dv_tier == 1 && inj_and_draft_cmd_t1) ? inj_and_draft_cmd_t1 : inj_and_draft_cmd;
+    hrx_hal_cmdbuf_t* d_cb = (use_two_tier_dv && active_dv_tier == 1 && draft_cmd_t1) ? draft_cmd_t1 : draft_cmd;
+    const bool use_fused = (has_pending_inj_ver && id_cb != nullptr);
+    int32_t imeta[4] = {0, 0, 0, 0};
+    if (use_fused) {
+      imeta[0] = pending_inj_ver_m;
+      imeta[1] = pending_inj_ver_pos;
+      imeta[2] = max_seq_cap;
+      discard_pending_inject();
+    } else if (has_pending_inj_ver) {
+      flush_pending_inject(nullptr);
     }
+
+    if (io_multi_enabled) {
+      hrx_hal_host_write_t writes[3] = {};
+      writes[0] = {dr_x_init, h_dr_anchor_buf.data(), anchor_bytes};
+      writes[1] = {dr_meta, meta, sizeof(meta)};
+      size_t n_writes = 2;
+      hrx_hal_cmdbuf_t* exec_cb = d_cb;
+      if (use_fused) {
+        writes[2] = {inj_ver_meta, imeta, sizeof(imeta)};
+        n_writes = 3;
+        exec_cb = id_cb;
+      }
+      hrx_hal_host_read_t reads[3] = {
+          {dr_cand_ids, 0, h_dr_cands_buf.data(), h_dr_cands_buf.size() * 4ULL},
+          {dr_unary_vals, 0, h_dr_unary_buf.data(), h_dr_unary_buf.size() * 4ULL},
+          {dr_gate, 0, h_dr_gates_buf.data(), h_dr_gates_buf.size() * 4ULL},
+      };
+      if (hrx_hal_cmdbuf_execute_io_multi(rt, exec_cb, writes, n_writes, reads, 3, &gu, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DFLASH] execute_io_multi: %s\n", err);
+        std::exit(1);
+      }
+    } else {
+      if (hrx_hal_buffer_upload(rt, dr_x_init, h_dr_anchor_buf.data(), anchor_bytes, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DFLASH] upload dr_x_init: %s\n", err);
+        std::exit(1);
+      }
+      if (hrx_hal_buffer_upload(rt, dr_meta, meta, sizeof(meta), err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DFLASH] upload dr_meta: %s\n", err);
+        std::exit(1);
+      }
+      if (use_fused) {
+        if (hrx_hal_buffer_upload(rt, inj_ver_meta, imeta, sizeof(imeta), err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [DFLASH] upload inj_ver_meta (fused): %s\n", err);
+          std::exit(1);
+        }
+        if (hrx_hal_cmdbuf_execute(rt, id_cb, &gu, err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [DFLASH] inj_and_draft_cmd exec: %s\n", err);
+          std::exit(1);
+        }
+      } else {
+        if (hrx_hal_cmdbuf_execute(rt, d_cb, &gu, err, sizeof(err)) != 0) {
+          std::fprintf(stderr, "FATAL [DFLASH] draft_cmd exec: %s\n", err);
+          std::exit(1);
+        }
+      }
+      if (hrx_hal_buffer_download(rt, dr_cand_ids, h_dr_cands_buf.data(), h_dr_cands_buf.size() * 4ULL, err, sizeof(err)) != 0 ||
+          hrx_hal_buffer_download(rt, dr_unary_vals, h_dr_unary_buf.data(), h_dr_unary_buf.size() * 4ULL, err, sizeof(err)) != 0 ||
+          hrx_hal_buffer_download(rt, dr_gate, h_dr_gates_buf.data(), h_dr_gates_buf.size() * 4ULL, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DFLASH] download selector inputs: %s\n", err);
+        std::exit(1);
+      }
+    }
+    if (out_gpu_us) *out_gpu_us = gu;
     if (!draft_vocab_map.empty()) {
       for (int32_t& cid : h_dr_cands_buf) {
         if (cid >= 0 && (size_t)cid < draft_vocab_map.size()) {

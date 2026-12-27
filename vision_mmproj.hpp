@@ -2134,6 +2134,45 @@ struct VisionMmprojEngine {
   uint64_t data_offset = 0;
   std::unordered_map<std::string, GgufTensorInfo> tmeta;
 
+  // Cross-request compiled kernel cache (0 B permanent buffer VRAM retained).
+  mutable hrx_hal_runtime_t* kernel_cache_rt_ = nullptr;
+  mutable std::unordered_map<std::string, hrx_hal_kernel_t*> kernel_cache_;
+
+  VisionMmprojEngine() = default;
+  VisionMmprojEngine(const VisionMmprojEngine&) = delete;
+  VisionMmprojEngine& operator=(const VisionMmprojEngine&) = delete;
+  VisionMmprojEngine(VisionMmprojEngine&& other) noexcept
+      : cfg(other.cfg),
+        gguf_path(std::move(other.gguf_path)),
+        data_offset(other.data_offset),
+        tmeta(std::move(other.tmeta)),
+        kernel_cache_rt_(other.kernel_cache_rt_),
+        kernel_cache_(std::move(other.kernel_cache_)) {
+    other.kernel_cache_rt_ = nullptr;
+  }
+  VisionMmprojEngine& operator=(VisionMmprojEngine&& other) noexcept {
+    if (this != &other) {
+      clear_kernel_cache();
+      cfg = other.cfg;
+      gguf_path = std::move(other.gguf_path);
+      data_offset = other.data_offset;
+      tmeta = std::move(other.tmeta);
+      kernel_cache_rt_ = other.kernel_cache_rt_;
+      kernel_cache_ = std::move(other.kernel_cache_);
+      other.kernel_cache_rt_ = nullptr;
+    }
+    return *this;
+  }
+  ~VisionMmprojEngine() { clear_kernel_cache(); }
+
+  void clear_kernel_cache() const {
+    for (auto& kv : kernel_cache_) {
+      if (kv.second) hrx_hal_kernel_destroy(kv.second);
+    }
+    kernel_cache_.clear();
+    kernel_cache_rt_ = nullptr;
+  }
+
   bool load_metadata(const std::string& path, std::string& err) {
     gguf_path = path;
     tmeta.clear();
@@ -2328,13 +2367,12 @@ struct VisionMmprojEngine {
       return false;
     }
 
-    // RAII cleanup ensures ZERO permanent VRAM retention on any exit path.
+    // RAII cleanup ensures ZERO permanent buffer VRAM retention on any exit path.
+    // Compiled kernels stay cached on VisionMmprojEngine across images/requests.
     struct ScopedGpu {
       std::vector<hrx_hal_buffer_t*> bufs;
-      std::unordered_map<std::string, hrx_hal_kernel_t*> kernels;
       ~ScopedGpu() {
         for (auto* b : bufs) if (b) hrx_hal_buffer_destroy(b);
-        for (auto& kv : kernels) if (kv.second) hrx_hal_kernel_destroy(kv.second);
       }
       hrx_hal_buffer_t* alloc(hrx_hal_runtime_t* r, size_t bytes) {
         char err[512] = {};
@@ -2357,29 +2395,50 @@ struct VisionMmprojEngine {
       }
     } gpu;
 
+    auto env_flag_default = [](const char* name, bool def_val) -> bool {
+      const char* v = std::getenv(name);
+      if (!v || !*v) return def_val;
+      if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
+          std::strcmp(v, "FALSE") == 0 || std::strcmp(v, "off") == 0 ||
+          std::strcmp(v, "OFF") == 0 || std::strcmp(v, "no") == 0 ||
+          std::strcmp(v, "NO") == 0) {
+        return false;
+      }
+      return true;
+    };
+    const bool vis_wmma_enabled = env_flag_default("STRATA_HRX_VIS_WMMA", true);
+    const bool is_gfx12 = (hrx_hal_runtime_is_gfx12(rt) != 0);
+
     const std::string loom_path = kernel_dir + "/vision_ops.loom";
-    auto get_k = [&](const std::string& cfg_txt, const std::string& sym) -> hrx_hal_kernel_t* {
-      std::string key = sym + "|" + cfg_txt;
-      auto it = gpu.kernels.find(key);
-      if (it != gpu.kernels.end()) return it->second;
+    const std::string wmma_loom_path = kernel_dir + "/vision_wmma_gfx12.loom";
+    auto get_k_from = [&](const std::string& path, const std::string& cfg_txt, const std::string& sym) -> hrx_hal_kernel_t* {
+      if (kernel_cache_rt_ != rt) {
+        clear_kernel_cache();
+        kernel_cache_rt_ = rt;
+      }
+      std::string key = path + "|" + sym + "|" + cfg_txt;
+      auto it = kernel_cache_.find(key);
+      if (it != kernel_cache_.end()) return it->second;
       char err[512] = {};
       hrx_hal_kernel_t* k = nullptr;
       double pms = 0, cms = 0, lms = 0;
       size_t hb = 0;
-      if (hrx_hal_kernel_jit(rt, loom_path.c_str(), cfg_txt.c_str(), sym.c_str(),
+      if (hrx_hal_kernel_jit(rt, path.c_str(), cfg_txt.c_str(), sym.c_str(),
                              &k, &pms, &cms, &lms, &hb, err, sizeof(err)) != 0) {
         std::fprintf(stderr, "FATAL [VISION] kernel_jit %s: %s\n", sym.c_str(), err);
         return nullptr;
       }
-      gpu.kernels[key] = k;
+      kernel_cache_[key] = k;
       return k;
     };
+    auto get_k = [&](const std::string& cfg_txt, const std::string& sym) -> hrx_hal_kernel_t* {
+      return get_k_from(loom_path, cfg_txt, sym);
+    };
 
-    auto make_cfg = [&](uint32_t n_tok, uint32_t dim, uint32_t rows, uint32_t cols) -> std::string {
+    auto make_cfg = [&](uint32_t dim, uint32_t rows, uint32_t cols) -> std::string {
       uint32_t bpr32 = std::max<uint32_t>(1u, cols / 32u);
       std::ostringstream os;
-      os << "config.def @vis.n_tok = " << n_tok << " : index\n"
-         << "config.def @vis.dim = " << dim << " : index\n"
+      os << "config.def @vis.dim = " << dim << " : index\n"
          << "config.def @vis.rows = " << rows << " : index\n"
          << "config.def @vis.cols = " << cols << " : index\n"
          << "config.def @vis.bpr32 = " << bpr32 << " : index\n"
@@ -2391,17 +2450,51 @@ struct VisionMmprojEngine {
       return os.str();
     };
 
+    auto make_wmma_cfg = [&](uint32_t rows, uint32_t cols) -> std::string {
+      uint32_t bpr32 = std::max<uint32_t>(1u, cols / 32u);
+      std::ostringstream os;
+      os << "config.def @vw.rows = " << rows << " : index\n"
+         << "config.def @vw.cols = " << cols << " : index\n"
+         << "config.def @vw.bpr32 = " << bpr32 << " : index\n"
+         << "config.def @vw.wg = 256 : index\n";
+      return os.str();
+    };
+
     double total_gpu_us = 0.0;
     uint32_t total_submits = 0;
 
-    // Batched per-layer command buffer recorder (1 GPU submit per ViT block, 0 B permanent VRAM)
+    // Batched per-layer command buffer recorder with simple RAW/WAW/WAR barrier tracking
+    // (1 GPU submit per ViT block, independent Q/K/V and gate/up run concurrently).
+    struct DispatchItem {
+      hrx_hal_kernel_t* kernel = nullptr;
+      std::vector<hrx_hal_buffer_t*> args;
+      std::vector<hrx_hal_buffer_t*> reads;
+      std::vector<hrx_hal_buffer_t*> writes;
+      uint32_t gx = 0;
+      uint32_t gy = 0;
+      uint32_t gz = 0;
+    };
     struct LayerBatch {
-      std::vector<hrx_hal_kernel_t*> ks;
-      std::vector<std::vector<hrx_hal_buffer_t*>> args;
+      std::vector<DispatchItem> items;
+      std::vector<DispatchItem> deferred_biases;
       std::vector<hrx_hal_buffer_t*> ephemeral;
-      void add(hrx_hal_kernel_t* k, std::initializer_list<hrx_hal_buffer_t*> bs) {
-        ks.push_back(k);
-        args.emplace_back(bs);
+      void add_rw(hrx_hal_kernel_t* k,
+                  std::initializer_list<hrx_hal_buffer_t*> bs,
+                  std::initializer_list<hrx_hal_buffer_t*> rs,
+                  std::initializer_list<hrx_hal_buffer_t*> ws,
+                  uint32_t gx = 0, uint32_t gy = 0, uint32_t gz = 0) {
+        items.push_back({k,
+                         std::vector<hrx_hal_buffer_t*>(bs),
+                         std::vector<hrx_hal_buffer_t*>(rs),
+                         std::vector<hrx_hal_buffer_t*>(ws),
+                         gx, gy, gz});
+      }
+      void defer_bias(hrx_hal_kernel_t* k, hrx_hal_buffer_t* b_out, hrx_hal_buffer_t* b_bias, uint32_t n_tok) {
+        deferred_biases.push_back({k, {b_out, b_bias}, {b_out, b_bias}, {b_out}, 0, n_tok, 1});
+      }
+      void flush_deferred_biases() {
+        for (auto& d : deferred_biases) items.push_back(std::move(d));
+        deferred_biases.clear();
       }
       void track(hrx_hal_buffer_t* b) {
         if (b) ephemeral.push_back(b);
@@ -2413,23 +2506,47 @@ struct VisionMmprojEngine {
     };
 
     auto flush_batch = [&](LayerBatch& lb) -> bool {
-      if (lb.ks.empty()) {
+      lb.flush_deferred_biases();
+      if (lb.items.empty()) {
         lb.clear_ephemeral(gpu);
         return true;
       }
       std::vector<hrx_hal_dispatch_desc_t> descs;
-      descs.reserve(lb.ks.size());
-      for (size_t i = 0; i < lb.ks.size(); ++i) {
-        if (!lb.ks[i]) {
+      descs.reserve(lb.items.size());
+      std::vector<hrx_hal_buffer_t*> dirty;
+      std::vector<hrx_hal_buffer_t*> read_since_bar;
+      for (size_t i = 0; i < lb.items.size(); ++i) {
+        const auto& it = lb.items[i];
+        if (!it.kernel) {
           lb.clear_ephemeral(gpu);
           return false;
         }
-        descs.push_back({lb.ks[i], lb.args[i].data(), lb.args[i].size(), 0, 0, 0, 1});
+        bool hz = false;
+        for (auto* r : it.reads) {
+          if (std::find(dirty.begin(), dirty.end(), r) != dirty.end()) { hz = true; break; }
+        }
+        if (!hz) {
+          for (auto* w : it.writes) {
+            if (std::find(dirty.begin(), dirty.end(), w) != dirty.end() ||
+                std::find(read_since_bar.begin(), read_since_bar.end(), w) != read_since_bar.end()) {
+              hz = true;
+              break;
+            }
+          }
+        }
+        if (hz && i > 0) {
+          descs[i - 1].barrier_after = 1;
+          dirty.clear();
+          read_since_bar.clear();
+        }
+        descs.push_back({it.kernel, it.args.data(), it.args.size(), it.gx, it.gy, it.gz, 0});
+        for (auto* r : it.reads) read_since_bar.push_back(r);
+        for (auto* w : it.writes) dirty.push_back(w);
       }
       hrx_hal_cmdbuf_t* cb = nullptr;
       double rec_ms = 0.0;
       char err[512] = {};
-      if (hrx_hal_cmdbuf_create(rt, descs.data(), descs.size(), 1, &cb, &rec_ms, err, sizeof(err)) != 0) {
+      if (hrx_hal_cmdbuf_create(rt, descs.data(), descs.size(), 2, &cb, &rec_ms, err, sizeof(err)) != 0) {
         std::fprintf(stderr, "FATAL [VISION] cmdbuf_create(%zu): %s\n", descs.size(), err);
         lb.clear_ephemeral(gpu);
         return false;
@@ -2438,8 +2555,8 @@ struct VisionMmprojEngine {
       int rc = hrx_hal_cmdbuf_execute(rt, cb, &gu, err, sizeof(err));
       hrx_hal_cmdbuf_destroy(cb);
       lb.clear_ephemeral(gpu);
-      lb.ks.clear();
-      lb.args.clear();
+      lb.items.clear();
+      lb.deferred_biases.clear();
       if (rc != 0) {
         std::fprintf(stderr, "FATAL [VISION] cmdbuf_execute: %s\n", err);
         return false;
@@ -2449,9 +2566,13 @@ struct VisionMmprojEngine {
       return true;
     };
 
-    auto run_k = [&](hrx_hal_kernel_t* k, std::initializer_list<hrx_hal_buffer_t*> bs) -> bool {
+    auto run_k_rw = [&](hrx_hal_kernel_t* k,
+                        std::initializer_list<hrx_hal_buffer_t*> bs,
+                        std::initializer_list<hrx_hal_buffer_t*> rs,
+                        std::initializer_list<hrx_hal_buffer_t*> ws,
+                        uint32_t gx, uint32_t gy, uint32_t gz) -> bool {
       LayerBatch lb;
-      lb.add(k, bs);
+      lb.add_rw(k, bs, rs, ws, gx, gy, gz);
       return flush_batch(lb);
     };
 
@@ -2463,6 +2584,16 @@ struct VisionMmprojEngine {
         std::fprintf(stderr, "FATAL [VISION] upload(%zu): %s\n", bytes, err);
         return nullptr;
       }
+      return b;
+    };
+
+    std::unordered_map<uint32_t, hrx_hal_buffer_t*> n_tok_meta_bufs;
+    auto get_n_tok_meta = [&](uint32_t nt) -> hrx_hal_buffer_t* {
+      auto it = n_tok_meta_bufs.find(nt);
+      if (it != n_tok_meta_bufs.end()) return it->second;
+      uint32_t meta[4] = {nt, 0u, 0u, 0u};
+      hrx_hal_buffer_t* b = upload_raw(meta, sizeof(meta));
+      if (b) n_tok_meta_bufs[nt] = b;
       return b;
     };
 
@@ -2497,16 +2628,37 @@ struct VisionMmprojEngine {
 
     auto enqueue_linear = [&](LayerBatch& lb, const std::string& w_name, const std::string& b_name,
                               hrx_hal_buffer_t* b_in, hrx_hal_buffer_t* b_out,
-                              uint32_t n_tok, uint32_t rows, uint32_t cols) -> bool {
+                              uint32_t n_tok, uint32_t rows, uint32_t cols,
+                              bool defer_bias = false) -> bool {
       std::vector<uint8_t> raw;
       const char* sym = nullptr;
       if (!load_weight_for_gpu(w_name, raw, sym)) return false;
       hrx_hal_buffer_t* bw = upload_raw(raw.data(), raw.size());
       if (!bw) return false;
       lb.track(bw);
-      hrx_hal_kernel_t* kg = get_k(make_cfg(n_tok, rows, rows, cols), sym);
-      if (!kg) return false;
-      lb.add(kg, {bw, b_in, b_out});
+
+      const bool try_wmma = vis_wmma_enabled && is_gfx12 && (n_tok >= 16u);
+      bool used_wmma = false;
+      if (try_wmma && std::strcmp(sym, "vis_gemm_f16") == 0 && (cols % 4u) == 0 && (rows % 4u) == 0) {
+        hrx_hal_buffer_t* b_nt = get_n_tok_meta(n_tok);
+        hrx_hal_kernel_t* kw = b_nt ? get_k_from(wmma_loom_path, make_wmma_cfg(rows, cols), "vis_gemm_f16_wmma") : nullptr;
+        if (kw) {
+          lb.add_rw(kw, {bw, b_in, b_out, b_nt}, {bw, b_in, b_nt}, {b_out}, 0, (n_tok + 63u) / 64u, 1);
+          used_wmma = true;
+        }
+      } else if (try_wmma && std::strcmp(sym, "vis_gemm_q8_0") == 0 && (cols % 32u) == 0) {
+        hrx_hal_buffer_t* b_nt = get_n_tok_meta(n_tok);
+        hrx_hal_kernel_t* kw = b_nt ? get_k_from(wmma_loom_path, make_wmma_cfg(rows, cols), "vis_gemm_q8_0_wmma") : nullptr;
+        if (kw) {
+          lb.add_rw(kw, {bw, b_in, b_out, b_nt}, {bw, b_in, b_nt}, {b_out}, 0, (n_tok + 15u) / 16u, 1);
+          used_wmma = true;
+        }
+      }
+      if (!used_wmma) {
+        hrx_hal_kernel_t* kg = get_k(make_cfg(rows, rows, cols), sym);
+        if (!kg) return false;
+        lb.add_rw(kg, {bw, b_in, b_out}, {bw, b_in}, {b_out}, 0, n_tok, 1);
+      }
 
       if (!b_name.empty() && tmeta.find(b_name) != tmeta.end()) {
         std::vector<float> bf32;
@@ -2514,9 +2666,10 @@ struct VisionMmprojEngine {
         hrx_hal_buffer_t* bb = upload_raw(bf32.data(), bf32.size() * sizeof(float));
         if (!bb) return false;
         lb.track(bb);
-        hrx_hal_kernel_t* kb = get_k(make_cfg(n_tok, rows, rows, cols), "vis_add_bias_f32");
+        hrx_hal_kernel_t* kb = get_k(make_cfg(rows, rows, cols), "vis_add_bias_f32");
         if (!kb) return false;
-        lb.add(kb, {b_out, bb});
+        if (defer_bias) lb.defer_bias(kb, b_out, bb, n_tok);
+        else lb.add_rw(kb, {b_out, bb}, {b_out, bb}, {b_out}, 0, n_tok, 1);
       }
       return true;
     };
@@ -2543,9 +2696,9 @@ struct VisionMmprojEngine {
       if (!bw) return false;
       lb.track(bw);
       if (cfg.use_rmsnorm) {
-        hrx_hal_kernel_t* krms = get_k(make_cfg(n_tok, dim, dim, dim), "vis_rmsnorm_f32");
+        hrx_hal_kernel_t* krms = get_k(make_cfg(dim, dim, dim), "vis_rmsnorm_f32");
         if (!krms) return false;
-        lb.add(krms, {b_in, bw, b_out, b_eps});
+        lb.add_rw(krms, {b_in, bw, b_out, b_eps}, {b_in, bw, b_eps}, {b_out}, n_tok, 1, 1);
         return true;
       }
       std::vector<float> bf;
@@ -2555,9 +2708,9 @@ struct VisionMmprojEngine {
       hrx_hal_buffer_t* bb = upload_raw(bf.data(), bf.size() * sizeof(float));
       if (!bb) return false;
       lb.track(bb);
-      hrx_hal_kernel_t* kln = get_k(make_cfg(n_tok, dim, dim, dim), "vis_layernorm_f32");
+      hrx_hal_kernel_t* kln = get_k(make_cfg(dim, dim, dim), "vis_layernorm_f32");
       if (!kln) return false;
-      lb.add(kln, {b_in, bw, bb, b_out, b_eps});
+      lb.add_rw(kln, {b_in, bw, bb, b_out, b_eps}, {b_in, bw, bb, b_eps}, {b_out}, n_tok, 1, 1);
       return true;
     };
 
@@ -2580,6 +2733,7 @@ struct VisionMmprojEngine {
 
     float eps_meta[4] = {cfg.norm_eps, 0.0f, 0.0f, 0.0f};
     float scale_meta[4] = {1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), 0.0f, 0.0f, 0.0f};
+    std::memcpy(&scale_meta[1], &n_tok, sizeof(uint32_t));
     hrx_hal_buffer_t* b_eps = upload_raw(eps_meta, sizeof(eps_meta));
     hrx_hal_buffer_t* b_scale = upload_raw(scale_meta, sizeof(scale_meta));
 
@@ -2642,8 +2796,8 @@ struct VisionMmprojEngine {
       if (pos_ptr) {
         hrx_hal_buffer_t* b_pos = upload_raw(pos_ptr, static_cast<size_t>(n_tok) * d_vis * sizeof(float));
         if (!b_pos) { std::fclose(fp); return false; }
-        hrx_hal_kernel_t* kadd = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_add_tensor_f32");
-        bool ok = run_k(kadd, {b_x, b_pos});
+        hrx_hal_kernel_t* kadd = get_k(make_cfg(d_vis, d_vis, d_vis), "vis_add_tensor_f32");
+        bool ok = run_k_rw(kadd, {b_x, b_pos}, {b_x, b_pos}, {b_x}, 0, n_tok, 1);
         gpu.free_now(b_pos);
         if (!ok) { std::fclose(fp); return false; }
       }
@@ -2673,11 +2827,11 @@ struct VisionMmprojEngine {
       std::swap(b_x, b_tmp);
     }
 
-    hrx_hal_kernel_t* k_add_res = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_add_tensor_f32");
-    hrx_hal_kernel_t* k_mha     = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_mha_bidir_f32");
+    hrx_hal_kernel_t* k_add_res = get_k(make_cfg(d_vis, d_vis, d_vis), "vis_add_tensor_f32");
+    hrx_hal_kernel_t* k_mha     = get_k(make_cfg(d_vis, d_vis, d_vis), "vis_mha_bidir_f32");
     const char* ffn_act_sym = cfg.use_swiglu ? "vis_swiglu_f32"
                                              : (cfg.use_gelu ? "vis_gelu_tanh_f32" : "vis_quick_gelu_f32");
-    hrx_hal_kernel_t* k_ffn_act = get_k(make_cfg(n_tok, d_ff, d_ff, d_vis), ffn_act_sym);
+    hrx_hal_kernel_t* k_ffn_act = get_k(make_cfg(d_ff, d_ff, d_vis), ffn_act_sym);
     hrx_hal_kernel_t* k_rope_2d = nullptr;
     hrx_hal_buffer_t* b_rope_cos = nullptr;
     hrx_hal_buffer_t* b_rope_sin = nullptr;
@@ -2686,7 +2840,7 @@ struct VisionMmprojEngine {
       build_rope_2d_tables_grid(cfg, grid_w, grid_h, rcos, rsin);
       b_rope_cos = upload_raw(rcos.data(), rcos.size() * sizeof(float));
       b_rope_sin = upload_raw(rsin.data(), rsin.size() * sizeof(float));
-      k_rope_2d = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_rope_2d_f32");
+      k_rope_2d = get_k(make_cfg(d_vis, d_vis, d_vis), "vis_rope_2d_f32");
       if (!b_rope_cos || !b_rope_sin || !k_rope_2d) {
         std::fclose(fp);
         return false;
@@ -2701,11 +2855,12 @@ struct VisionMmprojEngine {
       bool ok = true;
       // Norm 1 (LayerNorm or RMSNorm)
       ok = enqueue_norm(lb, p + "ln1.weight", p + "ln1.bias", b_x, b_tmp, b_eps, n_tok, d_vis);
-      // Q, K, V
+      // Q, K, V (defer biases so all 3 GEMMs run concurrently before bias barriers)
       if (ok && tmeta.find(p + "attn_q.weight") != tmeta.end()) {
-        ok = enqueue_linear(lb, p + "attn_q.weight", p + "attn_q.bias", b_tmp, b_q, n_tok, d_vis, d_vis) &&
-             enqueue_linear(lb, p + "attn_k.weight", p + "attn_k.bias", b_tmp, b_k, n_tok, d_vis, d_vis) &&
-             enqueue_linear(lb, p + "attn_v.weight", p + "attn_v.bias", b_tmp, b_v, n_tok, d_vis, d_vis);
+        ok = enqueue_linear(lb, p + "attn_q.weight", p + "attn_q.bias", b_tmp, b_q, n_tok, d_vis, d_vis, true) &&
+             enqueue_linear(lb, p + "attn_k.weight", p + "attn_k.bias", b_tmp, b_k, n_tok, d_vis, d_vis, true) &&
+             enqueue_linear(lb, p + "attn_v.weight", p + "attn_v.bias", b_tmp, b_v, n_tok, d_vis, d_vis, true);
+        if (ok) lb.flush_deferred_biases();
       } else if (ok && tmeta.find(p + "attn_qkv.weight") != tmeta.end()) {
         std::vector<uint8_t> raw;
         const char* sym = nullptr;
@@ -2717,20 +2872,41 @@ struct VisionMmprojEngine {
           std::vector<float> bqkv;
           bool has_b = read_tensor_f32(fp, p + "attn_qkv.bias", bqkv) && bqkv.size() >= 3u * d_vis;
           hrx_hal_buffer_t* outs[3] = {b_q, b_k, b_v};
-          hrx_hal_kernel_t* kg = get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), sym);
-          hrx_hal_kernel_t* kb = has_b ? get_k(make_cfg(n_tok, d_vis, d_vis, d_vis), "vis_add_bias_f32") : nullptr;
+          const bool try_wmma = vis_wmma_enabled && is_gfx12 && (n_tok >= 16u);
+          hrx_hal_kernel_t* kg = nullptr;
+          bool use_wmma_qkv = false;
+          uint32_t qkv_gy = n_tok;
+          hrx_hal_buffer_t* b_nt = nullptr;
+          if (try_wmma && std::strcmp(sym, "vis_gemm_f16") == 0 && (d_vis % 4u) == 0) {
+            b_nt = get_n_tok_meta(n_tok);
+            kg = b_nt ? get_k_from(wmma_loom_path, make_wmma_cfg(d_vis, d_vis), "vis_gemm_f16_wmma") : nullptr;
+            if (kg) { use_wmma_qkv = true; qkv_gy = (n_tok + 63u) / 64u; }
+          } else if (try_wmma && std::strcmp(sym, "vis_gemm_q8_0") == 0 && (d_vis % 32u) == 0) {
+            b_nt = get_n_tok_meta(n_tok);
+            kg = b_nt ? get_k_from(wmma_loom_path, make_wmma_cfg(d_vis, d_vis), "vis_gemm_q8_0_wmma") : nullptr;
+            if (kg) { use_wmma_qkv = true; qkv_gy = (n_tok + 15u) / 16u; }
+          }
+          if (!use_wmma_qkv) {
+            kg = get_k(make_cfg(d_vis, d_vis, d_vis), sym);
+          }
+          hrx_hal_kernel_t* kb = has_b ? get_k(make_cfg(d_vis, d_vis, d_vis), "vis_add_bias_f32") : nullptr;
           for (int qkv_i = 0; qkv_i < 3 && ok; ++qkv_i) {
             hrx_hal_buffer_t* bw = upload_raw(raw.data() + static_cast<size_t>(qkv_i) * chunk_b, chunk_b);
             if (!bw || !kg) { ok = false; break; }
             lb.track(bw);
-            lb.add(kg, {bw, b_tmp, outs[qkv_i]});
+            if (use_wmma_qkv) {
+              lb.add_rw(kg, {bw, b_tmp, outs[qkv_i], b_nt}, {bw, b_tmp, b_nt}, {outs[qkv_i]}, 0, qkv_gy, 1);
+            } else {
+              lb.add_rw(kg, {bw, b_tmp, outs[qkv_i]}, {bw, b_tmp}, {outs[qkv_i]}, 0, n_tok, 1);
+            }
             if (has_b) {
               hrx_hal_buffer_t* bb = upload_raw(bqkv.data() + static_cast<size_t>(qkv_i) * d_vis, d_vis * sizeof(float));
               if (!bb || !kb) { ok = false; break; }
               lb.track(bb);
-              lb.add(kb, {outs[qkv_i], bb});
+              lb.defer_bias(kb, outs[qkv_i], bb, n_tok);
             }
           }
+          if (ok) lb.flush_deferred_biases();
         }
       } else if (ok) {
         std::fprintf(stderr, "FATAL [VISION] missing attn_q or attn_qkv for layer %u\n", l);
@@ -2739,32 +2915,33 @@ struct VisionMmprojEngine {
 
       // Optional 2D Vision RoPE on Q and K + Bidirectional MHA + Output proj + residual
       if (ok && k_rope_2d && b_rope_cos && b_rope_sin) {
-        lb.add(k_rope_2d, {b_q, b_rope_cos, b_rope_sin});
-        lb.add(k_rope_2d, {b_k, b_rope_cos, b_rope_sin});
+        lb.add_rw(k_rope_2d, {b_q, b_rope_cos, b_rope_sin}, {b_q, b_rope_cos, b_rope_sin}, {b_q}, 0, n_tok, 1);
+        lb.add_rw(k_rope_2d, {b_k, b_rope_cos, b_rope_sin}, {b_k, b_rope_cos, b_rope_sin}, {b_k}, 0, n_tok, 1);
       }
       if (ok) {
-        lb.add(k_mha, {b_q, b_k, b_v, b_att, b_scale});
+        lb.add_rw(k_mha, {b_q, b_k, b_v, b_att, b_scale}, {b_q, b_k, b_v, b_scale}, {b_att}, 0, n_tok, 1);
         ok = enqueue_linear(lb, p + "attn_out.weight", p + "attn_out.bias", b_att, b_tmp, n_tok, d_vis, d_vis);
       }
-      if (ok) lb.add(k_add_res, {b_x, b_tmp});
+      if (ok) lb.add_rw(k_add_res, {b_x, b_tmp}, {b_x, b_tmp}, {b_x}, 0, n_tok, 1);
 
       // Norm 2 + FFN (SwiGLU or GELU/QuickGELU) + residual
       if (ok) ok = enqueue_norm(lb, p + "ln2.weight", p + "ln2.bias", b_x, b_tmp, b_eps, n_tok, d_vis);
       if (ok && cfg.use_swiglu) {
-        ok = enqueue_linear(lb, p + "ffn_gate.weight", p + "ffn_gate.bias", b_tmp, b_ff_gate, n_tok, d_ff, d_vis) &&
-             enqueue_linear(lb, p + "ffn_up.weight", p + "ffn_up.bias", b_tmp, b_ff, n_tok, d_ff, d_vis);
+        ok = enqueue_linear(lb, p + "ffn_gate.weight", p + "ffn_gate.bias", b_tmp, b_ff_gate, n_tok, d_ff, d_vis, true) &&
+             enqueue_linear(lb, p + "ffn_up.weight", p + "ffn_up.bias", b_tmp, b_ff, n_tok, d_ff, d_vis, true);
         if (ok) {
-          lb.add(k_ffn_act, {b_ff_gate, b_ff});
+          lb.flush_deferred_biases();
+          lb.add_rw(k_ffn_act, {b_ff_gate, b_ff}, {b_ff_gate, b_ff}, {b_ff_gate}, 0, n_tok, 1);
           ok = enqueue_linear(lb, p + "ffn_down.weight", p + "ffn_down.bias", b_ff_gate, b_tmp, n_tok, d_vis, d_ff);
         }
       } else if (ok) {
         ok = enqueue_linear(lb, p + "ffn_up.weight", p + "ffn_up.bias", b_tmp, b_ff, n_tok, d_ff, d_vis);
         if (ok) {
-          lb.add(k_ffn_act, {b_ff});
+          lb.add_rw(k_ffn_act, {b_ff}, {b_ff}, {b_ff}, 0, n_tok, 1);
           ok = enqueue_linear(lb, p + "ffn_down.weight", p + "ffn_down.bias", b_ff, b_tmp, n_tok, d_vis, d_ff);
         }
       }
-      if (ok) lb.add(k_add_res, {b_x, b_tmp});
+      if (ok) lb.add_rw(k_add_res, {b_x, b_tmp}, {b_x, b_tmp}, {b_x}, 0, n_tok, 1);
 
       if (!ok) {
         lb.clear_ephemeral(gpu);
@@ -2807,8 +2984,8 @@ struct VisionMmprojEngine {
       if (grid_w == grid_h && grid_w == cfg.grid_size()) {
         hrx_hal_buffer_t* b_merged = gpu.alloc(rt, static_cast<size_t>(proj_n_tok) * proj_in_d * sizeof(float));
         if (!b_merged) { std::fclose(fp); return false; }
-        hrx_hal_kernel_t* kmerge = get_k(make_cfg(proj_n_tok, d_vis, proj_in_d, d_vis), "vis_spatial_merge_2x2_f32");
-        if (!run_k(kmerge, {b_x, b_merged})) { std::fclose(fp); return false; }
+        hrx_hal_kernel_t* kmerge = get_k(make_cfg(d_vis, proj_in_d, d_vis), "vis_spatial_merge_2x2_f32");
+        if (!run_k_rw(kmerge, {b_x, b_merged}, {b_x}, {b_merged}, 0, 0, 0)) { std::fclose(fp); return false; }
         gpu.free_now(b_x);
         b_proj_in = b_merged;
       } else {
@@ -2847,8 +3024,9 @@ struct VisionMmprojEngine {
       if (!read_tensor_f32(fp, "mm.soft_emb_norm.weight", sn_w)) { std::fclose(fp); return false; }
       hrx_hal_buffer_t* b_sn_w = upload_raw(sn_w.data(), sn_w.size() * sizeof(float));
       hrx_hal_buffer_t* b_sn_out = gpu.alloc(rt, static_cast<size_t>(proj_n_tok) * proj_in_d * sizeof(float));
-      hrx_hal_kernel_t* k_sn = get_k(make_cfg(proj_n_tok, proj_in_d, proj_in_d, proj_in_d), "vis_rmsnorm_f32");
-      bool ok = b_sn_w && b_sn_out && k_sn && run_k(k_sn, {b_proj_in, b_sn_w, b_sn_out, b_eps});
+      hrx_hal_kernel_t* k_sn = get_k(make_cfg(proj_in_d, proj_in_d, proj_in_d), "vis_rmsnorm_f32");
+      bool ok = b_sn_w && b_sn_out && k_sn &&
+                run_k_rw(k_sn, {b_proj_in, b_sn_w, b_sn_out, b_eps}, {b_proj_in, b_sn_w, b_eps}, {b_sn_out}, proj_n_tok, 1, 1);
       gpu.free_now(b_sn_w);
       if (!ok) { std::fclose(fp); return false; }
       gpu.free_now(b_proj_in);
@@ -2868,8 +3046,8 @@ struct VisionMmprojEngine {
         std::fclose(fp);
         return false;
       }
-      hrx_hal_kernel_t* kgelu = get_k(make_cfg(proj_n_tok, mid_dim, mid_dim, proj_in_d), "vis_gelu_tanh_f32");
-      if (!run_k(kgelu, {b_p0})) { std::fclose(fp); return false; }
+      hrx_hal_kernel_t* kgelu = get_k(make_cfg(mid_dim, mid_dim, proj_in_d), "vis_gelu_tanh_f32");
+      if (!run_k_rw(kgelu, {b_p0}, {b_p0}, {b_p0}, 0, proj_n_tok, 1)) { std::fclose(fp); return false; }
       if (!run_linear("mm.2.weight", "mm.2.bias", b_p0, b_proj_out, proj_n_tok, out_dim, mid_dim)) {
         std::fclose(fp);
         return false;
@@ -2912,8 +3090,8 @@ struct VisionMmprojEngine {
 
     if (log_fp) {
       std::fprintf(log_fp,
-                   "[VISION] streaming encode complete: img=%ux%u -> %u tokens x %u dim, layers=%u, submits=%u, gpu=%.2f ms (0 B VRAM retained)\n",
-                   img.width, img.height, out_n_tokens, out_llm_dim, cfg.n_layer, total_submits, total_gpu_us / 1000.0);
+                   "[VISION] streaming encode complete: img=%ux%u -> %u tokens x %u dim, layers=%u, submits=%u, gpu=%.2f ms (0 B buffer VRAM retained, cached_kernels=%zu)\n",
+                   img.width, img.height, out_n_tokens, out_llm_dim, cfg.n_layer, total_submits, total_gpu_us / 1000.0, kernel_cache_.size());
     }
     return true;  // ~ScopedGpu() frees ALL remaining vision VRAM buffers & kernels here
   }

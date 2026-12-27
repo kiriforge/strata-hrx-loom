@@ -240,48 +240,64 @@ static inline int hrx_kcache_read(const char* path, uint32_t* out_gx,
 
   FILE* f = fopen(path, "rb");
   if (!f) return -1;
-  uint8_t hdr[HRX_KCACHE_HEADER_BYTES];
-  if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
+  uint64_t file_size = 0;
+#ifdef _WIN32
+  struct _stat64 st;
+  if (_fstat64(_fileno(f), &st) != 0 ||
+      st.st_size <= (int64_t)HRX_KCACHE_HEADER_BYTES ||
+      (uint64_t)st.st_size > (uint64_t)HRX_KCACHE_HEADER_BYTES + (uint64_t)HRX_KCACHE_MAX_HSACO_BYTES) {
     fclose(f);
     return -1;
   }
-  if (memcmp(hdr, "HRXKC002", 8) != 0) {
+  file_size = (uint64_t)st.st_size;
+#else
+  struct stat st;
+  if (fstat(fileno(f), &st) != 0 ||
+      st.st_size <= (off_t)HRX_KCACHE_HEADER_BYTES ||
+      (uint64_t)st.st_size > (uint64_t)HRX_KCACHE_HEADER_BYTES + (uint64_t)HRX_KCACHE_MAX_HSACO_BYTES) {
     fclose(f);
     return -1;
   }
-  uint32_t gx = hrx_kcache_get_u32_le(hdr + 8);
-  uint32_t gy = hrx_kcache_get_u32_le(hdr + 12);
-  uint32_t gz = hrx_kcache_get_u32_le(hdr + 16);
-  uint32_t sz = hrx_kcache_get_u32_le(hdr + 20);
-  uint64_t expected_fnv = hrx_kcache_get_u64_le(hdr + 24);
+  file_size = (uint64_t)st.st_size;
+#endif
+  uint8_t* raw = (uint8_t*)malloc((size_t)file_size);
+  if (!raw) {
+    fclose(f);
+    return -1;
+  }
+  size_t got = fread(raw, 1, (size_t)file_size, f);
+  fclose(f);
+  if (got != (size_t)file_size) {
+    free(raw);
+    return -1;
+  }
+  if (memcmp(raw, "HRXKC002", 8) != 0) {
+    free(raw);
+    return -1;
+  }
+  uint32_t gx = hrx_kcache_get_u32_le(raw + 8);
+  uint32_t gy = hrx_kcache_get_u32_le(raw + 12);
+  uint32_t gz = hrx_kcache_get_u32_le(raw + 16);
+  uint32_t sz = hrx_kcache_get_u32_le(raw + 20);
+  uint64_t expected_fnv = hrx_kcache_get_u64_le(raw + 24);
   if (gx == 0 || gy == 0 || gz == 0 ||
       gx > 65535u || gy > 65535u || gz > 65535u ||
-      sz == 0 || sz > HRX_KCACHE_MAX_HSACO_BYTES) {
-    fclose(f);
+      sz == 0 || sz > HRX_KCACHE_MAX_HSACO_BYTES ||
+      (uint64_t)sz + HRX_KCACHE_HEADER_BYTES != file_size) {
+    free(raw);
     return -1;
   }
-  uint8_t* buf = (uint8_t*)malloc(sz);
-  if (!buf) {
-    fclose(f);
-    return -1;
-  }
-  size_t got = fread(buf, 1, sz, f);
-  int extra = fgetc(f);
-  fclose(f);
-  if (got != sz || extra != EOF) {
-    free(buf);
-    return -1;
-  }
-  uint64_t actual_fnv = hrx_kcache_fnv64_update(14695981039346656037ULL, hdr, 24);
-  actual_fnv = hrx_kcache_fnv64_update(actual_fnv, buf, sz);
+  uint64_t actual_fnv = hrx_kcache_fnv64_update(14695981039346656037ULL, raw, 24);
+  actual_fnv = hrx_kcache_fnv64_update(actual_fnv, raw + HRX_KCACHE_HEADER_BYTES, sz);
   if (actual_fnv != expected_fnv) {
-    free(buf);
+    free(raw);
     return -1;
   }
+  memmove(raw, raw + HRX_KCACHE_HEADER_BYTES, sz);
   *out_gx = gx;
   *out_gy = gy;
   *out_gz = gz;
-  *out_hsaco = buf;
+  *out_hsaco = raw;
   *out_hsaco_size = sz;
   return 0;
 }
@@ -421,17 +437,18 @@ static inline int hrx_kcache_prune_dir(const char* dir, uint64_t max_bytes) {
   return removed;
 }
 
-static inline int hrx_kcache_write_atomic(const char* dir, const char* path,
-                                          uint32_t gx, uint32_t gy, uint32_t gz,
-                                          const uint8_t* hsaco,
-                                          size_t hsaco_size) {
-  if (!dir || !path || !hsaco || hsaco_size == 0 ||
+static inline int hrx_kcache_write_atomic_no_mkdir(const char* path,
+                                                   uint32_t gx, uint32_t gy,
+                                                   uint32_t gz,
+                                                   const uint8_t* hsaco,
+                                                   size_t hsaco_size) {
+  if (!path || !hsaco || hsaco_size == 0 ||
       hsaco_size > HRX_KCACHE_MAX_HSACO_BYTES ||
       gx == 0 || gy == 0 || gz == 0 ||
       gx > 65535u || gy > 65535u || gz > 65535u) {
+    errno = EINVAL;
     return -1;
   }
-  if (hrx_kcache_mkdir_p(dir) != 0) return -1;
 
 #ifdef _WIN32
   unsigned long pid_val = (unsigned long)_getpid();
@@ -440,7 +457,10 @@ static inline int hrx_kcache_write_atomic(const char* dir, const char* path,
 #endif
   char tmp_path[1100];
   int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.%lu.tmp", path, pid_val);
-  if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return -1;
+  if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+    errno = EINVAL;
+    return -1;
+  }
 
   uint8_t hdr[HRX_KCACHE_HEADER_BYTES];
   memcpy(hdr, "HRXKC002", 8);
@@ -457,23 +477,47 @@ static inline int hrx_kcache_write_atomic(const char* dir, const char* path,
   size_t w1 = fwrite(hdr, 1, sizeof(hdr), f);
   size_t w2 = fwrite(hsaco, 1, hsaco_size, f);
   int ok = (w1 == sizeof(hdr) && w2 == hsaco_size && fflush(f) == 0);
-  if (fclose(f) != 0) ok = 0;
+  int saved_errno = ok ? 0 : errno;
+  if (fclose(f) != 0 && ok) {
+    ok = 0;
+    saved_errno = errno;
+  }
   if (!ok) {
     remove(tmp_path);
+    errno = saved_errno;
     return -1;
   }
 #ifdef _WIN32
   if (!MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING)) {
+    DWORD gle = GetLastError();
+    saved_errno = (gle == ERROR_PATH_NOT_FOUND || gle == ERROR_FILE_NOT_FOUND) ? ENOENT : EIO;
     remove(tmp_path);
+    errno = saved_errno;
     return -1;
   }
 #else
   if (rename(tmp_path, path) != 0) {
+    saved_errno = errno;
     remove(tmp_path);
+    errno = saved_errno;
     return -1;
   }
 #endif
   return 0;
+}
+
+static inline int hrx_kcache_write_atomic(const char* dir, const char* path,
+                                          uint32_t gx, uint32_t gy, uint32_t gz,
+                                          const uint8_t* hsaco,
+                                          size_t hsaco_size) {
+  if (!dir || !path || !hsaco || hsaco_size == 0 ||
+      hsaco_size > HRX_KCACHE_MAX_HSACO_BYTES ||
+      gx == 0 || gy == 0 || gz == 0 ||
+      gx > 65535u || gy > 65535u || gz > 65535u) {
+    return -1;
+  }
+  if (hrx_kcache_mkdir_p(dir) != 0) return -1;
+  return hrx_kcache_write_atomic_no_mkdir(path, gx, gy, gz, hsaco, hsaco_size);
 }
 
 #ifdef __cplusplus

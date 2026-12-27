@@ -137,6 +137,32 @@ typedef struct hrx_hal_host_write_t {
   size_t byte_size;
 } hrx_hal_host_write_t;
 #define HRX_HAL_MAX_HOST_WRITES 4
+typedef struct hrx_hal_host_read_t {
+  hrx_hal_buffer_t* buffer;
+  size_t src_offset;
+  void* dst;
+  size_t byte_size;
+} hrx_hal_host_read_t;
+#define HRX_HAL_MAX_HOST_READS 4
+
+int hrx_hal_buffers_download_batch(hrx_hal_runtime_t* rt,
+                                   const hrx_hal_host_read_t* reads,
+                                   size_t read_count,
+                                   char* err_buf, size_t err_cap);
+
+int hrx_hal_cmdbuf_submit_io_multi(hrx_hal_runtime_t* rt,
+                                   hrx_hal_cmdbuf_t* cmd,
+                                   const hrx_hal_host_write_t* writes, size_t write_count,
+                                   const hrx_hal_host_read_t* reads, size_t read_count,
+                                   char* err_buf, size_t err_cap);
+
+int hrx_hal_cmdbuf_execute_io_multi(hrx_hal_runtime_t* rt,
+                                    hrx_hal_cmdbuf_t* cmd,
+                                    const hrx_hal_host_write_t* writes, size_t write_count,
+                                    const hrx_hal_host_read_t* reads, size_t read_count,
+                                    double* out_total_us,
+                                    char* err_buf, size_t err_cap);
+
 int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt,
                              hrx_hal_cmdbuf_t* cmd,
                              const hrx_hal_host_write_t* writes, size_t write_count,

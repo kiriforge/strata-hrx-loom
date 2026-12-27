@@ -5,6 +5,10 @@
 // The xor of all dwords only guards a store to |sink|, which nothing reads: it keeps the loads alive.
 amdgpu.target<gfx12-generic> @rdna4_w32 {subgroup_size = 32}
 config.def @ra.wgs = 4 : index
+config.def @ra.k_used = 8 : index
+config.def @ra.n_exp = 64 : index
+config.def @ra.exp_bytes = 1048576 : index
+config.def @ra.wgs_per_exp = 4 : index
 
 kernel.def target(@rdna4_w32) @ra_touch() {
   %u = index.constant 1 : index
@@ -42,6 +46,81 @@ kernel.def target(@rdna4_w32) @ra_touch() {
   scf.if %hit {
     %sv = buffer.view %s_na[%base] : buffer -> view<256xi32>
     view.store %x, %sv[%tid] : i32, view<256xi32>
+  }
+  kernel.return
+}
+
+// Dynamic read-ahead for MoE ffn_down_exps after b_moe_ids is populated (gfx12).
+// Each workgroup touches one 256 KiB chunk of expert e = ids[slot] with 256-byte stride.
+// When (exp_bytes % 4) != 0, base_off is rounded down to a 4-byte boundary so dword loads remain
+// aligned while bounds checking keeps every load inside [0, n_exp * exp_bytes).
+kernel.def target(@rdna4_w32) @ra_touch_moe() {
+  %u = index.constant 1 : index
+  %k_used = config.get @ra.k_used : index
+  %wgs_per_exp = config.get @ra.wgs_per_exp : index
+  %gx = index.mul %k_used, %wgs_per_exp : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%w: buffer, %ids: buffer, %sink: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c1_o = index.constant 1 : offset
+  %wg = index.constant 256 : index
+  %per = index.constant 4 : index
+  %sd = index.constant 64 : index
+  %zero = scalar.constant 0 : i32
+  %magic = scalar.constant 1515870810 : i32
+  %k_used = config.get @ra.k_used : index
+  %n_exp = config.get @ra.n_exp : index
+  %exp_bytes = config.get @ra.exp_bytes : index
+  %wgs_per_exp = config.get @ra.wgs_per_exp : index
+  %bx = kernel.workgroup.id<x> : index
+  %tid = kernel.workitem.id<x> : index
+  %w_na, %i_na, %s_na = buffer.assume.noalias %w, %ids, %sink : buffer, buffer, buffer
+  %slot = index.div %bx, %wgs_per_exp : index
+  %chunk = index.rem %bx, %wgs_per_exp : index
+  %iv = buffer.view %i_na[%base] : buffer -> view<[%k_used]xi32>
+  %e_i = view.load %iv[%slot] : view<[%k_used]xi32> -> i32
+  %n_exp_i = index.cast %n_exp : index to i32
+  %e_ge0 = scalar.cmpi sge, %e_i, %zero : i32
+  %e_lt = scalar.cmpi slt, %e_i, %n_exp_i : i32
+  %e_ok = scalar.andi %e_ge0, %e_lt : i1
+  scf.if %e_ok {
+    %e = index.cast %e_i : i32 to index
+    %exp_b_o = index.scale %exp_bytes, %c1_o : index, offset -> offset
+    %base_off = index.scale %e, %exp_b_o : index, offset -> offset
+    %rem4 = index.rem %exp_bytes, %c4 : index
+    %e_rem = index.rem %e, %c4 : index
+    %prod_rem = index.mul %e_rem, %rem4 : index
+    %head_pad = index.rem %prod_rem, %c4 : index
+    %head_pad_o = index.scale %head_pad, %c1_o : index, offset -> offset
+    %aligned_off = index.sub %base_off, %head_pad_o : offset
+    %dw_tot = index.div %exp_bytes, %c4 : index
+    %lines_wg = index.mul %wg, %per : index
+    %first = index.mul %chunk, %lines_wg : index
+    %wv = buffer.view %w_na[%aligned_off] : buffer -> view<[%dw_tot]xi32>
+    %x = scf.for %p = [%c0 to %per step %c1](%a = %zero : i32) -> (i32) unroll {
+      %r = index.mul %p, %wg : index
+      %l0 = index.add %first, %r : index
+      %l = index.add %l0, %tid : index
+      %di = index.mul %l, %sd : index
+      %in_b = index.cmp ult, %di, %dw_tot : index
+      %v = scf.if %in_b -> (i32) {
+        %ld = view.load %wv[%di] : view<[%dw_tot]xi32> -> i32
+        scf.yield %ld : i32
+      } else {
+        scf.yield %zero : i32
+      }
+      %n1 = scalar.xori %a, %v : i32
+      scf.yield %n1 : i32
+    }
+    %hit = scalar.cmpi eq, %x, %magic : i32
+    scf.if %hit {
+      %sv = buffer.view %s_na[%base] : buffer -> view<256xi32>
+      view.store %x, %sv[%tid] : i32, view<256xi32>
+    }
   }
   kernel.return
 }

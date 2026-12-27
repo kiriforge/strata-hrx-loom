@@ -1149,8 +1149,9 @@ struct GgufFile {
 // GPT-2 byte-level BPE decoder for clean readable token printing
 static std::string decode_gpt2_token(const std::string& raw) {
   static bool init = false;
-  static std::unordered_map<uint32_t, uint8_t> u2b;
+  static int16_t u2b[324];
   if (!init) {
+    std::fill_n(u2b, 324, (int16_t)-1);
     std::vector<int> bs;
     for (int i = 33; i <= 126; ++i) bs.push_back(i);
     for (int i = 161; i <= 172; ++i) bs.push_back(i);
@@ -1164,10 +1165,13 @@ static std::string decode_gpt2_token(const std::string& raw) {
         n++;
       }
     }
-    for (size_t i = 0; i < bs.size(); ++i) u2b[(uint32_t)cs[i]] = (uint8_t)bs[i];
+    for (size_t i = 0; i < bs.size(); ++i) {
+      if (cs[i] >= 0 && cs[i] < 324) u2b[cs[i]] = (int16_t)bs[i];
+    }
     init = true;
   }
   std::string out;
+  out.reserve(raw.size());
   size_t i = 0;
   while (i < raw.size()) {
     uint8_t c = (uint8_t)raw[i];
@@ -1185,8 +1189,7 @@ static std::string decode_gpt2_token(const std::string& raw) {
       i++;
       continue;
     }
-    auto it = u2b.find(cp);
-    if (it != u2b.end()) out.push_back((char)it->second);
+    if (cp < 324 && u2b[cp] >= 0) out.push_back((char)u2b[cp]);
     else out.append(raw, i, adv);
     i += adv;
   }
@@ -1236,12 +1239,32 @@ struct Engine {
   std::unordered_map<std::string, hrx_hal_buffer_t*> weights;
   std::unordered_map<std::string, GgufTensorInfo> wmeta;
   hrx_hal_cmdbuf_t* step_cmd = nullptr;
+  hrx_hal_cmdbuf_t* step_topk_cmd = nullptr;
   hrx_hal_cmdbuf_t* verify_t4_cmd = nullptr;
   hrx_hal_cmdbuf_t* commit_t4_cmd = nullptr;
   hrx_hal_cmdbuf_t* commit_t4_full_cmd = nullptr;
+  hrx_hal_cmdbuf_t* commit_t4_draft0_cmd = nullptr;
   hrx_hal_cmdbuf_t* draft_cmd = nullptr;
   hrx_hal_cmdbuf_t* copy_r_to_h_cmd = nullptr;
   hrx_hal_cmdbuf_t* copy_r_slice_to_h_cmd = nullptr;
+  bool pf_d0_valid = false;
+  int32_t pf_d0_in_tok = -1;
+  int32_t pf_d0_pos = -1;
+  int32_t pf_d0_out_tok = -1;
+  static constexpr int kGpuTopkGroups = 64;
+  static constexpr int kGpuTopkMaxK = 128;
+  struct TopKPair { float val; int32_t id; };
+  static_assert(sizeof(TopKPair) == 8, "TopKPair must be 8 bytes");
+  hrx_hal_buffer_t* b_topk_s1_val = nullptr; // [64 * 128] f32
+  hrx_hal_buffer_t* b_topk_s1_idx = nullptr; // [64 * 128] i32
+  hrx_hal_buffer_t* b_topk_out = nullptr;    // [128 * 2] i32 (packed TopKPair)
+  hrx_hal_buffer_t* b_topk_k = nullptr;      // [1] i32 (runtime k_eff)
+  std::array<TopKPair, kGpuTopkMaxK> io_topk_out{};
+  int32_t uploaded_topk_k = 0;
+  std::vector<float> sample_logits_buf;
+  std::vector<int32_t> sample_idx_buf;
+  std::vector<std::pair<float, int32_t>> sample_cand_buf;
+  std::vector<double> sample_w_buf;
   bool load_mtp = false;
   bool use_mtp3 = false;
   bool mtp_exact_kv = false;
@@ -1353,8 +1376,15 @@ struct Engine {
   hrx_hal_buffer_t* b_hyb_slot_map[41] = {};
   hrx_hal_buffer_t* b_hyb_hit_cnt[41] = {};
   int32_t hyb_slot_map_h[41][256] = {};
+  int32_t hyb_prev_cnt[41][256] = {};
+  float hyb_ema[41][256] = {};
   int32_t hyb_cap[41] = {};
   bool use_gtt_hyb = false;
+  bool use_hyb_ema = false;
+  float hyb_ema_decay = 0.8f;
+  float hyb_hyst_ratio = 1.25f;
+  int hyb_promote_every = 0;
+  uint64_t hyb_last_promote_step = 0;
   uint64_t hyb_step_count = 0;
   uint64_t hyb_promoted_total = 0;
   std::vector<int> hyb_promote_steps;
@@ -1474,10 +1504,10 @@ struct Engine {
 
   std::unordered_map<hrx_hal_kernel_t*, std::string> kernel_sym;
   // Dispatch list storage (buffers arrays must stay alive)
-  std::vector<DispatchItem> step_items;
-  std::vector<DispatchItem> verify_items, commit_items, commit_full_items, draft_items, copy_r_items, copy_rs_items;
-  std::vector<hrx_hal_dispatch_desc_t> verify_descs, commit_descs, commit_full_descs, draft_descs, copy_r_descs, copy_rs_descs;
-  std::vector<hrx_hal_dispatch_desc_t> step_descs;
+  std::vector<DispatchItem> step_items, step_topk_items;
+  std::vector<DispatchItem> verify_items, commit_items, commit_full_items, commit_draft0_items, draft_items, copy_r_items, copy_rs_items;
+  std::vector<hrx_hal_dispatch_desc_t> verify_descs, commit_descs, commit_full_descs, commit_draft0_descs, draft_descs, copy_r_descs, copy_rs_descs;
+  std::vector<hrx_hal_dispatch_desc_t> step_descs, step_topk_descs;
 
   // v1.2 Qwen4 Batch Prefill lazy buffers & command buffers
   bool pf_initialized = false;
@@ -1544,6 +1574,7 @@ struct Engine {
   ~Engine() {
     close_mmap();
     if (step_cmd) hrx_hal_cmdbuf_destroy(step_cmd);
+    if (step_topk_cmd) hrx_hal_cmdbuf_destroy(step_topk_cmd);
     for (auto& st : moe_stg_steps) {
       if (st.pre_cmd) hrx_hal_cmdbuf_destroy(st.pre_cmd);
       if (st.moe_cmd) hrx_hal_cmdbuf_destroy(st.moe_cmd);
@@ -1552,6 +1583,7 @@ struct Engine {
     if (verify_t4_cmd) hrx_hal_cmdbuf_destroy(verify_t4_cmd);
     if (commit_t4_cmd) hrx_hal_cmdbuf_destroy(commit_t4_cmd);
     if (commit_t4_full_cmd) hrx_hal_cmdbuf_destroy(commit_t4_full_cmd);
+    if (commit_t4_draft0_cmd) hrx_hal_cmdbuf_destroy(commit_t4_draft0_cmd);
     if (draft_cmd) hrx_hal_cmdbuf_destroy(draft_cmd);
     if (draft_cmd_t1) hrx_hal_cmdbuf_destroy(draft_cmd_t1);
     if (copy_r_to_h_cmd) hrx_hal_cmdbuf_destroy(copy_r_to_h_cmd);
@@ -2048,6 +2080,7 @@ struct Engine {
   }
 
   void reset_states() {
+    pf_d0_valid = false;
     zero_buf(b_ple_hist, 8192 * 9 * 4);
     size_t kv_zbytes = (qsa_kv_half_bytes > 0) ? qsa_kv_half_bytes : ((size_t)max_seq * 2 * 256 * 4);
     if (b_qsa_kcache_40) zero_buf(b_qsa_kcache_40, kv_zbytes);
@@ -2548,6 +2581,11 @@ struct Engine {
           if (n_hyb > 0) {
             use_gtt_hyb = true;
             hyb_promote_steps.clear();
+            hyb_promote_every = 64;
+            hyb_last_promote_step = 0;
+            use_hyb_ema = true;
+            hyb_ema_decay = 0.8f;
+            hyb_hyst_ratio = 1.25f;
             const char* epa = std::getenv("STRATA_HRX_GTT_HYB_PROMOTE_AT");
             std::string ps = (epa && *epa) ? std::string(epa) : std::string("16,48");
             if (ps != "0" && ps != "off") {
@@ -2561,8 +2599,21 @@ struct Engine {
                 pos = comma + 1;
               }
             }
-            std::printf("[GTT-HYB] enabled layers=%d total_slots=%d fill=%d%% (%.1f MiB VRAM, promote_at=%s)\n",
-                        n_hyb, total_slots, fill_pct, hyb_bytes / (1024.0 * 1024.0), ps.c_str());
+            if (const char* epe = std::getenv("STRATA_HRX_GTT_HYB_PROMOTE_EVERY")) {
+              if (*epe) hyb_promote_every = std::max(0, std::atoi(epe));
+            }
+            if (const char* eem = std::getenv("STRATA_HRX_GTT_HYB_EMA")) {
+              use_hyb_ema = (std::atoi(eem) != 0);
+            }
+            if (const char* edc = std::getenv("STRATA_HRX_GTT_HYB_EMA_DECAY")) {
+              if (*edc) hyb_ema_decay = std::max(0.05f, std::min(0.999f, (float)std::atof(edc)));
+            }
+            if (const char* ehr = std::getenv("STRATA_HRX_GTT_HYB_HYST_RATIO")) {
+              if (*ehr) hyb_hyst_ratio = std::max(1.0f, (float)std::atof(ehr));
+            }
+            std::printf("[GTT-HYB] enabled layers=%d total_slots=%d fill=%d%% (%.1f MiB VRAM, promote_at=%s, every=%d, ema=%d, decay=%.2f, hyst=%.2f)\n",
+                        n_hyb, total_slots, fill_pct, hyb_bytes / (1024.0 * 1024.0), ps.c_str(),
+                        hyb_promote_every, use_hyb_ema ? 1 : 0, hyb_ema_decay, hyb_hyst_ratio);
           }
         }
       }
@@ -3111,7 +3162,8 @@ struct Engine {
           b == b_q_full || b == b_k_raw || b == b_v_raw || b == b_q_rot || b == b_qsa_y || b == b_qsa_part ||
           b == b_router_logits || b == b_router_cta_ctr || b == b_topk_ids || b == b_topk_w || b == b_shexp_gate ||
           b == b_moe_inter || b == b_moe_out || b == b_sh_inter ||
-          b == b_logits || b == b_arg_val || b == b_arg_idx || b == b_out_id) return true;
+          b == b_logits || b == b_arg_val || b == b_arg_idx || b == b_out_id ||
+          b == b_topk_s1_val || b == b_topk_s1_idx || b == b_topk_out) return true;
       for (int l = 0; l < 40; ++l) {
         if (b == b_gdn_state[l] || b == b_gdn_conv_st[l] || b == b_qsa_kcache[l] || b == b_qsa_vcache[l]) return true;
       }
@@ -3140,6 +3192,8 @@ struct Engine {
       if (sym == "fused_router_gemv_topk8_shexp_mwg_f32") return {it.bufs[3], it.bufs[4], it.bufs[5], it.bufs[6], it.bufs[7]};
       if (sym == "router_topk8_shexp_f32" || sym == "router_topk8_shexp_warp_f32" || sym == "fused_router_gemv_topk8_shexp_f32") return {it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym == "argmax_stage1_f32") return {it.bufs[1], it.bufs[2]};
+      if (sym == "dk_topk_stage1_f32") return {it.bufs[1], it.bufs[2]};
+      if (sym == "dk_topk_stage2_f32") return {it.bufs[2]};
       if (sym == "hc_write_f32") return {it.bufs[0]};
       if (sym == "mtp_eh_norm_per_hc_f32" || sym == "mtp_eh_norm_pooled_f32") return {it.bufs[4], it.bufs[5]};
       // All other kernels write only their last buffer argument
@@ -3261,7 +3315,6 @@ struct Engine {
     b_moe_inter_t4 = alloc_buf(4 * 4096 * 4, false);
     b_sh_inter_t4 = alloc_buf(4 * 512 * 4, false);
     b_sh_out_t4 = alloc_buf(4 * 2048 * 4, false);
-    b_logits_t4 = alloc_buf(4 * 248320 * 4, false);
     b_arg_val_t4 = alloc_buf(4 * 256 * 4, false);
     b_arg_idx_t4 = alloc_buf(4 * 256 * 4, false);
   }
@@ -3341,7 +3394,7 @@ struct Engine {
     auto is_ro = [&](hrx_hal_buffer_t* b) -> bool {
       if (b == b_iq3s_grid || b == b_iq2s_grid || b == b_iq2xs_grid || b == b_iq2xxs_grid ||
           b == b_iq3xxs_grid || b == b_iq1s_grid || b == b_iq4nl_lut || b == b_iq4xs_pair ||
-          b == b_cos_sin || b == b_pos || b == b_n_acc || b == b_const_3 || b == b_ple_emb || b == b_ple_emb_t4 || b == b_emb_1) return true;
+          b == b_cos_sin || b == b_pos || b == b_n_acc || b == b_const_3 || b == b_ple_emb || b == b_ple_emb_t4 || b == b_emb_1 || b == b_topk_k) return true;
       for (const auto& kv : weights) if (kv.second == b) return true;
       for (int l = 0; l < 40; ++l) {
         if (b == b_hyb_gate_v[l] || b == b_hyb_up_v[l] || b == b_hyb_down_v[l] || b == b_hyb_slot_map[l]) return true;
@@ -3366,6 +3419,8 @@ struct Engine {
       if (sym == "fused_router_gemv_topk8_shexp_mwg_f32") return {it.bufs[3], it.bufs[4], it.bufs[5], it.bufs[6], it.bufs[7]};
       if (sym.find("router_topk8_shexp") != std::string::npos || sym == "fused_router_gemv_topk8_shexp_f32") return {it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym.find("argmax_stage1") != std::string::npos) return {it.bufs[1], it.bufs[2]};
+      if (sym == "dk_topk_stage1_f32") return {it.bufs[1], it.bufs[2]};
+      if (sym == "dk_topk_stage2_f32") return {it.bufs[2]};
       if (sym == "gemv_q6_k_dp4a_argmax_s1_t4" || sym == "gemv_q5_k_dp4a_argmax_s1_t4") return {it.bufs[2], it.bufs[3]};
       if (sym == "hc_write_f32") return {it.bufs[0]};
       if (sym == "mtp_eh_norm_per_hc_f32" || sym == "mtp_eh_norm_pooled_f32") return {it.bufs[4], it.bufs[5]};
@@ -3669,6 +3724,7 @@ struct Engine {
       push(verify_items, get_kernel("qwen4_output_fused.loom", ocfg.str(), asym),
            {weights.at("output.weight"), b_q8_mixed_t4, b_arg_val_t4, b_arg_idx_t4});
     } else {
+      if (!b_logits_t4) b_logits_t4 = alloc_buf(4 * 248320 * 4, false);
       emit_dense_t4(verify_items, "output.weight", b_mixed_t4, b_logits_t4, b_q8_mixed_t4, true);
       push(verify_items, get_kernel("qwen4_layer_ops_t4.loom", "", "argmax_stage1_t4"), {b_logits_t4, b_arg_val_t4, b_arg_idx_t4});
     }
@@ -3855,6 +3911,15 @@ struct Engine {
       push(draft_items, get_kernel("qwen4_layer_ops.loom", "", "argmax_stage2_f32"), {b_arg_val, b_arg_idx, b_draft_id});
     }
     draft_cmd = compile_graph_minbar(draft_items, draft_descs, "DRAFT-BLK40", rd);
+    {
+      const char* empf = std::getenv("STRATA_HRX_MTP_PARTIAL_FUSE");
+      if (!empf || std::string(empf) != "0") {
+        commit_draft0_items = commit_items;
+        for (const auto& it : draft_items) commit_draft0_items.push_back(it);
+        double rcd = 0.0;
+        commit_t4_draft0_cmd = compile_graph_minbar(commit_draft0_items, commit_draft0_descs, "COMMIT-T4-DRAFT0", rcd);
+      }
+    }
   }
 
   void read_embed_row(GgufFile& model, int32_t tok, float emb_f32[2048]) {
@@ -4739,6 +4804,27 @@ struct Engine {
     }
   }
 
+  void note_hyb_steps(uint64_t delta) {
+    if (!use_gtt_hyb || delta == 0) return;
+    const uint64_t prev_step = hyb_step_count;
+    hyb_step_count += delta;
+    bool do_promote = false;
+    for (int ps : hyb_promote_steps) {
+      if ((uint64_t)ps > prev_step && (uint64_t)ps <= hyb_step_count) {
+        do_promote = true;
+        break;
+      }
+    }
+    if (!do_promote && hyb_promote_every > 0 &&
+        (hyb_step_count - hyb_last_promote_step) >= (uint64_t)hyb_promote_every) {
+      do_promote = true;
+    }
+    if (do_promote) {
+      hyb_last_promote_step = hyb_step_count;
+      promote_hot_gtt_experts();
+    }
+  }
+
   void promote_hot_gtt_experts() {
     char herr[512] = {};
     int32_t cnt[256];
@@ -4748,35 +4834,6 @@ struct Engine {
       if (!b_hyb_slot_map[l] || !b_hyb_hit_cnt[l] || hyb_cap[l] <= 0) continue;
       if (hrx_hal_buffer_download(rt, b_hyb_hit_cnt[l], cnt, sizeof(cnt), herr, sizeof(herr)) != 0) continue;
       const int cap = hyb_cap[l];
-      std::array<int, 256> order{};
-      for (int i = 0; i < 256; ++i) order[(size_t)i] = i;
-      std::partial_sort(order.begin(), order.begin() + cap, order.end(),
-                        [&](int a, int b) {
-                          if (cnt[a] != cnt[b]) return cnt[a] > cnt[b];
-                          return a < b;
-                        });
-      uint8_t want[256] = {};
-      for (int i = 0; i < cap; ++i) {
-        if (cnt[order[(size_t)i]] > 0) want[order[(size_t)i]] = 1;
-      }
-      std::vector<int> free_slots;
-      std::vector<uint8_t> slot_used((size_t)cap, 0);
-      for (int e = 0; e < 256; ++e) {
-        int s = hyb_slot_map_h[l][e];
-        if (s >= 0 && s < cap) {
-          if (want[e]) {
-            slot_used[(size_t)s] = 1;
-          } else {
-            free_slots.push_back(s);
-            hyb_slot_map_h[l][e] = -1;
-          }
-        }
-      }
-      for (int s = 0; s < cap; ++s) {
-        if (!slot_used[(size_t)s] && std::find(free_slots.begin(), free_slots.end(), s) == free_slots.end()) {
-          free_slots.push_back(s);
-        }
-      }
       std::string pfx = "blk." + std::to_string(l) + ".";
       const auto& tg = wmeta.at(pfx + "ffn_gate_exps.weight");
       const auto& td = wmeta.at(pfx + "ffn_down_exps.weight");
@@ -4786,17 +4843,109 @@ struct Engine {
       hrx_hal_buffer_t* wu = weights.at(pfx + "ffn_up_exps.weight");
       hrx_hal_buffer_t* wd = weights.at(td.name);
       bool changed = false;
-      for (int i = 0; i < cap; ++i) {
-        int e = order[(size_t)i];
-        if (!want[e] || hyb_slot_map_h[l][e] >= 0 || free_slots.empty()) continue;
-        int dst_s = free_slots.back();
-        free_slots.pop_back();
-        batch_copies.push_back({b_hyb_gate_v[l], (size_t)dst_s * egu, wg, (size_t)e * egu, egu});
-        batch_copies.push_back({b_hyb_up_v[l],   (size_t)dst_s * egu, wu, (size_t)e * egu, egu});
-        batch_copies.push_back({b_hyb_down_v[l], (size_t)dst_s * edn, wd, (size_t)e * edn, edn});
-        hyb_slot_map_h[l][e] = dst_s;
-        hyb_promoted_total++;
-        changed = true;
+
+      if (use_hyb_ema) {
+        for (int e = 0; e < 256; ++e) {
+          int32_t delta = cnt[e] - hyb_prev_cnt[l][e];
+          if (delta < 0) delta = 0;
+          hyb_prev_cnt[l][e] = cnt[e];
+          hyb_ema[l][e] = hyb_ema[l][e] * hyb_ema_decay + (float)delta;
+        }
+        std::vector<uint8_t> slot_used((size_t)cap, 0);
+        std::vector<int> res_exps;
+        std::vector<int> cand_exps;
+        res_exps.reserve((size_t)cap);
+        cand_exps.reserve(256);
+        for (int e = 0; e < 256; ++e) {
+          int s = hyb_slot_map_h[l][e];
+          if (s >= 0 && s < cap) {
+            slot_used[(size_t)s] = 1;
+            res_exps.push_back(e);
+          } else if (hyb_ema[l][e] > 0.0f) {
+            cand_exps.push_back(e);
+          }
+        }
+        std::vector<int> free_slots;
+        for (int s = 0; s < cap; ++s) {
+          if (!slot_used[(size_t)s]) free_slots.push_back(s);
+        }
+        std::sort(cand_exps.begin(), cand_exps.end(), [&](int a, int b) {
+          if (hyb_ema[l][a] != hyb_ema[l][b]) return hyb_ema[l][a] > hyb_ema[l][b];
+          return a < b;
+        });
+        std::sort(res_exps.begin(), res_exps.end(), [&](int a, int b) {
+          if (hyb_ema[l][a] != hyb_ema[l][b]) return hyb_ema[l][a] < hyb_ema[l][b];
+          return a > b;
+        });
+        size_t ci = 0;
+        while (ci < cand_exps.size() && !free_slots.empty()) {
+          int e = cand_exps[ci++];
+          int dst_s = free_slots.back();
+          free_slots.pop_back();
+          batch_copies.push_back({b_hyb_gate_v[l], (size_t)dst_s * egu, wg, (size_t)e * egu, egu});
+          batch_copies.push_back({b_hyb_up_v[l],   (size_t)dst_s * egu, wu, (size_t)e * egu, egu});
+          batch_copies.push_back({b_hyb_down_v[l], (size_t)dst_s * edn, wd, (size_t)e * edn, edn});
+          hyb_slot_map_h[l][e] = dst_s;
+          hyb_promoted_total++;
+          changed = true;
+        }
+        size_t ri = 0;
+        while (ci < cand_exps.size() && ri < res_exps.size()) {
+          int cand_e = cand_exps[ci++];
+          int evict_e = res_exps[ri++];
+          if (hyb_ema[l][cand_e] <= hyb_ema[l][evict_e] * hyb_hyst_ratio) break;
+          int dst_s = hyb_slot_map_h[l][evict_e];
+          if (dst_s < 0 || dst_s >= cap) continue;
+          hyb_slot_map_h[l][evict_e] = -1;
+          batch_copies.push_back({b_hyb_gate_v[l], (size_t)dst_s * egu, wg, (size_t)cand_e * egu, egu});
+          batch_copies.push_back({b_hyb_up_v[l],   (size_t)dst_s * egu, wu, (size_t)cand_e * egu, egu});
+          batch_copies.push_back({b_hyb_down_v[l], (size_t)dst_s * edn, wd, (size_t)cand_e * edn, edn});
+          hyb_slot_map_h[l][cand_e] = dst_s;
+          hyb_promoted_total++;
+          changed = true;
+        }
+      } else {
+        std::array<int, 256> order{};
+        for (int i = 0; i < 256; ++i) order[(size_t)i] = i;
+        std::partial_sort(order.begin(), order.begin() + cap, order.end(),
+                          [&](int a, int b) {
+                            if (cnt[a] != cnt[b]) return cnt[a] > cnt[b];
+                            return a < b;
+                          });
+        uint8_t want[256] = {};
+        for (int i = 0; i < cap; ++i) {
+          if (cnt[order[(size_t)i]] > 0) want[order[(size_t)i]] = 1;
+        }
+        std::vector<int> free_slots;
+        std::vector<uint8_t> slot_used((size_t)cap, 0);
+        for (int e = 0; e < 256; ++e) {
+          int s = hyb_slot_map_h[l][e];
+          if (s >= 0 && s < cap) {
+            if (want[e]) {
+              slot_used[(size_t)s] = 1;
+            } else {
+              free_slots.push_back(s);
+              hyb_slot_map_h[l][e] = -1;
+            }
+          }
+        }
+        for (int s = 0; s < cap; ++s) {
+          if (!slot_used[(size_t)s] && std::find(free_slots.begin(), free_slots.end(), s) == free_slots.end()) {
+            free_slots.push_back(s);
+          }
+        }
+        for (int i = 0; i < cap; ++i) {
+          int e = order[(size_t)i];
+          if (!want[e] || hyb_slot_map_h[l][e] >= 0 || free_slots.empty()) continue;
+          int dst_s = free_slots.back();
+          free_slots.pop_back();
+          batch_copies.push_back({b_hyb_gate_v[l], (size_t)dst_s * egu, wg, (size_t)e * egu, egu});
+          batch_copies.push_back({b_hyb_up_v[l],   (size_t)dst_s * egu, wu, (size_t)e * egu, egu});
+          batch_copies.push_back({b_hyb_down_v[l], (size_t)dst_s * edn, wd, (size_t)e * edn, edn});
+          hyb_slot_map_h[l][e] = dst_s;
+          hyb_promoted_total++;
+          changed = true;
+        }
       }
       if (changed) changed_layers.push_back(l);
     }
@@ -4833,7 +4982,8 @@ struct Engine {
                 (unsigned long long)hyb_promoted_total);
   }
 
-  void init_draft_vocab_map(const std::vector<std::string>& vocab, FILE* log_fp) {
+  void init_draft_vocab_map(const std::vector<std::string>& vocab, FILE* log_fp,
+                            uint64_t model_data_offset = 0, uint64_t model_file_size = 0) {
     draft_vocab_map.clear();
     two_tier_dv.clear();
     use_two_tier_dv = false;
@@ -4875,14 +5025,26 @@ struct Engine {
             return;
           }
           uint64_t full_bytes = oti.dims[1] * rb;
-          std::vector<uint8_t> full_buf((size_t)full_bytes);
           char err[512] = {};
-          if (hrx_hal_buffer_download(rt, weights.at("output.weight"), full_buf.data(), (size_t)full_bytes, err, sizeof(err)) != 0) {
-            std::fprintf(stderr, "FATAL [DRAFT-VOCAB-2T] download output.weight: %s\n", err);
-            std::exit(1);
+          std::vector<uint8_t> full_buf;
+          const uint8_t* src_ptr = nullptr;
+          uint64_t mmap_pos = 0, mmap_end = 0;
+          const bool can_use_mmap =
+              model_mmap != nullptr && model_file_size > 0 && full_bytes <= oti.nbytes &&
+              !add_u64_overflow(model_data_offset, oti.offset, mmap_pos) &&
+              !add_u64_overflow(mmap_pos, full_bytes, mmap_end) && mmap_end <= model_file_size;
+          if (can_use_mmap) {
+            src_ptr = model_mmap + mmap_pos;
+          } else {
+            full_buf.resize((size_t)full_bytes);
+            if (hrx_hal_buffer_download(rt, weights.at("output.weight"), full_buf.data(), (size_t)full_bytes, err, sizeof(err)) != 0) {
+              std::fprintf(stderr, "FATAL [DRAFT-VOCAB-2T] download output.weight: %s\n", err);
+              std::exit(1);
+            }
+            src_ptr = full_buf.data();
           }
           std::vector<uint8_t> packed;
-          two_tier_dv.pack_lm_head(full_buf.data(), rb, oti.dims[1], packed);
+          two_tier_dv.pack_lm_head(src_ptr, rb, oti.dims[1], packed);
           packed_bytes = packed.size();
           b_draft_lm_head = alloc_buf(packed.size(), true);
           if (hrx_hal_buffer_upload(rt, b_draft_lm_head, packed.data(), packed.size(), err, sizeof(err)) != 0) {
@@ -4917,14 +5079,26 @@ struct Engine {
       return;
     }
     uint64_t full_bytes = oti.dims[1] * rb;
-    std::vector<uint8_t> full_buf((size_t)full_bytes);
     char err[512] = {};
-    if (hrx_hal_buffer_download(rt, weights.at("output.weight"), full_buf.data(), (size_t)full_bytes, err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL [DRAFT-VOCAB] download output.weight: %s\n", err);
-      std::exit(1);
+    std::vector<uint8_t> full_buf;
+    const uint8_t* src_ptr = nullptr;
+    uint64_t mmap_pos = 0, mmap_end = 0;
+    const bool can_use_mmap =
+        model_mmap != nullptr && model_file_size > 0 && full_bytes <= oti.nbytes &&
+        !add_u64_overflow(model_data_offset, oti.offset, mmap_pos) &&
+        !add_u64_overflow(mmap_pos, full_bytes, mmap_end) && mmap_end <= model_file_size;
+    if (can_use_mmap) {
+      src_ptr = model_mmap + mmap_pos;
+    } else {
+      full_buf.resize((size_t)full_bytes);
+      if (hrx_hal_buffer_download(rt, weights.at("output.weight"), full_buf.data(), (size_t)full_bytes, err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL [DRAFT-VOCAB] download output.weight: %s\n", err);
+        std::exit(1);
+      }
+      src_ptr = full_buf.data();
     }
     std::vector<uint8_t> packed;
-    strata::dv::pack_rows_from_buf(full_buf.data(), rb, oti.dims[1], id_map, packed);
+    strata::dv::pack_rows_from_buf(src_ptr, rb, oti.dims[1], id_map, packed);
     b_draft_lm_head = alloc_buf(packed.size(), true);
     if (hrx_hal_buffer_upload(rt, b_draft_lm_head, packed.data(), packed.size(), err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DRAFT-VOCAB] upload b_draft_lm_head: %s\n", err);
@@ -5073,18 +5247,10 @@ struct Engine {
       std::fprintf(stderr, "FATAL verify_t4_batch execute_io: %s\n", err);
       std::exit(1);
     }
-    if (use_gtt_hyb && !hyb_promote_steps.empty()) {
-      hyb_step_count += 4;
-      for (int ps : hyb_promote_steps) {
-        if ((uint64_t)ps <= hyb_step_count && (uint64_t)ps > hyb_step_count - 4) {
-          promote_hot_gtt_experts();
-          break;
-        }
-      }
-    }
   }
 
   void commit_t4_full(GgufFile& model, int32_t last_draft_tok, int32_t pos_after_last_draft, double& out_gpu_us) {
+    pf_d0_valid = false;
     char err[512] = {};
     int32_t n_acc = 4;
     const float* emb_ptr = get_embed_row_cached(model, last_draft_tok);
@@ -5100,7 +5266,33 @@ struct Engine {
     }
   }
 
+  void commit_t4_and_draft0(GgufFile& model, int32_t n_acc, int32_t next_tok, int32_t next_pos, double& out_gpu_us) {
+    pf_d0_valid = false;
+    char err[512] = {};
+    const float* emb_ptr = get_embed_row_cached(model, next_tok);
+    hrx_hal_host_write_t writes[3] = {
+        {b_n_acc, &n_acc, sizeof(n_acc)},
+        {b_emb_1, emb_ptr, 2048 * sizeof(float)},
+        {b_pos, &next_pos, sizeof(next_pos)},
+    };
+    int32_t did = -1;
+    if (hrx_hal_cmdbuf_execute_io(rt, commit_t4_draft0_cmd, writes, 3,
+                                  b_draft_id, &did, sizeof(did),
+                                  &out_gpu_us, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL commit_t4_and_draft0 execute_io: %s\n", err);
+      std::exit(1);
+    }
+    if (!draft_vocab_map.empty() && did >= 0 && (size_t)did < draft_vocab_map.size()) {
+      did = draft_vocab_map[(size_t)did];
+    }
+    pf_d0_valid = true;
+    pf_d0_in_tok = next_tok;
+    pf_d0_pos = next_pos;
+    pf_d0_out_tok = did;
+  }
+
   void commit_t4_exact(int32_t n_acc, double& out_gpu_us) {
+    pf_d0_valid = false;
     char err[512] = {};
     hrx_hal_host_write_t w = {b_n_acc, &n_acc, sizeof(n_acc)};
     if (hrx_hal_cmdbuf_execute_io(rt, commit_t4_cmd, &w, 1,
@@ -5239,16 +5431,11 @@ struct Engine {
   }
 #endif
 
-  int32_t forward_token(GgufFile& model, GgufFile& ngram, uint64_t ngram_data_off,
-                        int32_t tok, int32_t pos, int32_t prev[2],
-                        double* out_host_us, double* out_gpu_us, bool debug_layers = false) {
-    char err[512] = {};
-    double th0 = now_ms();
-
+  void prepare_token_inputs(GgufFile& model, GgufFile& ngram, uint64_t ngram_data_off,
+                            int32_t tok, int32_t prev[2], float r_host[4 * 2048], float ple_emb[2048]) {
     // 1. Read token_embd[tok] via unified multi-type decoder and broadcast to R[4, 2048]
     float emb_f32[2048];
     read_embed_row(model, tok, emb_f32);
-    float r_host[4 * 2048];
     for (int d = 0; d < 2048; ++d) {
       float v = emb_f32[d];
       r_host[0 * 2048 + d] = v;
@@ -5280,7 +5467,6 @@ struct Engine {
         rows16[head] = (uint32_t)(mixed % model.ple_vocab[head] + model.ple_offsets[head]);
       }
     }
-    float ple_emb[2048];
     const uint64_t row_bytes = (ngram_type == GGML_IQ4_NL) ? 72ULL : 136ULL;
     uint8_t row_buf[136];
     for (int h = 0; h < 16; ++h) {
@@ -5326,6 +5512,112 @@ struct Engine {
     }
     prev[0] = prev[1];
     prev[1] = tok;
+  }
+
+  bool can_use_gpu_topk(int vocab_size, int top_k) const {
+    const char* etk = std::getenv("STRATA_HRX_GPU_TOPK");
+    if (!etk || std::atoi(etk) == 0) return false;
+    auto oit = wmeta.find("output.weight");
+    if (oit == wmeta.end() || oit->second.dims.size() < 2) return false;
+    const int out_v = (int)oit->second.dims[1];
+    return step_cmd && use_reusable_cmd && !use_moe_staging &&
+           step_items.size() >= 2 &&
+           kernel_sym.find(step_items[step_items.size() - 2].kernel) != kernel_sym.end() &&
+           kernel_sym.at(step_items[step_items.size() - 2].kernel) == "argmax_stage1_f32" &&
+           kernel_sym.find(step_items[step_items.size() - 1].kernel) != kernel_sym.end() &&
+           kernel_sym.at(step_items[step_items.size() - 1].kernel) == "argmax_stage2_f32" &&
+           top_k > 0 && top_k <= kGpuTopkMaxK && top_k < vocab_size &&
+           top_k < out_v && vocab_size <= out_v;
+  }
+
+  void ensure_step_topk_cmd() {
+    if (step_topk_cmd || !step_cmd || !use_reusable_cmd || use_moe_staging || step_items.size() < 2) return;
+    if (!b_topk_s1_val) {
+      b_topk_s1_val = alloc_buf((size_t)kGpuTopkGroups * (size_t)kGpuTopkMaxK * 4ULL, false);
+      b_topk_s1_idx = alloc_buf((size_t)kGpuTopkGroups * (size_t)kGpuTopkMaxK * 4ULL, false);
+      b_topk_out = alloc_buf((size_t)kGpuTopkMaxK * sizeof(TopKPair), false);
+      b_topk_k = alloc_buf(4, true);
+      uploaded_topk_k = 0;
+    }
+    const uint64_t out_v = wmeta.at("output.weight").dims[1];
+    step_topk_items.assign(step_items.begin(), step_items.end() - 2);
+    std::ostringstream tkc;
+    tkc << "config.def @dk.vocab = " << out_v << " : index\n"
+        << "config.def @dk.groups = " << kGpuTopkGroups << " : index\n"
+        << "config.def @dk.max_k = " << kGpuTopkMaxK << " : index\n";
+    push(step_topk_items, get_kernel("dense_decode_topk_gfx12.loom", tkc.str(), "dk_topk_stage1_f32"),
+         {b_logits, b_topk_s1_val, b_topk_s1_idx, b_topk_k});
+    push(step_topk_items, get_kernel("dense_decode_topk_gfx12.loom", tkc.str(), "dk_topk_stage2_f32"),
+         {b_topk_s1_val, b_topk_s1_idx, b_topk_out, b_topk_k});
+    double rtk = 0.0;
+    step_topk_cmd = compile_graph_minbar(step_topk_items, step_topk_descs, "STEP-TOPK", rtk);
+  }
+
+  int32_t forward_token_topk(GgufFile& model, GgufFile& ngram, uint64_t ngram_data_off,
+                             int32_t tok, int32_t pos, int32_t prev[2],
+                             int vocab_size, float temperature, float top_p, int top_k,
+                             std::mt19937_64& rng,
+                             double* out_host_us = nullptr, double* out_gpu_us = nullptr) {
+    ensure_step_topk_cmd();
+    if (!step_topk_cmd || !can_use_gpu_topk(vocab_size, top_k)) {
+      int32_t out_id = forward_token(model, ngram, ngram_data_off, tok, pos, prev, out_host_us, out_gpu_us, false);
+      if (temperature > 0.0f) return sample_from_last_logits(vocab_size, temperature, top_p, top_k, rng);
+      return out_id;
+    }
+    char err[512] = {};
+    double th0 = now_ms();
+    if (uploaded_topk_k != top_k) {
+      int32_t kv = top_k;
+      if (hrx_hal_buffer_upload(rt, b_topk_k, &kv, sizeof(kv), err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL forward_token_topk upload b_topk_k: %s\n", err);
+        std::exit(1);
+      }
+      uploaded_topk_k = top_k;
+    }
+    float r_host[4 * 2048];
+    float ple_emb[2048];
+    prepare_token_inputs(model, ngram, ngram_data_off, tok, prev, r_host, ple_emb);
+    hrx_hal_host_write_t writes[3] = {
+        {b_R, r_host, sizeof(r_host)},
+        {b_ple_emb, ple_emb, sizeof(ple_emb)},
+        {b_pos, &pos, sizeof(pos)},
+    };
+    double io_us = 0.0;
+    if (hrx_hal_cmdbuf_execute_io(rt, step_topk_cmd, writes, 3,
+                                  b_topk_out, io_topk_out.data(),
+                                  (size_t)top_k * sizeof(TopKPair),
+                                  &io_us, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL forward_token_topk execute_io: %s\n", err);
+      std::exit(1);
+    }
+    note_hyb_steps(1);
+    double th1 = now_ms();
+    double cpu_us = (th1 - th0) * 1000.0 - io_us;
+    if (out_host_us) *out_host_us = (cpu_us > 0.0) ? cpu_us : 0.0;
+    if (out_gpu_us) *out_gpu_us = io_us;
+
+    const int v_lim = std::max(1, std::min(vocab_size, 248320));
+    auto& cand = sample_cand_buf;
+    cand.clear();
+    int32_t fallback_id = 0;
+    for (int i = 0; i < top_k; ++i) {
+      const TopKPair& p = io_topk_out[(size_t)i];
+      if (p.id < 0 || p.id >= v_lim || !std::isfinite(p.val)) break;
+      if (cand.empty()) fallback_id = p.id;
+      cand.emplace_back(p.val, p.id);
+    }
+    return sample_from_sorted_cand(cand, fallback_id, temperature, top_p, rng);
+  }
+
+  int32_t forward_token(GgufFile& model, GgufFile& ngram, uint64_t ngram_data_off,
+                        int32_t tok, int32_t pos, int32_t prev[2],
+                        double* out_host_us, double* out_gpu_us, bool debug_layers = false) {
+    char err[512] = {};
+    double th0 = now_ms();
+
+    float r_host[4 * 2048];
+    float ple_emb[2048];
+    prepare_token_inputs(model, ngram, ngram_data_off, tok, prev, r_host, ple_emb);
 
     // 3. Fast path: upload R/ple_emb/pos + execute step_cmd + download b_out_id in ONE submission.
     if (!debug_layers && !use_moe_staging && use_reusable_cmd) {
@@ -5342,15 +5634,7 @@ struct Engine {
         std::fprintf(stderr, "FATAL forward_token execute_io: %s\n", err);
         std::exit(1);
       }
-      if (use_gtt_hyb && !hyb_promote_steps.empty()) {
-        hyb_step_count++;
-        for (int ps : hyb_promote_steps) {
-          if ((uint64_t)ps == hyb_step_count) {
-            promote_hot_gtt_experts();
-            break;
-          }
-        }
-      }
+      note_hyb_steps(1);
       double th1 = now_ms();
       double cpu_us = (th1 - th0) * 1000.0 - io_us;
       if (out_host_us) *out_host_us = (cpu_us > 0.0) ? cpu_us : 0.0;
@@ -5532,15 +5816,7 @@ struct Engine {
     }
     if (out_gpu_us) *out_gpu_us = gpu_us;
 
-    if (use_gtt_hyb && !hyb_promote_steps.empty()) {
-      hyb_step_count++;
-      for (int ps : hyb_promote_steps) {
-        if ((uint64_t)ps == hyb_step_count) {
-          promote_hot_gtt_experts();
-          break;
-        }
-      }
-    }
+    note_hyb_steps(1);
 
     int32_t out_id = -1;
     if (hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err)) != 0) {
@@ -5550,12 +5826,55 @@ struct Engine {
     return out_id;
   }
 
+  int32_t sample_from_sorted_cand(const std::vector<std::pair<float, int32_t>>& cand,
+                                  int32_t fallback_id, float temperature, float top_p,
+                                  std::mt19937_64& rng) {
+    if (cand.empty()) return fallback_id;
+    float eff_top_p = (top_p > 0.0f && top_p < 1.0f) ? top_p : 1.0f;
+    double inv_t = 1.0 / (double)temperature;
+    double top_l = (double)cand[0].first;
+    auto& weights = sample_w_buf;
+    weights.resize(cand.size());
+    double sum_w = 0.0;
+    for (size_t i = 0; i < cand.size(); ++i) {
+      double w = std::exp(((double)cand[i].first - top_l) * inv_t);
+      weights[i] = w;
+      sum_w += w;
+    }
+    if (!(sum_w > 0.0) || !std::isfinite(sum_w)) return fallback_id;
+
+    size_t keep = cand.size();
+    if (eff_top_p < 1.0f) {
+      double cum = 0.0;
+      for (size_t i = 0; i < cand.size(); ++i) {
+        cum += weights[i] / sum_w;
+        if (cum >= (double)eff_top_p) {
+          keep = i + 1;
+          break;
+        }
+      }
+    }
+    double kept_sum = 0.0;
+    for (size_t i = 0; i < keep; ++i) kept_sum += weights[i];
+    if (!(kept_sum > 0.0)) return cand[0].second;
+
+    std::uniform_real_distribution<double> dist(0.0, kept_sum);
+    double r = dist(rng);
+    double acc = 0.0;
+    for (size_t i = 0; i < keep; ++i) {
+      acc += weights[i];
+      if (r <= acc) return cand[i].second;
+    }
+    return cand[keep - 1].second;
+  }
+
   // Host-side top_k / top_p (nucleus) sampling from b_logits (used when temperature > 0 on T=1 path).
   int32_t sample_from_last_logits(int vocab_size, float temperature, float top_p, int top_k,
                                   std::mt19937_64& rng) {
     char err[512] = {};
     int v = std::max(1, std::min(vocab_size, 248320));
-    std::vector<float> logits((size_t)v);
+    auto& logits = sample_logits_buf;
+    logits.resize((size_t)v);
     if (hrx_hal_buffer_download(rt, b_logits, logits.data(), logits.size() * sizeof(float), err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL sample_from_last_logits download: %s\n", err);
       std::exit(1);
@@ -5583,9 +5902,11 @@ struct Engine {
     }
     if (argmax_id < 0) return 0;
 
-    std::vector<std::pair<float, int32_t>> cand;
+    auto& cand = sample_cand_buf;
+    cand.clear();
     if (top_k > 0 && top_k < v) {
-      std::vector<int32_t> idx((size_t)v);
+      auto& idx = sample_idx_buf;
+      idx.resize((size_t)v);
       for (int i = 0; i < v; ++i) idx[(size_t)i] = i;
       auto cmp = [&](int32_t a, int32_t b) {
         float la = std::isfinite(logits[a]) ? logits[a] : -1e38f;
@@ -5609,43 +5930,7 @@ struct Engine {
       std::sort(cand.begin(), cand.end(),
                 [](const auto& a, const auto& b) { return a.first > b.first; });
     }
-    if (cand.empty()) return argmax_id;
-
-    float eff_top_p = (top_p > 0.0f && top_p < 1.0f) ? top_p : 1.0f;
-    double inv_t = 1.0 / (double)temperature;
-    double top_l = (double)cand[0].first;
-    std::vector<double> weights(cand.size());
-    double sum_w = 0.0;
-    for (size_t i = 0; i < cand.size(); ++i) {
-      double w = std::exp(((double)cand[i].first - top_l) * inv_t);
-      weights[i] = w;
-      sum_w += w;
-    }
-    if (!(sum_w > 0.0) || !std::isfinite(sum_w)) return argmax_id;
-
-    size_t keep = cand.size();
-    if (eff_top_p < 1.0f) {
-      double cum = 0.0;
-      for (size_t i = 0; i < cand.size(); ++i) {
-        cum += weights[i] / sum_w;
-        if (cum >= (double)eff_top_p) {
-          keep = i + 1;
-          break;
-        }
-      }
-    }
-    double kept_sum = 0.0;
-    for (size_t i = 0; i < keep; ++i) kept_sum += weights[i];
-    if (!(kept_sum > 0.0)) return cand[0].second;
-
-    std::uniform_real_distribution<double> dist(0.0, kept_sum);
-    double r = dist(rng);
-    double acc = 0.0;
-    for (size_t i = 0; i < keep; ++i) {
-      acc += weights[i];
-      if (r <= acc) return cand[i].second;
-    }
-    return cand[keep - 1].second;
+    return sample_from_sorted_cand(cand, argmax_id, temperature, top_p, rng);
   }
 };
 
@@ -6648,6 +6933,7 @@ static int run_dense_transformer(GgufFile& model,
         if (use_df_req) {
           strata::spec::AdaptiveTreeBudget tree_ctrl(strata::spec::AdaptiveTreeBudget::Config::from_env());
           std::vector<int32_t> draft_toks, verify_toks, verify_preds;
+          std::vector<int32_t> acc_nodes, acc_toks, committed;
           while (emitted < avail_max && !hit_stop) {
             if (!emit_one(ct)) break;
             int rem = avail_max - emitted;
@@ -6676,7 +6962,8 @@ static int run_dense_transformer(GgufFile& model,
             int n_draft = 0;
             int32_t bonus_tok = 0;
             int n_acc = 0;
-            std::vector<int32_t> acc_nodes, acc_toks;
+            acc_nodes.clear();
+            acc_toks.clear();
             if (eng.is_verify_tree_enabled()) {
               strata::dflash::DFlashTree tree;
               if (!used_suffix) {
@@ -6714,7 +7001,7 @@ static int run_dense_transformer(GgufFile& model,
             }
             if (use_df_suffix) {
               int next_cur = (used_suffix && n_acc >= 4) ? (sprop.tentative_cursor + n_acc + 1) : -1;
-              std::vector<int32_t> committed;
+              committed.clear();
               committed.reserve((size_t)(n_acc + 1));
               for (int i = 0; i < n_acc; ++i) committed.push_back(acc_toks[(size_t)i]);
               committed.push_back(bonus_tok);
@@ -7071,6 +7358,7 @@ static int run_dense_transformer(GgufFile& model,
         if (dflash_active && temperature <= 0.0f && lim > 0) {
           strata::spec::AdaptiveTreeBudget tree_ctrl(strata::spec::AdaptiveTreeBudget::Config::from_env());
           std::vector<int32_t> draft_toks, verify_toks, verify_preds;
+          std::vector<int32_t> acc_nodes, acc_toks, committed;
           while ((int)gen_ids.size() < lim) {
             gen_ids.push_back(ct);
             std::string piece = decode_piece(ct);
@@ -7108,7 +7396,8 @@ static int run_dense_transformer(GgufFile& model,
             int n_draft = 0;
             int32_t bonus_tok = 0;
             int n_acc = 0;
-            std::vector<int32_t> acc_nodes, acc_toks;
+            acc_nodes.clear();
+            acc_toks.clear();
             if (eng.is_verify_tree_enabled()) {
               strata::dflash::DFlashTree tree;
               if (!used_suffix) {
@@ -7188,7 +7477,7 @@ static int run_dense_transformer(GgufFile& model,
             }
             if (use_df_suffix) {
               int next_cur = (used_suffix && n_acc >= 4) ? (sprop.tentative_cursor + n_acc + 1) : -1;
-              std::vector<int32_t> committed;
+              committed.clear();
               committed.reserve((size_t)(n_acc + 1));
               for (int i = 0; i < n_acc; ++i) committed.push_back(acc_toks[(size_t)i]);
               committed.push_back(bonus_tok);
@@ -7919,7 +8208,7 @@ int main(int argc, char** argv) {
   }
   eng.init_luts_and_scratch();
   eng.load_weights(model);
-  eng.init_draft_vocab_map(model.vocab, log_fp);
+  eng.init_draft_vocab_map(model.vocab, log_fp, model.data_offset, model.file_size);
   int q4_offloaded = (int)(eng.n_moe_gtt + eng.n_moe_staging);
   bool is_q4_offloaded = q4_offloaded > 0;
   eng.use_pf_wmma = resolve_use_pf_wmma(eng.rt, prefill_wmma_mode, log_fp);
@@ -8339,21 +8628,42 @@ int main(int argc, char** argv) {
       };
 
       if (req_use_mtp) {
+        eng.pf_d0_valid = false;
         strata::gate::VerifyBatchConfig gcfg;
         gcfg.draft_k = mtp_k;
         gcfg.max_tokens = avail_max;
         gcfg.exact_kv_sync = mtp_exact_kv;
-        std::vector<int32_t> cur_batch, gids;
-        strata::gate::SuffixDrafter suffix(3, 12, 4096);
-        suffix.seed(pids);
+        std::vector<int32_t> cur_batch, last_preds, gids;
+        strata::dflash::SuffixDrafter suffix;
+        strata::dflash::SuffixProposal sprop;
+        bool used_suffix = false;
+        if (use_suffix) suffix.reset(pids, rnext);
         strata::gate::SpeculativeGateHooks hooks;
         if (use_suffix) {
-          hooks.draft_batch = [&](int32_t, int32_t, int k, std::vector<int32_t>& bd) { return suffix.propose(k, bd); };
+          hooks.draft_batch = [&](int32_t cur_tok, int32_t, int k, std::vector<int32_t>& bd) {
+            used_suffix = false;
+            sprop = suffix.peek_exact(cur_tok, k + 1);
+            if (sprop.has_draft() && sprop.draft_len >= k) {
+              bd.assign(sprop.ids.begin() + 1, sprop.ids.begin() + 1 + k);
+              used_suffix = true;
+              eng.pf_d0_valid = false;
+              return true;
+            }
+            return false;
+          };
         }
-        hooks.draft_step = [&](int32_t d_in, int32_t pos, int) { return eng.draft_mtp_one(model, d_in, pos, nullptr); };
+        hooks.draft_step = [&](int32_t d_in, int32_t pos, int depth) {
+          if (depth == 0 && eng.pf_d0_valid) {
+            eng.pf_d0_valid = false;
+            if (eng.pf_d0_in_tok == d_in && eng.pf_d0_pos == pos) return eng.pf_d0_out_tok;
+          }
+          eng.pf_d0_valid = false;
+          return eng.draft_mtp_one(model, d_in, pos, nullptr);
+        };
         hooks.verify_batch = [&](const std::vector<int32_t>& tokens, int32_t pos, std::vector<int32_t>& preds_out, double& ms) {
           cur_batch = tokens; double gus = 0.0;
           eng.verify_t4_batch(model, ngram, ngram_data_off, tokens, pos, rprev, preds_out, gus);
+          last_preds = preds_out;
           ms = gus / 1000.0;
         };
         hooks.commit_accepted = [&](int n_acc, int32_t pos, double& ms) {
@@ -8366,9 +8676,22 @@ int main(int argc, char** argv) {
               cache_text += decode_gpt2_token(model.vocab[(size_t)ctok]);
             }
           }
+          eng.note_hyb_steps((uint64_t)n_acc);
+          if (use_suffix && n_acc > 0 && (int)last_preds.size() >= n_acc) {
+            int next_cur = (used_suffix && n_acc >= 2) ? (sprop.tentative_cursor + n_acc) : -1;
+            suffix.commit(n_acc, last_preds.data(), next_cur);
+            if (used_suffix) suffix.note_suffix_outcome(n_acc - 1);
+            else suffix.tick_dflash_round();
+          }
+          const int32_t next_tok = (n_acc > 0 && (int)last_preds.size() >= n_acc) ? last_preds[(size_t)(n_acc - 1)] : -1;
           double gus = 0.0;
           if (eng.commit_t4_full_cmd && n_acc == 4 && mtp_exact_kv && mtp_k == 3 && cur_batch.size() == 4) {
             eng.commit_t4_full(model, cur_batch[3], pos + 3, gus);
+          } else if (eng.commit_t4_draft0_cmd && mtp_k == 3 && n_acc >= 1 && n_acc <= 3 &&
+                     next_tok >= 0 && !is_stop_tok(next_tok) &&
+                     !(eng.use_two_tier_dv && eng.active_dv_tier == 1) &&
+                     (pos + n_acc) < eng.max_seq && (emitted + n_acc) < avail_max) {
+            eng.commit_t4_and_draft0(model, (int32_t)n_acc, next_tok, pos + n_acc, gus);
           } else {
             eng.commit_t4_exact((int32_t)n_acc, gus);
           }
@@ -8380,7 +8703,7 @@ int main(int argc, char** argv) {
           eng.draft_mtp_one(model, last_draft_tok, pos_after_last_draft, nullptr);
           eng.copy_r_slice_to_mtp_h(4);
         };
-        hooks.on_emit = [&](int32_t tok) { suffix.append(tok); emit_piece(tok); };
+        hooks.on_emit = [&](int32_t tok) { emit_piece(tok); };
         hooks.is_eos = [&](int32_t tok) { return is_stop_tok(tok) || hit_stop; };
         strata::gate::SpeculativeGate gate(gcfg, std::move(hooks));
         auto gst = gate.run_loop(rnext, (int32_t)pids.size(), gids);
@@ -8392,13 +8715,18 @@ int main(int argc, char** argv) {
           if (emit_piece(ct)) break;
           if (s + 1 == avail_max) break;
           int32_t fed = ct;
-          ct = eng.forward_token(model, ngram, ngram_data_off, fed, cp++, rprev, nullptr, nullptr, false);
+          if (req_temp > 0.0f && eng.can_use_gpu_topk(vocab_size, req_top_k)) {
+            ct = eng.forward_token_topk(model, ngram, ngram_data_off, fed, cp++, rprev,
+                                        vocab_size, req_temp, req_top_p, req_top_k, req_rng, nullptr, nullptr);
+          } else {
+            ct = eng.forward_token(model, ngram, ngram_data_off, fed, cp++, rprev, nullptr, nullptr, false);
+            if (req_temp > 0.0f) {
+              ct = eng.sample_from_last_logits(vocab_size, req_temp, req_top_p, req_top_k, req_rng);
+            }
+          }
           cache_tokens.push_back(fed);
           if (fed >= 0 && (size_t)fed < model.vocab.size()) {
             cache_text += decode_gpt2_token(model.vocab[(size_t)fed]);
-          }
-          if (req_temp > 0.0f) {
-            ct = eng.sample_from_last_logits(vocab_size, req_temp, req_top_p, req_top_k, req_rng);
           }
         }
       }
@@ -8637,30 +8965,46 @@ int main(int argc, char** argv) {
   if (bench_pp > 0) {
     // Pure prefill benchmark skips autoregressive decode loop.
   } else if (cli_use_mtp) {
+    eng.pf_d0_valid = false;
     strata::gate::VerifyBatchConfig gcfg;
     gcfg.draft_k = mtp_k;
     gcfg.max_tokens = max_tokens;
     gcfg.exact_kv_sync = mtp_exact_kv;
 
-    std::vector<int32_t> cur_batch;
-    strata::gate::SuffixDrafter suffix(3, 12, 4096);
-    suffix.seed(prompt_ids);
+    std::vector<int32_t> cur_batch, last_preds;
+    strata::dflash::SuffixDrafter suffix;
+    strata::dflash::SuffixProposal sprop;
+    bool used_suffix = false;
+    if (use_suffix) suffix.reset(prompt_ids, cur_tok);
     int suffix_hits = 0;
     strata::gate::SpeculativeGateHooks hooks;
     if (use_suffix) {
-      hooks.draft_batch = [&](int32_t, int32_t, int k, std::vector<int32_t>& bd) {
-        bool ok = suffix.propose(k, bd);
-        if (ok) suffix_hits++;
-        return ok;
+      hooks.draft_batch = [&](int32_t ct, int32_t, int k, std::vector<int32_t>& bd) {
+        used_suffix = false;
+        sprop = suffix.peek_exact(ct, k + 1);
+        if (sprop.has_draft() && sprop.draft_len >= k) {
+          bd.assign(sprop.ids.begin() + 1, sprop.ids.begin() + 1 + k);
+          used_suffix = true;
+          eng.pf_d0_valid = false;
+          suffix_hits++;
+          return true;
+        }
+        return false;
       };
     }
-    hooks.draft_step = [&](int32_t d_in, int32_t pos, int /*depth*/) -> int32_t {
+    hooks.draft_step = [&](int32_t d_in, int32_t pos, int depth) -> int32_t {
+      if (depth == 0 && eng.pf_d0_valid) {
+        eng.pf_d0_valid = false;
+        if (eng.pf_d0_in_tok == d_in && eng.pf_d0_pos == pos) return eng.pf_d0_out_tok;
+      }
+      eng.pf_d0_valid = false;
       return eng.draft_mtp_one(model, d_in, pos, nullptr);
     };
     hooks.verify_batch = [&](const std::vector<int32_t>& tokens, int32_t pos, std::vector<int32_t>& preds_out, double& out_verify_gpu_ms) {
       cur_batch = tokens;
       double gus = 0.0;
       eng.verify_t4_batch(model, ngram, ngram_data_off, tokens, pos, prev, preds_out, gus);
+      last_preds = preds_out;
       out_verify_gpu_ms = gus / 1000.0;
     };
     hooks.commit_accepted = [&](int n_acc, int32_t pos, double& out_commit_gpu_ms) {
@@ -8669,9 +9013,23 @@ int main(int argc, char** argv) {
         prev[0] = prev[1];
         prev[1] = cur_batch[i];
       }
+      eng.note_hyb_steps((uint64_t)n_acc);
+      if (use_suffix && n_acc > 0 && (int)last_preds.size() >= n_acc) {
+        int next_cur = (used_suffix && n_acc >= 2) ? (sprop.tentative_cursor + n_acc) : -1;
+        suffix.commit(n_acc, last_preds.data(), next_cur);
+        if (used_suffix) suffix.note_suffix_outcome(n_acc - 1);
+        else suffix.tick_dflash_round();
+      }
+      const int32_t next_t = (n_acc > 0 && (int)last_preds.size() >= n_acc) ? last_preds[(size_t)(n_acc - 1)] : -1;
+      const bool next_is_stop = (next_t == model.tok_eos || (model.tok_im_end >= 0 && next_t == model.tok_im_end));
       double gus = 0.0;
       if (eng.commit_t4_full_cmd && n_acc == 4 && mtp_exact_kv && mtp_k == 3 && cur_batch.size() == 4) {
         eng.commit_t4_full(model, cur_batch[3], pos + 3, gus);
+      } else if (eng.commit_t4_draft0_cmd && mtp_k == 3 && n_acc >= 1 && n_acc <= 3 &&
+                 next_t >= 0 && !next_is_stop &&
+                 !(eng.use_two_tier_dv && eng.active_dv_tier == 1) &&
+                 (pos + n_acc) < eng.max_seq && ((int)gen_ids.size() + n_acc) < max_tokens) {
+        eng.commit_t4_and_draft0(model, (int32_t)n_acc, next_t, pos + n_acc, gus);
       } else {
         eng.commit_t4_exact((int32_t)n_acc, gus);
       }
@@ -8685,7 +9043,6 @@ int main(int argc, char** argv) {
       eng.copy_r_slice_to_mtp_h(4);
     };
     hooks.on_emit = [&](int32_t tok) {
-      suffix.append(tok);
       std::string piece = (tok >= 0 && (size_t)tok < model.vocab.size())
                               ? decode_gpt2_token(model.vocab[tok]) : "?";
       gen_text += piece;
@@ -8738,9 +9095,14 @@ int main(int argc, char** argv) {
       if (cur_tok == model.tok_eos || (model.tok_im_end >= 0 && cur_tok == model.tok_im_end) || step + 1 == max_tokens) break;
       double st0 = now_ms();
       double hus = 0, gus = 0;
-      cur_tok = eng.forward_token(model, ngram, ngram_data_off, cur_tok, cur_pos++, prev, &hus, &gus, false);
-      if (temperature > 0.0f) {
-        cur_tok = eng.sample_from_last_logits(cli_vocab_size, temperature, top_p, top_k, cli_rng);
+      if (temperature > 0.0f && eng.can_use_gpu_topk(cli_vocab_size, top_k)) {
+        cur_tok = eng.forward_token_topk(model, ngram, ngram_data_off, cur_tok, cur_pos++, prev,
+                                         cli_vocab_size, temperature, top_p, top_k, cli_rng, &hus, &gus);
+      } else {
+        cur_tok = eng.forward_token(model, ngram, ngram_data_off, cur_tok, cur_pos++, prev, &hus, &gus, false);
+        if (temperature > 0.0f) {
+          cur_tok = eng.sample_from_last_logits(cli_vocab_size, temperature, top_p, top_k, cli_rng);
+        }
       }
       double st1 = now_ms();
       host_times_us.push_back(hus);
@@ -8791,34 +9153,65 @@ int main(int argc, char** argv) {
       snext = eng.forward_token(model, ngram, ngram_data_off, sp[i], (int32_t)i, sprev, nullptr, nullptr, false);
       eng.copy_r_to_mtp_h();
     }
+    eng.pf_d0_valid = false;
     strata::gate::VerifyBatchConfig scfg;
     scfg.draft_k = mtp_k;
     scfg.max_tokens = 128;
     scfg.exact_kv_sync = mtp_exact_kv;
-    std::vector<int32_t> sbatch, sids;
-    strata::gate::SuffixDrafter ssuffix(3, 12, 4096);
-    ssuffix.seed(sp);
+    std::vector<int32_t> sbatch, slast_preds, sids;
+    strata::dflash::SuffixDrafter ssuffix;
+    strata::dflash::SuffixProposal ssprop;
+    bool sused_suffix = false;
+    if (use_suffix) ssuffix.reset(sp, snext);
     int ssuffix_hits = 0;
     strata::gate::SpeculativeGateHooks shooks;
     if (use_suffix) {
-      shooks.draft_batch = [&](int32_t, int32_t, int k, std::vector<int32_t>& bd) {
-        bool ok = ssuffix.propose(k, bd);
-        if (ok) ssuffix_hits++;
-        return ok;
+      shooks.draft_batch = [&](int32_t ct, int32_t, int k, std::vector<int32_t>& bd) {
+        sused_suffix = false;
+        ssprop = ssuffix.peek_exact(ct, k + 1);
+        if (ssprop.has_draft() && ssprop.draft_len >= k) {
+          bd.assign(ssprop.ids.begin() + 1, ssprop.ids.begin() + 1 + k);
+          sused_suffix = true;
+          eng.pf_d0_valid = false;
+          ssuffix_hits++;
+          return true;
+        }
+        return false;
       };
     }
-    shooks.draft_step = [&](int32_t d_in, int32_t pos, int) { return eng.draft_mtp_one(model, d_in, pos, nullptr); };
-    shooks.on_emit = [&](int32_t tok) { ssuffix.append(tok); };
+    shooks.draft_step = [&](int32_t d_in, int32_t pos, int depth) {
+      if (depth == 0 && eng.pf_d0_valid) {
+        eng.pf_d0_valid = false;
+        if (eng.pf_d0_in_tok == d_in && eng.pf_d0_pos == pos) return eng.pf_d0_out_tok;
+      }
+      eng.pf_d0_valid = false;
+      return eng.draft_mtp_one(model, d_in, pos, nullptr);
+    };
     shooks.verify_batch = [&](const std::vector<int32_t>& tokens, int32_t pos, std::vector<int32_t>& preds_out, double& ms) {
       sbatch = tokens; double gus = 0;
       eng.verify_t4_batch(model, ngram, ngram_data_off, tokens, pos, sprev, preds_out, gus);
+      slast_preds = preds_out;
       ms = gus / 1000.0;
     };
     shooks.commit_accepted = [&](int n_acc, int32_t pos, double& ms) {
       for (int i = 0; i < n_acc; ++i) { sprev[0] = sprev[1]; sprev[1] = sbatch[i]; }
+      eng.note_hyb_steps((uint64_t)n_acc);
+      if (use_suffix && n_acc > 0 && (int)slast_preds.size() >= n_acc) {
+        int next_cur = (sused_suffix && n_acc >= 2) ? (ssprop.tentative_cursor + n_acc) : -1;
+        ssuffix.commit(n_acc, slast_preds.data(), next_cur);
+        if (sused_suffix) ssuffix.note_suffix_outcome(n_acc - 1);
+        else ssuffix.tick_dflash_round();
+      }
+      const int32_t next_t = (n_acc > 0 && (int)slast_preds.size() >= n_acc) ? slast_preds[(size_t)(n_acc - 1)] : -1;
+      const bool next_is_stop = (next_t == model.tok_eos || (model.tok_im_end >= 0 && next_t == model.tok_im_end));
       double gus = 0;
       if (eng.commit_t4_full_cmd && n_acc == 4 && mtp_exact_kv && mtp_k == 3 && sbatch.size() == 4) {
         eng.commit_t4_full(model, sbatch[3], pos + 3, gus);
+      } else if (eng.commit_t4_draft0_cmd && mtp_k == 3 && n_acc >= 1 && n_acc <= 3 &&
+                 next_t >= 0 && !next_is_stop &&
+                 !(eng.use_two_tier_dv && eng.active_dv_tier == 1) &&
+                 (pos + n_acc) < eng.max_seq && ((int)sids.size() + n_acc) < 128) {
+        eng.commit_t4_and_draft0(model, (int32_t)n_acc, next_t, pos + n_acc, gus);
       } else {
         eng.commit_t4_exact((int32_t)n_acc, gus);
       }

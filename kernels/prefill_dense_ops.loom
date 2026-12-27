@@ -775,6 +775,45 @@ kernel.def @pd_residual_add_batch() {
   kernel.return
 }
 
+kernel.def @pd_residual_add_out_batch() {
+  %u = index.constant 1 : index
+  %dim = config.get @pd.dim : index
+  %wg = config.get @pd.wg : index
+  %m = config.get @pd.m : index
+  %wgm1 = index.sub %wg, %u : index
+  %dp = index.add %dim, %wgm1 : index
+  %gx = index.div %dp, %wg : index
+  kernel.launch.config workgroups(%gx, %m, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%x_in: buffer, %delta: buffer, %x_out: buffer, %meta: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %dim = config.get @pd.dim : index
+  %wg = config.get @pd.wg : index
+  %m = config.get @pd.m : index
+  %bx = kernel.workgroup.id<x> : index
+  %bi = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %xi_na, %d_na, %xo_na, %mt_na = buffer.assume.noalias %x_in, %delta, %x_out, %meta : buffer, buffer, buffer, buffer
+  %mtv = buffer.view %mt_na[%base] : buffer -> view<4xi32>
+  %ma_i = view.load %mtv[%c0] : view<4xi32> -> i32
+  %ma = index.cast %ma_i : i32 to index
+  %i0 = index.mul %bx, %wg : index
+  %i = index.add %i0, %tid : index
+  %ok_t = index.cmp ult, %bi, %ma : index
+  %ok_i = index.cmp ult, %i, %dim : index
+  %ok = scalar.andi %ok_t, %ok_i : i1
+  scf.if %ok {
+    %xiv = buffer.view %xi_na[%base] : buffer -> view<[%m]x[%dim]xf32>
+    %dv = buffer.view %d_na[%base] : buffer -> view<[%m]x[%dim]xf32>
+    %xov = buffer.view %xo_na[%base] : buffer -> view<[%m]x[%dim]xf32>
+    %a = view.load %xiv[%bi, %i] : view<[%m]x[%dim]xf32> -> f32
+    %b = view.load %dv[%bi, %i] : view<[%m]x[%dim]xf32> -> f32
+    %s = scalar.addf %a, %b : f32
+    view.store %s, %xov[%bi, %i] : f32, view<[%m]x[%dim]xf32>
+  }
+  kernel.return
+}
+
 // Post-Norm: x[bi, i] += rmsnorm(delta[bi, :], norm_w, eps)[i]   (Gemma 2 / Gemma 3)
 // params: view<1xf32> = [eps]
 kernel.def @pd_residual_rmsnorm_add_batch() {
