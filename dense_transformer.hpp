@@ -4386,7 +4386,8 @@ struct DenseTransformerEngine {
     const bool use_fused_gqa_q8 =
         !lw.attn_sinks && (hrx_hal_runtime_is_gfx12(rt) != 0) &&
         (layer_kv_type(l) == KV_F16) && (layer_kv_loc[l] == LOC_VRAM) &&
-        use_gqa_combine_q8() && (l_hd == 128) &&
+        use_gqa_combine_q8() &&
+        (l_hd == 128 || ((l_hd == 256 || l_hd == 512) && env_flag("STRATA_HRX_FUSED_GQA_HD256", true))) &&
         ((uint32_t)layer_kv_cap[l] >= 24) &&
         is_quant_type(tmeta.at(pfx + "attn_output.weight").type) &&
         env_flag("STRATA_HRX_FUSED_GQA_Q8", true);
@@ -5077,6 +5078,11 @@ struct DenseTransformerEngine {
           auto& st = stats[kernel_sym[full_items[i].kernel]];
           st.first += 1;
           st.second += net_us;
+          if (env_flag("STRATA_HRX_PROFILE_DT_LAYERS", false) &&
+              kernel_sym[full_items[i].kernel] == "gemv_gu_act_q4_k_q8_1_pipe") {
+            std::fprintf(stderr, "  [GU-LAYER] idx=%02d disp=%3zu us=%6.2f\n",
+                         st.first - 1, i, net_us);
+          }
         }
         std::vector<std::pair<std::string, std::pair<int, double>>> rows(stats.begin(), stats.end());
         std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
