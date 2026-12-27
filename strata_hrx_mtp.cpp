@@ -12,6 +12,7 @@
 #include "slru_moe_cache.hpp"
 #include "suffix_drafter.hpp"
 #include "draft_vocab_map.hpp"
+#include "mtp_shortlist.hpp"
 #include "stream_text_filter.hpp"
 #include "repack_r4.hpp"
 #include "ggml_quant_tables_all.h"
@@ -1274,6 +1275,15 @@ struct Engine {
   std::string draft_vocab_file;
   std::vector<int32_t> draft_vocab_map;
   hrx_hal_buffer_t* b_draft_lm_head = nullptr;
+  bool use_mtp_shortlist = false;
+  hrx_hal_buffer_t* b_msl_signs = nullptr;
+  hrx_hal_buffer_t* b_msl_rscale = nullptr;
+  hrx_hal_buffer_t* b_msl_xq = nullptr;
+  hrx_hal_buffer_t* b_msl_xsum = nullptr;
+  hrx_hal_buffer_t* b_msl_blk_scores = nullptr;
+  hrx_hal_buffer_t* b_msl_selected = nullptr;
+  hrx_hal_buffer_t* b_msl_arg_val = nullptr;
+  hrx_hal_buffer_t* b_msl_arg_idx = nullptr;
   strata::spec::TwoTierVocabIndex two_tier_dv;
   bool use_two_tier_dv = false;
   int active_dv_tier = 2;
@@ -1295,6 +1305,7 @@ struct Engine {
   hrx_hal_buffer_t* b_qsa_kcache_40 = nullptr;
   hrx_hal_buffer_t* b_qsa_vcache_40 = nullptr;
   // T=4 scratch buffers
+  hrx_hal_buffer_t* b_emb_t4 = nullptr;       // [4, 2048] f32
   hrx_hal_buffer_t* b_R_t4 = nullptr;         // [4, 8192] f32
   hrx_hal_buffer_t* b_xn_t4 = nullptr;        // [4, 8192] f32
   hrx_hal_buffer_t* b_hc_v_t4 = nullptr;      // [4, 260] f32
@@ -1337,6 +1348,7 @@ struct Engine {
   bool use_dp4a_all = false;
   bool use_fuse_v2 = false;
   bool use_fuse_v3 = false;
+  bool use_bcast_norm_t4 = true;
 
   std::string kernel_dir;
   double total_jit_ms = 0.0;
@@ -1643,6 +1655,9 @@ struct Engine {
       eff_cfg += "config.def @qf.qsa_max_seq = " + std::to_string(max_seq) + " : index\n";
     } else if (loom_name == "qwen4_layer_ops_t4.loom" && eff_cfg.find("qt.qsa_max_seq") == std::string::npos) {
       eff_cfg += "config.def @qt.qsa_max_seq = " + std::to_string(max_seq) + " : index\n";
+    } else if (loom_name == "moe_experts_kquant.loom" && eff_cfg.find("mk.pad_gx") == std::string::npos) {
+      const char* epg = std::getenv("STRATA_HRX_PAD_GX");
+      if (epg && std::atoi(epg) != 0) eff_cfg += "config.def @mk.pad_gx = 1 : index\n";
     }
     std::string key = loom_name + "|" + sym + "|" + eff_cfg;
     auto it = kernels.find(key);
@@ -1926,7 +1941,11 @@ struct Engine {
       return;
     }
     const char* loom = t4 ? "moe_experts_t4.loom" : "moe_experts_dp4a.loom";
-    std::string sym = "fused_moe_gu_swiglu_" + iq_suffix(gu_type) + (t4 ? "_dp4a_t4" : "_dp4a");
+    const char* epair = std::getenv("STRATA_HRX_MOE_T4_PAIR");
+    const bool use_t4_pair = t4 && epair && std::string(epair) == "1" &&
+                             (gu_type == GGML_IQ3_S || gu_type == GGML_IQ2_XS);
+    std::string sym = "fused_moe_gu_swiglu_" + iq_suffix(gu_type) +
+                      (use_t4_pair ? "_dp4a_t4_pair" : (t4 ? "_dp4a_t4" : "_dp4a"));
     push(list, get_kernel(loom, "", sym), {wg, wu, iq_grid_buf(gu_type), topk_ids, q8_in, out_inter});
   }
 
@@ -1945,7 +1964,11 @@ struct Engine {
       return;
     }
     const char* loom = t4 ? "moe_experts_t4.loom" : "moe_experts_dp4a.loom";
-    std::string sym = "fused_moe_down_combine_addsh_" + iq_suffix(dn_type) + (t4 ? "_dp4a_t4" : "_dp4a");
+    const char* epair = std::getenv("STRATA_HRX_MOE_T4_PAIR");
+    const bool use_t4_pair = t4 && epair && std::string(epair) == "1" &&
+                             (dn_type == GGML_IQ3_S || dn_type == GGML_IQ2_XS);
+    std::string sym = "fused_moe_down_combine_addsh_" + iq_suffix(dn_type) +
+                      (use_t4_pair ? "_dp4a_t4_pair" : (t4 ? "_dp4a_t4" : "_dp4a"));
     push(list, get_kernel(loom, "", sym), {wd, iq_grid_buf(dn_type), topk_ids, topk_w, q8_inter, sh_out, out_y});
   }
 
@@ -3277,6 +3300,7 @@ struct Engine {
     b_R_mtp_h = alloc_buf(8192 * 4, true);
     if (!b_qsa_kcache_40) b_qsa_kcache_40 = alloc_buf((qsa_kv_half_bytes > 0) ? qsa_kv_half_bytes : (size_t)max_seq * 2 * 256 * 4, true);
     if (!b_qsa_vcache_40) b_qsa_vcache_40 = alloc_buf((qsa_kv_half_bytes > 0) ? qsa_kv_half_bytes : (size_t)max_seq * 2 * 256 * 4, true);
+    b_emb_t4 = alloc_buf(4 * 2048 * 4, false);
     b_R_t4 = alloc_buf(4 * 8192 * 4, true);
     b_xn_t4 = alloc_buf(4 * 8192 * 4, false);
     b_hc_v_t4 = alloc_buf(4 * 260 * 4, false);
@@ -3394,7 +3418,7 @@ struct Engine {
     auto is_ro = [&](hrx_hal_buffer_t* b) -> bool {
       if (b == b_iq3s_grid || b == b_iq2s_grid || b == b_iq2xs_grid || b == b_iq2xxs_grid ||
           b == b_iq3xxs_grid || b == b_iq1s_grid || b == b_iq4nl_lut || b == b_iq4xs_pair ||
-          b == b_cos_sin || b == b_pos || b == b_n_acc || b == b_const_3 || b == b_ple_emb || b == b_ple_emb_t4 || b == b_emb_1 || b == b_topk_k) return true;
+          b == b_cos_sin || b == b_pos || b == b_n_acc || b == b_const_3 || b == b_ple_emb || b == b_ple_emb_t4 || b == b_emb_1 || b == b_emb_t4 || b == b_topk_k) return true;
       for (const auto& kv : weights) if (kv.second == b) return true;
       for (int l = 0; l < 40; ++l) {
         if (b == b_hyb_gate_v[l] || b == b_hyb_up_v[l] || b == b_hyb_down_v[l] || b == b_hyb_slot_map[l]) return true;
@@ -3404,6 +3428,7 @@ struct Engine {
     auto get_ws = [&](const DispatchItem& it) -> std::vector<hrx_hal_buffer_t*> {
       const std::string& sym = kernel_sym[it.kernel];
       if (sym.find("hc_write_rmsnorm_q8_1") != std::string::npos) return {it.bufs[0], it.bufs[4], it.bufs[5]};
+      if (sym == "broadcast_hc_rmsnorm_q8_1_t4") return {it.bufs[2], it.bufs[3], it.bufs[4]};
       if (sym.find("hc_rmsnorm_q8_1") != std::string::npos) return {it.bufs[2], it.bufs[3]};
       if (sym.find("hc_down_silu_split") != std::string::npos) return {it.bufs[it.bufs.size()-2], it.bufs.back()};
       if (sym.find("hc_mix_q8_1") != std::string::npos) return {it.bufs[2], it.bufs[3]};
@@ -3471,6 +3496,11 @@ struct Engine {
   void build_mtp_graphs() {
     init_mtp_buffers();
     auto* k_wr_norm_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "fused_hc_write_rmsnorm_q8_1_t4");
+    use_bcast_norm_t4 = (std::getenv("STRATA_HRX_BCAST_NORM_T4") &&
+                         std::string(std::getenv("STRATA_HRX_BCAST_NORM_T4")) == "1");
+    auto* k_bcast_norm_q8_t4 = use_bcast_norm_t4
+                                   ? get_kernel("qwen4_layer_ops_t4.loom", "", "broadcast_hc_rmsnorm_q8_1_t4")
+                                   : nullptr;
     auto* k_norm_q8_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "hc_rmsnorm_q8_1_t4");
     auto* k_mix_q8_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "fused_hc_mix_q8_1_t4");
     const bool allow_hc_up_q6k_t4 =
@@ -3518,7 +3548,11 @@ struct Engine {
              {b_R_t4, b_ple_gated_t4, b_ple_norm_t4, weights.at(pfx + "ple_conv1d.weight"), b_ple_hist});
         push(verify_items, k_norm_q8_t4, {b_R_t4, weights.at(pfx + "hc_attn_norm.weight"), b_xn_t4, b_q8_xn_t4});
       } else if (l == 0) {
-        push(verify_items, k_norm_q8_t4, {b_R_t4, weights.at(pfx + "hc_attn_norm.weight"), b_xn_t4, b_q8_xn_t4});
+        if (k_bcast_norm_q8_t4) {
+          push(verify_items, k_bcast_norm_q8_t4, {b_emb_t4, weights.at(pfx + "hc_attn_norm.weight"), b_R_t4, b_xn_t4, b_q8_xn_t4});
+        } else {
+          push(verify_items, k_norm_q8_t4, {b_R_t4, weights.at(pfx + "hc_attn_norm.weight"), b_xn_t4, b_q8_xn_t4});
+        }
       } else {
         push(verify_items, k_wr_norm_t4, {b_R_t4, b_block_out_t4, b_hc_inj_t4, weights.at(pfx + "hc_attn_norm.weight"), b_xn_t4, b_q8_xn_t4});
       }
@@ -3622,8 +3656,11 @@ struct Engine {
       const bool allow_moe_gu_q8_t4 =
           (!std::getenv("STRATA_HRX_MOE_GU_Q8") || std::string(std::getenv("STRATA_HRX_MOE_GU_Q8")) != "0") &&
           (!std::getenv("STRATA_HRX_MOE_GU_Q8_T4") || std::string(std::getenv("STRATA_HRX_MOE_GU_Q8_T4")) != "0");
+      const char* epair_gu = std::getenv("STRATA_HRX_MOE_T4_PAIR");
+      const bool force_gu_pair = epair_gu && std::string(epair_gu) == "1" &&
+                                 (gu_type == GGML_IQ3_S || gu_type == GGML_IQ2_XS);
       const bool use_moe_gu_q8_t4 =
-          !use_hyb_gu_t4 && allow_moe_gu_q8_t4 &&
+          !use_hyb_gu_t4 && !force_gu_pair && allow_moe_gu_q8_t4 &&
           (gu_type == GGML_IQ2_XS || gu_type == GGML_IQ2_S || gu_type == GGML_Q4_K);
       if (use_hyb_gu_t4) {
         push_moe_gu_hyb(verify_items, gu_type,
@@ -3905,6 +3942,34 @@ struct Engine {
         push(draft_items, get_kernel("qwen4_layer_ops.loom", "", "argmax_stage1_f32"), {b_logits, b_arg_val, b_arg_idx});
         push(draft_items, get_kernel("qwen4_layer_ops.loom", "", "argmax_stage2_f32"), {b_arg_val, b_arg_idx, b_draft_id});
       }
+    } else if (use_mtp_shortlist && b_msl_signs && b_msl_rscale && b_msl_xq && b_msl_xsum &&
+               b_msl_blk_scores && b_msl_selected && b_msl_arg_val && b_msl_arg_idx) {
+      const auto& oti = wmeta.at("output.weight");
+      const uint64_t cols = oti.dims[0];
+      const uint64_t vocab = oti.dims[1];
+      std::ostringstream mcfg;
+      mcfg << "config.def @msl.vocab = " << vocab << " : index\n"
+           << "config.def @msl.dim = " << cols << " : index\n"
+           << "config.def @msl.blk = " << strata::msl::kDefaultBlk << " : index\n"
+           << "config.def @msl.topk_blks = " << strata::msl::kDefaultTopkBlks << " : index\n"
+           << "config.def @msl.bpr256 = " << (cols / 256) << " : index\n";
+      std::ostringstream q2; q2 << "config.def @dg.cols = " << cols << " : index\n";
+      const char* ssym = (oti.type == GGML_Q6_K) ? "mtp_sl_gemv_selected_q6k_argmax"
+                                                 : "mtp_sl_gemv_selected_q5k_argmax";
+      push(draft_items, get_kernel("qwen4_mtp_shortlist_gfx12.loom", mcfg.str(), "mtp_sl_wht_quant_x"),
+           {b_mixed, b_msl_xq, b_msl_xsum});
+      push(draft_items, get_kernel("qwen4_mtp_shortlist_gfx12.loom", mcfg.str(), "mtp_sl_score_blocks"),
+           {b_msl_signs, b_msl_rscale, b_msl_xq, b_msl_xsum, b_msl_blk_scores});
+      push(draft_items, get_kernel("qwen4_mtp_shortlist_gfx12.loom", mcfg.str(), "mtp_sl_select_topk_blocks"),
+           {b_msl_blk_scores, b_msl_selected});
+      push(draft_items, get_kernel("dense_gemvs.loom", q2.str(), "quantize_f32_to_q8_1"),
+           {b_mixed, b_q8_mixed});
+      push(draft_items, get_kernel("qwen4_mtp_shortlist_gfx12.loom", mcfg.str(), ssym),
+           {weights.at("output.weight"), b_q8_mixed, b_msl_selected, b_msl_arg_val, b_msl_arg_idx});
+      std::ostringstream a2cfg;
+      a2cfg << "config.def @q4.wg256 = " << strata::msl::kDefaultTopkBlks << " : index\n";
+      push(draft_items, get_kernel("qwen4_layer_ops.loom", a2cfg.str(), "argmax_stage2_f32"),
+           {b_msl_arg_val, b_msl_arg_idx, b_draft_id});
     } else {
       emit_dense_gemv(draft_items, "output.weight", b_mixed, b_logits, b_q8_mixed, false);
       push(draft_items, get_kernel("qwen4_layer_ops.loom", "", "argmax_stage1_f32"), {b_logits, b_arg_val, b_arg_idx});
@@ -3967,20 +4032,14 @@ struct Engine {
     }
   }
 
-  // Batch-decode embeddings (4 HC streams) and 16-head PLE rows for a chunk of `count` tokens on CPU.
+  // Batch-decode embeddings (single stream, broadcast to 4 HC on GPU) and 16-head PLE rows.
   void prepare_chunk_inputs(GgufFile& model, GgufFile& ngram, uint64_t ngram_data_off,
                             const int32_t* tokens, size_t count, int32_t prev_io[2],
-                            std::vector<float>& h_R_out, std::vector<float>& h_ple_out) {
-    h_R_out.resize(count * 8192);
+                            std::vector<float>& h_emb_out, std::vector<float>& h_ple_out) {
+    h_emb_out.resize(count * 2048);
     h_ple_out.resize(count * 2048);
-    float emb[2048];
     for (size_t t = 0; t < count; ++t) {
-      read_embed_row(model, tokens[t], emb);
-      float* rd = h_R_out.data() + t * 8192;
-      std::memcpy(rd + 0 * 2048, emb, 2048 * sizeof(float));
-      std::memcpy(rd + 1 * 2048, emb, 2048 * sizeof(float));
-      std::memcpy(rd + 2 * 2048, emb, 2048 * sizeof(float));
-      std::memcpy(rd + 3 * 2048, emb, 2048 * sizeof(float));
+      read_embed_row(model, tokens[t], h_emb_out.data() + t * 2048);
       compute_ple_row(model, ngram, ngram_data_off, tokens[t], prev_io, h_ple_out.data() + t * 2048);
     }
   }
@@ -4286,9 +4345,73 @@ struct Engine {
     return cb;
   }
 
+  uint64_t calc_qwen4_pf_workspace_bytes_per_tok(bool wmma, bool with_mtp) const {
+    // Per-token workspace sizing matching ensure_qwen4_prefill_init() (MP = M * 8)
+    uint64_t b = 0;
+    b += 8192 * 4;      // pf_R
+    b += 8192 * 4;      // pf_xn
+    b += 256 * 36;      // pf_q8_xn
+    b += 260 * 4;       // pf_hc_v
+    b += 256 * 4;       // pf_hc_lo
+    b += 8 * 36;        // pf_q8_hclo
+    b += 4 * 4;         // pf_hc_inj
+    b += 8192 * 4;      // pf_hc_up
+    b += 2048 * 4;      // pf_mixed
+    b += 64 * 36;       // pf_q8_mixed
+    b += 2048 * 4;      // pf_block_out
+    b += 2048 * 4;      // pf_ple_emb
+    b += 8192 * 4;      // pf_ple_key
+    b += 2048 * 4;      // pf_ple_val
+    b += 8192 * 4;      // pf_ple_gated
+    b += 8192 * 4;      // pf_ple_norm
+    b += 12288 * 4;     // pf_qkv_gate
+    b += 8192 * 4;      // pf_qkv_conv
+    b += 64 * 4;        // pf_ba
+    b += 4096 * 4;      // pf_gdn_y
+    b += 128 * 36;      // pf_q8_4096
+    b += 8192 * 4;      // pf_q_full
+    b += 512 * 4;       // pf_k_raw
+    b += 512 * 4;       // pf_v_raw
+    b += 4096 * 4;      // pf_q_rot
+    b += 4096 * 4;      // pf_qsa_y
+    b += 256 * 4;       // pf_router_logits
+    b += 8 * 4;         // pf_topk_ids
+    b += 8 * 4;         // pf_topk_w
+    b += 4;             // pf_shexp_gate
+    b += 8 * 4;         // pf_exp_tok_idx
+    b += 8 * 4;         // pf_exp_tok_w
+    b += 8 * 4;         // pf_tok_pair_pos
+    if (!wmma) {
+      b += 8 * 512 * 4; // pf_inter_f32
+      b += 8 * 16 * 36; // pf_inter_q8
+    }
+    b += 8 * 2048 * 4;  // pf_down_pair_out
+    b += 512 * 4;       // pf_sh_g
+    b += 512 * 4;       // pf_sh_u
+    b += 16 * 36;       // pf_sh_q8
+    b += 2048 * 4;      // pf_sh_out
+    if (wmma) {
+      b += 2048 * 2;    // pf_mixed_f16
+      b += 4096 * 2;    // pf_4096_f16
+      b += 8192 * 2;    // pf_xn_f16
+      b += 256 * 2;     // pf_hclo_f16
+      b += 512 * 2;     // pf_sh_f16
+      b += 8 * 512 * 2; // pf_inter_f16
+    }
+    if (with_mtp) {
+      b += 2048 * 4;    // pf_emb
+      b += 8192 * 4;    // pf_R_mtp
+      b += 64 * 36;     // pf_mtp_e_q8
+      b += 4 * 64 * 36; // pf_mtp_h_q8
+    }
+    // Amortize fixed buffers (pf_exp_offsets, pf_moe_part_cnt, pf_meta) at minimum batch M=16.
+    b += (257 * 4 + 16 * 256 * 4 + 4 * 4 + 15) / 16;
+    return b;
+  }
+
   void ensure_qwen4_prefill_init() {
     if (pf_initialized) return;
-    pf_max_m = prefill_chunk;
+    pf_max_m = std::max(1, std::min(prefill_chunk, 2048));
     size_t M = (size_t)pf_max_m;
     size_t MP = M * 8;
     pf_R = alloc_buf(M * 8192 * 4, false);
@@ -4343,8 +4466,8 @@ struct Engine {
       pf_sh_f16 = alloc_buf(M * 512 * 2, false);
       pf_inter_f16 = alloc_buf(MP * 512 * 2, false);
     }
+    pf_emb = alloc_buf(M * 2048 * 4, false);
     if (load_mtp && use_mtp3) {
-      pf_emb = alloc_buf(M * 2048 * 4, false);
       pf_R_mtp = alloc_buf(M * 8192 * 4, false);
       pf_mtp_e_q8 = alloc_buf(M * 64 * 36, false);
       pf_mtp_h_q8 = alloc_buf(M * 4 * 64 * 36, false);
@@ -4369,6 +4492,15 @@ struct Engine {
     auto* k_gdn_conv = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_conv_silu");
     auto* k_gdn_l2 = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_qk_l2norm");
     auto* k_gdn_scan = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_chunk_scan");
+    if (use_pf_wmma && hrx_hal_runtime_is_gfx12(rt) != 0 &&
+        std::getenv("STRATA_HRX_WMMA_GDN") && std::string(std::getenv("STRATA_HRX_WMMA_GDN")) == "1") {
+      std::ostringstream wgdn;
+      wgdn << "config.def @wgdn.hk = 16 : index\n"
+           << "config.def @wgdn.hv = 32 : index\n"
+           << "config.def @wgdn.s = 128 : index\n"
+           << "config.def @wgdn.m = " << pf_max_m << " : index\n";
+      k_gdn_scan = get_kernel("prefill_wmma_attn_gfx12.loom", wgdn.str(), "wmma_gdn_chunk_scan_gfx12");
+    }
     auto* k_gdn_on_q8 = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_out_norm_gate_q8_1");
     auto* k_gdn_on_f16 = use_pf_wmma ? get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_out_norm_gate_f16") : nullptr;
     auto* k_qsa_prep = get_kernel(qsa_kv_mod("prefill_qwen4_ops.loom"), pq, std::string("pq_qsa_prep_rope_kv") + qsa_kv_suf());
@@ -4376,17 +4508,21 @@ struct Engine {
     hrx_hal_kernel_t* k_qsa_attn_f16 = nullptr;
     if (use_pf_wmma) {
       if (hrx_hal_runtime_is_gfx12(rt) != 0 &&
-          (kv_type == strata::dt::KV_F32 || kv_type == strata::dt::KV_F16 || kv_type == strata::dt::KV_Q8_0)) {
+          (kv_type == strata::dt::KV_F32 || kv_type == strata::dt::KV_F16 || kv_type == strata::dt::KV_Q8_0 ||
+           (kv_type == strata::dt::KV_Q4ROT && (!std::getenv("STRATA_HRX_QSA_WMMA_Q4ROT") || std::string(std::getenv("STRATA_HRX_QSA_WMMA_Q4ROT")) != "0")))) {
         std::ostringstream wa_qsa;
         wa_qsa << "config.def @wa.n_head = 16 : index\n"
                << "config.def @wa.n_kv = 2 : index\n"
                << "config.def @wa.head_dim = 256 : index\n"
                << "config.def @wa.max_seq = " << max_seq << " : index\n"
                << "config.def @wa.max_m = " << pf_max_m << " : index\n";
-        const char* qsa_sym = (kv_type == strata::dt::KV_F16) ? "wmma_fa2_qsa_causal_f16_f16kv"
-                            : (kv_type == strata::dt::KV_Q8_0) ? "wmma_fa2_qsa_causal_f16_q8kv"
-                                                               : "wmma_fa2_qsa_causal_f16";
-        k_qsa_attn_f16 = get_kernel("prefill_wmma_attn_gfx12.loom", wa_qsa.str(), qsa_sym);
+        const char* qsa_mod = (kv_type == strata::dt::KV_Q4ROT) ? "prefill_wmma_qsa_hd256_q4rot_gfx12.loom"
+                                                                : "prefill_wmma_attn_gfx12.loom";
+        const char* qsa_sym = (kv_type == strata::dt::KV_Q4ROT) ? "wmma_fa2_qsa_causal_f16_q4rot"
+                            : (kv_type == strata::dt::KV_F16)   ? "wmma_fa2_qsa_causal_f16_f16kv"
+                            : (kv_type == strata::dt::KV_Q8_0)  ? "wmma_fa2_qsa_causal_f16_q8kv"
+                                                                : "wmma_fa2_qsa_causal_f16";
+        k_qsa_attn_f16 = get_kernel(qsa_mod, wa_qsa.str(), qsa_sym);
       } else {
         k_qsa_attn_f16 = get_kernel(qsa_kv_mod("prefill_qwen4_ops.loom"), pq, std::string("pq_qsa_prefill_causal_f16") + qsa_kv_suf());
       }
@@ -4401,6 +4537,7 @@ struct Engine {
     auto* k_reduce_sh = get_kernel("prefill_qwen4_ops.loom", pq, "pq_moe_reduce_add_shared");
 
     pf_items.clear();
+    push(pf_items, get_kernel("prefill_qwen4_ops.loom", pq, "pq_broadcast_emb_to_hc"), {pf_emb, pf_R, pf_meta});
     for (int l = 0; l < 40; ++l) {
       std::string pfx = "blk." + std::to_string(l) + ".";
       if (l == 1) {
@@ -4612,13 +4749,13 @@ struct Engine {
     char err[512] = {};
     double gpu_us_total = 0.0;
     double mtp_kv_us_total = 0.0;
-    std::vector<float> h_R, h_ple, h_emb;
+    std::vector<float> h_ple, h_emb;
     size_t off = 0;
     int chunk_idx = 0;
     while (off < count) {
       size_t chunk = std::min<size_t>((size_t)pf_max_m, count - off);
-      prepare_chunk_inputs(model, ngram, ngram_data_off, tokens + off, chunk, prev_io, h_R, h_ple);
-      if (hrx_hal_buffer_upload_slice(rt, pf_R, 0, h_R.data(), h_R.size() * sizeof(float), err, sizeof(err)) != 0 ||
+      prepare_chunk_inputs(model, ngram, ngram_data_off, tokens + off, chunk, prev_io, h_emb, h_ple);
+      if (hrx_hal_buffer_upload_slice(rt, pf_emb, 0, h_emb.data(), h_emb.size() * sizeof(float), err, sizeof(err)) != 0 ||
           hrx_hal_buffer_upload_slice(rt, pf_ple_emb, 0, h_ple.data(), h_ple.size() * sizeof(float), err, sizeof(err)) != 0) {
         std::fprintf(stderr, "FATAL [PF] chunk DMA upload: %s\n", err);
         std::exit(1);
@@ -4635,14 +4772,6 @@ struct Engine {
       }
       double mu = 0.0;
       if (sync_mtp_kv && pf_mtp_kv_cmd) {
-        h_emb.resize(chunk * 2048);
-        for (size_t t = 0; t < chunk; ++t) {
-          std::memcpy(h_emb.data() + t * 2048, h_R.data() + t * 8192, 2048 * sizeof(float));
-        }
-        if (hrx_hal_buffer_upload_slice(rt, pf_emb, 0, h_emb.data(), h_emb.size() * sizeof(float), err, sizeof(err)) != 0) {
-          std::fprintf(stderr, "FATAL [PF] pf_emb upload: %s\n", err);
-          std::exit(1);
-        }
         if (hrx_hal_cmdbuf_execute(rt, pf_mtp_kv_cmd, &mu, err, sizeof(err)) != 0) {
           std::fprintf(stderr, "FATAL [PF] pf_mtp_kv_cmd exec: %s\n", err);
           std::exit(1);
@@ -4740,7 +4869,7 @@ struct Engine {
       }
     }
     const uint64_t row_bytes = (ngram_type == GGML_IQ4_NL) ? 72ULL : 136ULL;
-    uint8_t row_buf[136];
+    uint64_t fpos16[16];
     for (int h = 0; h < 16; ++h) {
       uint64_t fpos = ngram_data_off + (uint64_t)rows16[h] * row_bytes;
       uint64_t fend = 0;
@@ -4748,6 +4877,15 @@ struct Engine {
         std::fprintf(stderr, "FATAL PLE row out of ngram bounds (head=%d row=%u)\n", h, rows16[h]);
         std::exit(1);
       }
+      fpos16[h] = fpos;
+      if (ngram_mmap) {
+        HRX_PREFETCH_T0(ngram_mmap + fpos);
+        if (row_bytes > 64) HRX_PREFETCH_T0(ngram_mmap + fpos + 64);
+      }
+    }
+    uint8_t row_buf[136];
+    for (int h = 0; h < 16; ++h) {
+      uint64_t fpos = fpos16[h];
       const uint8_t* src = nullptr;
       if (ngram_mmap) {
         src = ngram_mmap + fpos;
@@ -4989,8 +5127,81 @@ struct Engine {
     use_two_tier_dv = false;
     active_dv_tier = 2;
     if (b_draft_lm_head) { hrx_hal_buffer_destroy(b_draft_lm_head); b_draft_lm_head = nullptr; }
+    use_mtp_shortlist = false;
+    auto destroy_buf_if = [](hrx_hal_buffer_t*& b) {
+      if (b) { hrx_hal_buffer_destroy(b); b = nullptr; }
+    };
+    destroy_buf_if(b_msl_signs);
+    destroy_buf_if(b_msl_rscale);
+    destroy_buf_if(b_msl_xq);
+    destroy_buf_if(b_msl_xsum);
+    destroy_buf_if(b_msl_blk_scores);
+    destroy_buf_if(b_msl_selected);
+    destroy_buf_if(b_msl_arg_val);
+    destroy_buf_if(b_msl_arg_idx);
+    const char* emsl = std::getenv("STRATA_HRX_MTP_SHORTLIST");
+    const bool want_msl = emsl && std::string(emsl) == "1";
     const char* et1 = std::getenv("STRATA_HRX_DV_TIER1");
     const uint32_t req_t1 = (et1 && *et1) ? (uint32_t)std::max(0, std::atoi(et1)) : 0u;
+    if (want_msl && use_mtp3 && draft_vocab <= 0 && draft_vocab_file.empty() && req_t1 == 0) {
+      auto oit = wmeta.find("output.weight");
+      if (oit != wmeta.end() && weights.find("output.weight") != weights.end()) {
+        const auto& oti = oit->second;
+        if (oti.dims.size() >= 2 && oti.dims[0] == strata::msl::kDim &&
+            (oti.type == GGML_Q6_K || oti.type == GGML_Q5_K)) {
+          uint64_t rb = 0;
+          if (strata::dt::dt_row_bytes(oti.type, oti.dims[0], rb) && rb > 0) {
+            const uint64_t full_bytes = oti.dims[1] * rb;
+            char err[512] = {};
+            std::vector<uint8_t> full_buf;
+            const uint8_t* src_ptr = nullptr;
+            uint64_t mmap_pos = 0, mmap_end = 0;
+            const bool can_use_mmap =
+                model_mmap != nullptr && model_file_size > 0 && full_bytes <= oti.nbytes &&
+                !add_u64_overflow(model_data_offset, oti.offset, mmap_pos) &&
+                !add_u64_overflow(mmap_pos, full_bytes, mmap_end) && mmap_end <= model_file_size;
+            if (can_use_mmap) {
+              src_ptr = model_mmap + mmap_pos;
+            } else {
+              full_buf.resize((size_t)full_bytes);
+              if (hrx_hal_buffer_download(rt, weights.at("output.weight"), full_buf.data(), (size_t)full_bytes, err, sizeof(err)) != 0) {
+                std::fprintf(stderr, "FATAL [MTP-SL] download output.weight: %s\n", err);
+                std::exit(1);
+              }
+              src_ptr = full_buf.data();
+            }
+            strata::msl::ShortlistIndex sl;
+            auto t0 = std::chrono::steady_clock::now();
+            if (strata::msl::build_shortlist_index(src_ptr, oti.type, (uint32_t)oti.dims[0], (uint32_t)oti.dims[1], sl)) {
+              const size_t signs_bytes = sl.signs.size() * sizeof(uint32_t);
+              const size_t rscale_bytes = sl.row_scale.size() * sizeof(float);
+              const uint64_t n_blk = (oti.dims[1] + strata::msl::kDefaultBlk - 1) / strata::msl::kDefaultBlk;
+              b_msl_signs = alloc_buf(signs_bytes, true);
+              b_msl_rscale = alloc_buf(rscale_bytes, true);
+              b_msl_xq = alloc_buf(512 * sizeof(uint32_t), false);
+              b_msl_xsum = alloc_buf(sizeof(int32_t), false);
+              b_msl_blk_scores = alloc_buf(n_blk * sizeof(float), false);
+              b_msl_selected = alloc_buf(strata::msl::kDefaultTopkBlks * sizeof(int32_t), false);
+              b_msl_arg_val = alloc_buf(strata::msl::kDefaultTopkBlks * sizeof(float), false);
+              b_msl_arg_idx = alloc_buf(strata::msl::kDefaultTopkBlks * sizeof(int32_t), false);
+              if (hrx_hal_buffer_upload(rt, b_msl_signs, sl.signs.data(), signs_bytes, err, sizeof(err)) != 0 ||
+                  hrx_hal_buffer_upload(rt, b_msl_rscale, sl.row_scale.data(), rscale_bytes, err, sizeof(err)) != 0) {
+                std::fprintf(stderr, "FATAL [MTP-SL] upload shortlist index: %s\n", err);
+                std::exit(1);
+              }
+              use_mtp_shortlist = true;
+              const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+              if (log_fp) {
+                std::fprintf(log_fp, "[MTP-SL] enabled vocab=%llu blk=%u topk=%u (+%.1f MiB VRAM, build=%.0f ms)\n",
+                             (unsigned long long)oti.dims[1], strata::msl::kDefaultBlk, strata::msl::kDefaultTopkBlks,
+                             (signs_bytes + rscale_bytes) / (1024.0 * 1024.0), ms);
+              }
+            }
+          }
+        }
+      }
+      return;
+    }
     if (!use_mtp3 || (draft_vocab <= 0 && draft_vocab_file.empty() && req_t1 == 0)) return;
     auto oit = wmeta.find("output.weight");
     if (oit == wmeta.end() || weights.find("output.weight") == weights.end()) return;
@@ -5227,16 +5438,26 @@ struct Engine {
                        const std::vector<int32_t>& tokens, int32_t pos, const int32_t prev_base[2],
                        std::vector<int32_t>& preds_out, double& out_gpu_us) {
     char err[512] = {};
+    static std::vector<float> emb_t4(4 * 2048);
     static std::vector<float> r_t4(4 * 8192);
     static std::vector<float> ple_t4(4 * 2048);
-    for (int t = 0; t < 4; ++t) {
-      const float* emb_ptr = get_embed_row_cached(model, tokens[t]);
-      float* rdst = r_t4.data() + (size_t)t * 8192;
-      for (int c = 0; c < 4; ++c) std::memcpy(rdst + c * 2048, emb_ptr, 2048 * sizeof(float));
+    if (use_bcast_norm_t4) {
+      for (int t = 0; t < 4; ++t) {
+        const float* emb_ptr = get_embed_row_cached(model, tokens[t]);
+        std::memcpy(emb_t4.data() + (size_t)t * 2048, emb_ptr, 2048 * sizeof(float));
+      }
+    } else {
+      for (int t = 0; t < 4; ++t) {
+        const float* emb_ptr = get_embed_row_cached(model, tokens[t]);
+        float* rdst = r_t4.data() + (size_t)t * 8192;
+        for (int c = 0; c < 4; ++c) std::memcpy(rdst + c * 2048, emb_ptr, 2048 * sizeof(float));
+      }
     }
     compute_ple_rows_t4(model, ngram, ngram_data_off, tokens.data(), prev_base, ple_t4.data());
     hrx_hal_host_write_t writes[3] = {
-        {b_R_t4, r_t4.data(), r_t4.size() * sizeof(float)},
+        use_bcast_norm_t4
+            ? hrx_hal_host_write_t{b_emb_t4, emb_t4.data(), emb_t4.size() * sizeof(float)}
+            : hrx_hal_host_write_t{b_R_t4, r_t4.data(), r_t4.size() * sizeof(float)},
         {b_ple_emb_t4, ple_t4.data(), ple_t4.size() * sizeof(float)},
         {b_pos, &pos, sizeof(pos)},
     };
@@ -6375,7 +6596,9 @@ static int run_dense_transformer(GgufFile& model,
       }
       eng.kv_offload_mode = kvm;
     }
-    eng.kv_chunk_hint = (prefill_chunk_req > 0) ? prefill_chunk_req : 512;
+    int def_kv_hint = (!dc.is_moe() && dc.n_embd <= 2048 && resolve_use_pf_wmma(rt, prefill_wmma_mode, nullptr)) ? 2048 : 512;
+    if (bench_pp > 0 && prefill_chunk_req <= 0 && def_kv_hint > bench_pp) def_kv_hint = std::max(16, bench_pp);
+    eng.kv_chunk_hint = (prefill_chunk_req > 0) ? prefill_chunk_req : def_kv_hint;
     eng.kv_use_free_vram = vram_budget_mb == 0 && !want_dflash && mmproj_path.empty();
     if (prefill_chunk_req > 0) eng.kv_reserve_chunk = prefill_chunk_req;
     eng.use_pf_wmma = resolve_use_pf_wmma(rt, prefill_wmma_mode, nullptr);  // sizes the workspace the KV placement leaves room for
@@ -8213,7 +8436,8 @@ int main(int argc, char** argv) {
   bool is_q4_offloaded = q4_offloaded > 0;
   eng.use_pf_wmma = resolve_use_pf_wmma(eng.rt, prefill_wmma_mode, log_fp);
   int def_q4_chunk = (eng.use_pf_wmma && !is_q4_offloaded) ? 1024 : 256;
-  eng.prefill_chunk = strata::dt::resolve_prefill_chunk(eng.rt, prefill_chunk, def_q4_chunk, is_q4_offloaded);
+  const uint64_t q4_ws_per_tok = eng.calc_qwen4_pf_workspace_bytes_per_tok(eng.use_pf_wmma, eng.load_mtp && eng.use_mtp3);
+  eng.prefill_chunk = strata::dt::resolve_prefill_chunk(eng.rt, prefill_chunk, def_q4_chunk, is_q4_offloaded, q4_ws_per_tok);
   if (prefill_wmma_mode == "auto" && eng.use_pf_wmma && q4_offloaded >= 8 && eng.prefill_chunk <= 64) {
     if (log_fp) {
       std::fprintf(log_fp,
@@ -8227,9 +8451,12 @@ int main(int argc, char** argv) {
   uint64_t q4_tot_v = 0, q4_avail_v = 0;
   char q4_verr[128] = {};
   if (hrx_hal_query_vram_info(eng.rt, &q4_tot_v, &q4_avail_v, q4_verr, sizeof(q4_verr)) != 0) q4_avail_v = 0;
-  std::fprintf(log_fp, "[PREFILL] prefill_chunk=%d (requested=%d, wmma=%s, mtp=%d, avail_mib=%.1f, profile_pf=%d)\n",
+  const uint64_t q4_ws_final = eng.calc_qwen4_pf_workspace_bytes_per_tok(eng.use_pf_wmma, eng.load_mtp && eng.use_mtp3);
+  std::fprintf(log_fp, "[PREFILL] prefill_chunk=%d (requested=%d, wmma=%s, mtp=%d, avail_mib=%.1f, ws_mib=%.1f, profile_pf=%d)\n",
                eng.prefill_chunk, prefill_chunk, eng.use_pf_wmma ? "ON" : "OFF",
-               eng.use_mtp3 ? mtp_k : 0, q4_avail_v / (1024.0 * 1024.0), profile_pf ? 1 : 0);
+               eng.use_mtp3 ? mtp_k : 0, q4_avail_v / (1024.0 * 1024.0),
+               ((double)eng.prefill_chunk * (double)q4_ws_final) / (1024.0 * 1024.0),
+               profile_pf ? 1 : 0);
   if (eng.use_moe_staging && !eng.use_dp4a_all) {
     std::fprintf(stderr, "[WARN] MoE DMA staging offload is active; auto-enabling --dp4a-all (dp4a-ultra) path.\n");
     eng.use_dp4a = eng.use_dp4a_all = eng.use_fuse_v2 = eng.use_fuse_v3 = true;

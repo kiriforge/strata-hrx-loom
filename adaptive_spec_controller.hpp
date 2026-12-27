@@ -93,6 +93,20 @@ inline std::string parse_env_string(const char* name, const std::string& default
 }
 
 // ---------------------------------------------------------------------------
+// DraftConfidence: per-round draft confidence summary for DSpark-style
+// confidence-scheduled drafting.
+// ---------------------------------------------------------------------------
+
+struct DraftConfidence {
+  float top1_p = 0.0f;           // [0, 1] top-1 draft token probability
+  float top1_top2_margin = 0.0f; // [0, 1] p(top1) - p(top2) margin
+  float cum_survival = 1.0f;     // [0, 1] cumulative acceptance survival along branch
+  float entropy = 0.0f;          // >= 0   predictive entropy (nats)
+  int suggested_nodes = 0;       // optional node hint (<= 0 means unspecified)
+  int suggested_depth = 0;       // optional depth hint (<= 0 means unspecified)
+};
+
+// ---------------------------------------------------------------------------
 // AdaptiveTreeBudget: dynamic (max_nodes, max_depth) controller for DFlash2.
 //
 // Default behavior is disabled (enabled = false), always returning the full
@@ -125,6 +139,13 @@ class AdaptiveTreeBudget {
     int recover_patience = 1;
     int probe_interval = 16;
     int warmup_rounds = 2;
+    // DSpark-style confidence-scheduled drafting (opt-in, default disabled).
+    bool conf_enabled = false;
+    float conf_surv_min = 0.04f;
+    float conf_margin_min = 0.15f;
+    float conf_stop_surv = 0.04f;
+    float conf_high_top1_p = 0.80f;
+    float conf_high_margin = 0.45f;
 
     static Config from_env() {
       Config c;
@@ -148,6 +169,13 @@ class AdaptiveTreeBudget {
       c.recover_patience = parse_env_int("STRATA_HRX_ADAPT_TREE_RECOVER_PATIENCE", c.recover_patience, 1, 1000);
       c.probe_interval = parse_env_int("STRATA_HRX_ADAPT_TREE_PROBE_INTERVAL", c.probe_interval, 0, 10000);
       c.warmup_rounds = parse_env_int("STRATA_HRX_ADAPT_TREE_WARMUP", c.warmup_rounds, 0, 1000);
+      c.conf_enabled = parse_env_bool("STRATA_HRX_ADAPT_TREE_CONF", c.conf_enabled);
+      c.conf_surv_min =
+          parse_env_float("STRATA_HRX_ADAPT_TREE_SURV_MIN", c.conf_surv_min, 0.0f, 1.0f);
+      c.conf_margin_min =
+          parse_env_float("STRATA_HRX_ADAPT_TREE_MARGIN_MIN", c.conf_margin_min, 0.0f, 1.0f);
+      c.conf_stop_surv =
+          parse_env_float("STRATA_HRX_ADAPT_TREE_STOP_SURV", c.conf_stop_surv, 0.0f, 1.0f);
       return c;
     }
   };
@@ -183,6 +211,9 @@ class AdaptiveTreeBudget {
     probe_count_ = 0;
     shrink_count_ = 0;
     recover_count_ = 0;
+    conf_shrink_count_ = 0;
+    last_conf_ = DraftConfidence{};
+    last_conf_valid_ = false;
   }
 
   Budget current_budget(int hard_max_nodes = kMaxNodeCap, int hard_max_depth = kMaxDepthCap) const {
@@ -195,6 +226,81 @@ class AdaptiveTreeBudget {
     b.tier_idx = idx;
     b.is_probe = cfg_.enabled && probe_active_;
     return b;
+  }
+
+  // DSpark-style confidence-scheduled budget.
+  // Keeps the EMA-derived tier as baseline/hard cap, shrinks immediately on low
+  // confidence, and temporarily promotes by +1 tier on high confidence
+  // (top1_p >= conf_high_top1_p && margin >= conf_high_margin).
+  Budget current_budget_with_conf(int hard_max_nodes,
+                                  int hard_max_depth,
+                                  const DraftConfidence& conf) const {
+    Budget base = current_budget(hard_max_nodes, hard_max_depth);
+    if (!cfg_.enabled || !cfg_.conf_enabled || probe_active_ || !has_confidence_signal(conf)) {
+      return base;
+    }
+    const DraftConfidence sc = sanitize_confidence(conf);
+    const int n_cap = std::max(0, std::min(hard_max_nodes, kMaxNodeCap));
+    const int d_cap = std::max(0, std::min(hard_max_depth, kMaxDepthCap));
+
+    const bool hard_stop = (sc.cum_survival < cfg_.conf_stop_surv);
+    const bool is_low_conf = hard_stop || (sc.cum_survival < cfg_.conf_surv_min) ||
+                             (sc.top1_top2_margin < cfg_.conf_margin_min);
+    const bool is_high_conf = !is_low_conf && (sc.top1_p >= cfg_.conf_high_top1_p) &&
+                              (sc.top1_top2_margin >= cfg_.conf_high_margin);
+
+    int eff_tier = base.tier_idx;
+    if (hard_stop) {
+      eff_tier = 0;
+    } else if (is_low_conf) {
+      eff_tier = std::max(base.tier_idx - 1, 0);
+    } else if (is_high_conf) {
+      eff_tier = std::min(base.tier_idx + 1, kNumTiers - 1);
+    }
+
+    Budget out;
+    out.max_nodes = std::min(cfg_.node_tiers[(size_t)eff_tier], n_cap);
+    out.max_depth = std::min(cfg_.depth_tiers[(size_t)eff_tier], d_cap);
+    out.tier_idx = eff_tier;
+    out.is_probe = base.is_probe;
+
+    if (sc.suggested_nodes > 0) {
+      out.max_nodes = std::min(out.max_nodes, sc.suggested_nodes);
+    }
+    if (sc.suggested_depth > 0) {
+      out.max_depth = std::min(out.max_depth, sc.suggested_depth);
+    }
+    out.max_nodes = std::max(0, std::min(out.max_nodes, n_cap));
+    out.max_depth = std::max(0, std::min(out.max_depth, d_cap));
+    return out;
+  }
+
+  void observe_with_conf(int n_acc, int n_draft, const DraftConfidence& conf) {
+    const int prev_tier = tier_idx_;
+    const bool was_probe = probe_active_;
+    observe(n_acc, n_draft);
+    if (!cfg_.enabled || !cfg_.conf_enabled || n_draft <= 0) return;
+    if (was_probe || probe_active_ || total_rounds_ <= cfg_.warmup_rounds) return;
+    if (!has_confidence_signal(conf)) return;
+
+    last_conf_ = sanitize_confidence(conf);
+    last_conf_valid_ = true;
+
+    const bool hard_stop = (last_conf_.cum_survival < cfg_.conf_stop_surv);
+    const bool is_low_conf = hard_stop || (last_conf_.cum_survival < cfg_.conf_surv_min) ||
+                             (last_conf_.top1_top2_margin < cfg_.conf_margin_min);
+    if (is_low_conf && tier_idx_ > 0 && ema_rate_ < cfg_.recover_thresh_rate) {
+      const int target_tier = hard_stop ? 0 : std::max(prev_tier - 1, 0);
+      if (target_tier < tier_idx_) {
+        const bool was_full = (tier_idx_ == kNumTiers - 1);
+        tier_idx_ = target_tier;
+        low_streak_ = 0;
+        high_streak_ = 0;
+        ++shrink_count_;
+        ++conf_shrink_count_;
+        if (was_full) rounds_since_probe_ = 0;
+      }
+    }
   }
 
   void observe(int n_acc, int n_draft) {
@@ -292,8 +398,32 @@ class AdaptiveTreeBudget {
   int probe_count() const { return probe_count_; }
   int shrink_count() const { return shrink_count_; }
   int recover_count() const { return recover_count_; }
+  int conf_shrink_count() const { return conf_shrink_count_; }
+  bool has_last_confidence() const { return last_conf_valid_; }
+  const DraftConfidence& last_confidence() const { return last_conf_; }
 
  private:
+  static float clamp01_or(float v, float fallback) {
+    if (!std::isfinite(v)) return fallback;
+    return std::min(std::max(v, 0.0f), 1.0f);
+  }
+
+  static bool has_confidence_signal(const DraftConfidence& c) {
+    return (c.top1_p != 0.0f) || (c.top1_top2_margin != 0.0f) || (c.cum_survival != 1.0f) ||
+           (c.entropy != 0.0f) || (c.suggested_nodes > 0) || (c.suggested_depth > 0);
+  }
+
+  static DraftConfidence sanitize_confidence(const DraftConfidence& c) {
+    DraftConfidence out;
+    out.top1_p = clamp01_or(c.top1_p, 0.0f);
+    out.top1_top2_margin = clamp01_or(c.top1_top2_margin, 0.0f);
+    out.cum_survival = clamp01_or(c.cum_survival, 0.0f);
+    out.entropy = std::isfinite(c.entropy) ? std::max(c.entropy, 0.0f) : 0.0f;
+    out.suggested_nodes = (c.suggested_nodes > 0) ? std::min(c.suggested_nodes, kMaxNodeCap) : 0;
+    out.suggested_depth = (c.suggested_depth > 0) ? std::min(c.suggested_depth, kMaxDepthCap) : 0;
+    return out;
+  }
+
   static Config sanitize_config(Config c) {
     for (int i = 0; i < kNumTiers; ++i) {
       c.node_tiers[(size_t)i] = std::min(std::max(c.node_tiers[(size_t)i], 1), kMaxNodeCap);
@@ -325,6 +455,12 @@ class AdaptiveTreeBudget {
     c.recover_patience = std::max(1, c.recover_patience);
     c.probe_interval = std::max(0, c.probe_interval);
     c.warmup_rounds = std::max(0, c.warmup_rounds);
+
+    c.conf_surv_min = clamp01_or(c.conf_surv_min, 0.04f);
+    c.conf_margin_min = clamp01_or(c.conf_margin_min, 0.15f);
+    c.conf_stop_surv = clamp01_or(c.conf_stop_surv, 0.04f);
+    c.conf_high_top1_p = clamp01_or(c.conf_high_top1_p, 0.80f);
+    c.conf_high_margin = clamp01_or(c.conf_high_margin, 0.45f);
     return c;
   }
 
@@ -342,6 +478,9 @@ class AdaptiveTreeBudget {
   int probe_count_ = 0;
   int shrink_count_ = 0;
   int recover_count_ = 0;
+  int conf_shrink_count_ = 0;
+  DraftConfidence last_conf_{};
+  bool last_conf_valid_ = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -353,6 +492,7 @@ class AdaptiveDraftDepth {
   static constexpr int kDefaultMinK = 1;
   static constexpr int kDefaultMaxK = 3;
   static constexpr int kHardLimitK = 8;
+  static constexpr int kMaxMtp = 4;
 
   struct Config {
     bool enabled = false;
@@ -365,6 +505,13 @@ class AdaptiveDraftDepth {
     int recover_patience = 2;
     int probe_interval = 16;
     int warmup_rounds = 2;
+    // AMTP-style positional survival / cost-ratio parameters (no retraining).
+    float c_verify_ratio_normal = 1.15f;
+    float c_draft_step_normal = 0.12f;
+    float c_verify_ratio_gtt_hyb = 1.45f;
+    float c_draft_step_gtt_hyb = 0.20f;
+    float stop_surv = 0.04f;
+    float stop_margin = 0.15f;
 
     static Config from_env() {
       Config c;
@@ -380,6 +527,16 @@ class AdaptiveDraftDepth {
       c.recover_patience = parse_env_int("STRATA_HRX_ADAPT_MTP_RECOVER_PATIENCE", c.recover_patience, 1, 1000);
       c.probe_interval = parse_env_int("STRATA_HRX_ADAPT_MTP_PROBE_INTERVAL", c.probe_interval, 0, 10000);
       c.warmup_rounds = parse_env_int("STRATA_HRX_ADAPT_MTP_WARMUP", c.warmup_rounds, 0, 1000);
+      c.c_verify_ratio_normal =
+          parse_env_float("STRATA_HRX_ADAPT_MTP_CV_NORMAL", c.c_verify_ratio_normal, 0.1f, 64.0f);
+      c.c_draft_step_normal =
+          parse_env_float("STRATA_HRX_ADAPT_MTP_CSTEP_NORMAL", c.c_draft_step_normal, 0.0f, 16.0f);
+      c.c_verify_ratio_gtt_hyb =
+          parse_env_float("STRATA_HRX_ADAPT_MTP_CV_GTT_HYB", c.c_verify_ratio_gtt_hyb, 0.1f, 64.0f);
+      c.c_draft_step_gtt_hyb =
+          parse_env_float("STRATA_HRX_ADAPT_MTP_CSTEP_GTT_HYB", c.c_draft_step_gtt_hyb, 0.0f, 16.0f);
+      c.stop_surv = parse_env_float("STRATA_HRX_ADAPT_MTP_STOP_SURV", c.stop_surv, 0.0f, 1.0f);
+      c.stop_margin = parse_env_float("STRATA_HRX_ADAPT_MTP_STOP_MARGIN", c.stop_margin, 0.0f, 1.0f);
       return c;
     }
   };
@@ -408,6 +565,8 @@ class AdaptiveDraftDepth {
     probe_count_ = 0;
     shrink_count_ = 0;
     recover_count_ = 0;
+    pos_acc_ema_ = {0.70f, 0.55f, 0.40f, 0.30f};
+    pos_ema_initialized_ = {false, false, false, false};
   }
 
   int current_draft_k(int hard_max_k = -1) const {
@@ -417,11 +576,95 @@ class AdaptiveDraftDepth {
     return k;
   }
 
+  // Explicitly update conditional acceptance EMA for a single draft depth (0..kMaxMtp-1).
+  void observe_position(int depth, bool accepted) {
+    if (depth < 0 || depth >= kMaxMtp) return;
+    const float sample = accepted ? 1.0f : 0.0f;
+    const size_t idx = (size_t)depth;
+    if (!pos_ema_initialized_[idx]) {
+      pos_acc_ema_[idx] = sample;
+      pos_ema_initialized_[idx] = true;
+    } else {
+      const float a = cfg_.ema_alpha;
+      pos_acc_ema_[idx] = a * sample + (1.0f - a) * pos_acc_ema_[idx];
+    }
+  }
+
+  // Relative expected throughput (tokens / t1_cost) when drafting `depth` tokens.
+  float expected_tps_ratio(int depth, float c_verify_over_t1, float c_draft_step = 0.0f) const {
+    const int k = std::min(std::max(depth, 0), kMaxMtp);
+    if (k == 0) return 1.0f;
+    float survival = 1.0f;
+    float expected_tokens = 1.0f;
+    for (int d = 0; d < k; ++d) {
+      survival *= std::min(std::max(pos_acc_ema_[(size_t)d], 0.0f), 1.0f);
+      expected_tokens += survival;
+    }
+    const float safe_cv = std::isfinite(c_verify_over_t1) ? std::max(c_verify_over_t1, 0.1f) : 1.0f;
+    const float safe_step = std::isfinite(c_draft_step) ? std::max(c_draft_step, 0.0f) : 0.0f;
+    const float cost = safe_cv + (float)k * safe_step;
+    return expected_tokens / cost;
+  }
+
+  float expected_tps_ratio(int depth, bool gtt_hyb_active) const {
+    const float cv = gtt_hyb_active ? cfg_.c_verify_ratio_gtt_hyb : cfg_.c_verify_ratio_normal;
+    const float step = gtt_hyb_active ? cfg_.c_draft_step_gtt_hyb : cfg_.c_draft_step_normal;
+    return expected_tps_ratio(depth, cv, step);
+  }
+
+  // Choose draft length in [0, min(cfg_.max_k, kMaxMtp)] maximizing expected tokens/sec.
+  int best_depth_for_cost(float c_verify_over_t1, float c_draft_step = 0.0f) const {
+    const int max_d = std::min(cfg_.max_k, kMaxMtp);
+    int best_k = 0;
+    float best_tps = 1.0f; // baseline k=0 (no speculative draft)
+    for (int k = 1; k <= max_d; ++k) {
+      const float tps = expected_tps_ratio(k, c_verify_over_t1, c_draft_step);
+      if (tps > best_tps) {
+        best_tps = tps;
+        best_k = k;
+      }
+    }
+    return best_k;
+  }
+
+  int best_depth(bool gtt_hyb_active) const {
+    const float cv = gtt_hyb_active ? cfg_.c_verify_ratio_gtt_hyb : cfg_.c_verify_ratio_normal;
+    const float step = gtt_hyb_active ? cfg_.c_draft_step_gtt_hyb : cfg_.c_draft_step_normal;
+    return best_depth_for_cost(cv, step);
+  }
+
+  // AMTP-style online early-stop decision before drafting token at `depth` (0-indexed).
+  bool should_continue_draft(int depth,
+                             float p1,
+                             float margin,
+                             float cum_survival,
+                             bool gtt_hyb_active) const {
+    const int max_d = std::min(cfg_.max_k, kMaxMtp);
+    if (depth < 0 || depth >= max_d) return false;
+    if (!std::isfinite(p1) || !std::isfinite(margin) || !std::isfinite(cum_survival)) return false;
+
+    const float cp1 = std::min(std::max(p1, 0.0f), 1.0f);
+    const float cmargin = std::min(std::max(margin, 0.0f), 1.0f);
+    const float csurv = std::min(std::max(cum_survival, 0.0f), 1.0f);
+
+    if (csurv < cfg_.stop_surv || cmargin < cfg_.stop_margin) return false;
+
+    const float step_cost = gtt_hyb_active ? cfg_.c_draft_step_gtt_hyb : cfg_.c_draft_step_normal;
+    const float marginal_gain = csurv * cp1;
+    return marginal_gain >= step_cost;
+  }
+
   void observe(int n_acc, int n_draft) {
     if (!cfg_.enabled || n_draft <= 0) return;
     const int clamped_acc = std::min(std::max(n_acc, 0), n_draft);
     const float acc_f = (float)clamped_acc;
     const float rate_f = acc_f / (float)n_draft;
+
+    // Update censored positional acceptance EMAs for reached depths only.
+    const int observed_positions = std::min(std::min(clamped_acc + 1, n_draft), kMaxMtp);
+    for (int d = 0; d < observed_positions; ++d) {
+      observe_position(d, d < clamped_acc);
+    }
 
     if (!ema_initialized_) {
       ema_accept_ = acc_f;
@@ -504,6 +747,14 @@ class AdaptiveDraftDepth {
   int probe_count() const { return probe_count_; }
   int shrink_count() const { return shrink_count_; }
   int recover_count() const { return recover_count_; }
+  float pos_acc_ema(int depth) const {
+    if (depth < 0 || depth >= kMaxMtp) return 0.0f;
+    return pos_acc_ema_[(size_t)depth];
+  }
+  bool pos_ema_initialized(int depth) const {
+    if (depth < 0 || depth >= kMaxMtp) return false;
+    return pos_ema_initialized_[(size_t)depth];
+  }
 
  private:
   static Config sanitize_config(Config c) {
@@ -526,6 +777,19 @@ class AdaptiveDraftDepth {
     c.recover_patience = std::max(1, c.recover_patience);
     c.probe_interval = std::max(0, c.probe_interval);
     c.warmup_rounds = std::max(0, c.warmup_rounds);
+
+    if (!std::isfinite(c.c_verify_ratio_normal)) c.c_verify_ratio_normal = 1.15f;
+    c.c_verify_ratio_normal = std::min(std::max(c.c_verify_ratio_normal, 0.1f), 64.0f);
+    if (!std::isfinite(c.c_draft_step_normal)) c.c_draft_step_normal = 0.12f;
+    c.c_draft_step_normal = std::min(std::max(c.c_draft_step_normal, 0.0f), 16.0f);
+    if (!std::isfinite(c.c_verify_ratio_gtt_hyb)) c.c_verify_ratio_gtt_hyb = 1.45f;
+    c.c_verify_ratio_gtt_hyb = std::min(std::max(c.c_verify_ratio_gtt_hyb, 0.1f), 64.0f);
+    if (!std::isfinite(c.c_draft_step_gtt_hyb)) c.c_draft_step_gtt_hyb = 0.20f;
+    c.c_draft_step_gtt_hyb = std::min(std::max(c.c_draft_step_gtt_hyb, 0.0f), 16.0f);
+    if (!std::isfinite(c.stop_surv)) c.stop_surv = 0.04f;
+    c.stop_surv = std::min(std::max(c.stop_surv, 0.0f), 1.0f);
+    if (!std::isfinite(c.stop_margin)) c.stop_margin = 0.15f;
+    c.stop_margin = std::min(std::max(c.stop_margin, 0.0f), 1.0f);
     return c;
   }
 
@@ -543,6 +807,8 @@ class AdaptiveDraftDepth {
   int probe_count_ = 0;
   int shrink_count_ = 0;
   int recover_count_ = 0;
+  std::array<float, kMaxMtp> pos_acc_ema_ = {0.70f, 0.55f, 0.40f, 0.30f};
+  std::array<bool, kMaxMtp> pos_ema_initialized_ = {false, false, false, false};
 };
 
 // ---------------------------------------------------------------------------

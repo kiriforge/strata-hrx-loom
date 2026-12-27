@@ -340,3 +340,57 @@ kernel.def @pf_scale_inplace_batch() {
   }
   kernel.return
 }
+
+func.def inline @ae_rmsnorm_inplace_1(%xv: view<[%dim]xf32>, %wv: view<[%dim]xf32>, %eps: f32, %dim: index, %wg: index, %tid: index) {
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %ss = scf.for %i = [%tid to %dim step %wg](%acc = %zero : f32) -> (f32) {
+    %v = view.load %xv[%i] : view<[%dim]xf32> -> f32
+    %sq = scalar.mulf<contract> %v, %v : f32
+    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
+    scf.yield %na : f32
+  }
+  %tot = kernel.workgroup.reduce<addf> %ss : f32
+  %dim_i = index.cast %dim : index to i32
+  %dim_f = scalar.sitofp %dim_i : i32 to f32
+  %mean = scalar.divf %tot, %dim_f : f32
+  %ve = scalar.addf %mean, %eps : f32
+  %rms = scalar.sqrtf %ve : f32
+  %inv = scalar.divf %one, %rms : f32
+  scf.for %j = [%tid to %dim step %wg] {
+    %v2 = view.load %xv[%j] : view<[%dim]xf32> -> f32
+    %g = view.load %wv[%j] : view<[%dim]xf32> -> f32
+    %vn = scalar.mulf %v2, %inv : f32
+    %y = scalar.mulf %vn, %g : f32
+    view.store %y, %xv[%j] : f32, view<[%dim]xf32>
+  }
+  func.return
+}
+
+kernel.def @dt_rmsnorm_qk_inplace_f32() {
+  %u = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %wg = config.get @ae.wg : index
+  kernel.launch.config workgroups(%c2, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%q: buffer, %k: buffer, %wq: buffer, %wk: buffer, %params: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %dim = config.get @ae.dim : index
+  %wg = config.get @ae.wg : index
+  %bx = kernel.workgroup.id<x> : index
+  %tid = kernel.workitem.id<x> : index
+  %q_na, %k_na, %wq_na, %wk_na, %p_na = buffer.assume.noalias %q, %k, %wq, %wk, %params : buffer, buffer, buffer, buffer, buffer
+  %pv = buffer.view %p_na[%base] : buffer -> view<4xf32>
+  %eps = view.load %pv[%c0] : view<4xf32> -> f32
+  %is_q = index.cmp eq, %bx, %c0 : index
+  scf.if %is_q {
+    %qv = buffer.view %q_na[%base] : buffer -> view<[%dim]xf32>
+    %wqv = buffer.view %wq_na[%base] : buffer -> view<[%dim]xf32>
+    func.call @ae_rmsnorm_inplace_1(%qv, %wqv, %eps, %dim, %wg, %tid) : (view<[%dim]xf32>, view<[%dim]xf32>, f32, index, index, index) -> ()
+  } else {
+    %kv = buffer.view %k_na[%base] : buffer -> view<[%dim]xf32>
+    %wkv = buffer.view %wk_na[%base] : buffer -> view<[%dim]xf32>
+    func.call @ae_rmsnorm_inplace_1(%kv, %wkv, %eps, %dim, %wg, %tid) : (view<[%dim]xf32>, view<[%dim]xf32>, f32, index, index, index) -> ()
+  }
+  kernel.return
+}

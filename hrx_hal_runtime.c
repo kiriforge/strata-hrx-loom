@@ -184,6 +184,8 @@ struct hrx_hal_kernel_t {
   uint32_t default_gx;
   uint32_t default_gy;
   uint32_t default_gz;
+  uint8_t pad_gx_safe;  // 0=unsafe, 1=guarded in .loom [G], 2=extended (companion guard patch)
+  uint32_t default_wg;  // verified workgroup_size.x from .loom source (0 if unknown)
 };
 
 struct hrx_hal_buffer_t {
@@ -579,6 +581,164 @@ static unsigned inst_prefetch_limit(const hrx_hal_runtime_t* rt) {
   return v < 0 ? 0 : (v > 255 ? 255 : (unsigned)v);
 }
 
+// Exact allowlist for gfx1201 grid-size dispatch stall workaround (ROCm#6689 / TheRock#8634).
+// tier=1: verified row/wrow < rows boundary guard in current .loom files (conservative mode).
+// tier=2: companion guard patch targets in moe_experts_dp4a.loom, moe_experts_q8_gfx12.loom,
+//         and qwen4_layer_ops_fast.loom (extended mode).
+static uint8_t hrx_hal_classify_pad_gx_safe(const char* kernel_symbol, uint32_t* out_wg) {
+  if (out_wg) *out_wg = 0;
+  if (!kernel_symbol || kernel_symbol[0] == '\0') return 0;
+  const char* s = (kernel_symbol[0] == '@') ? (kernel_symbol + 1) : kernel_symbol;
+  if (s[0] == '\0') return 0;
+
+  // Hard exclusions: orig_gx-dependent reductions, last-CTA counters, or unguarded kernels.
+  if (strstr(s, "argmax") != NULL ||
+      strstr(s, "_res_prenorm_q8_1") != NULL ||
+      strstr(s, "_mwg") != NULL ||
+      strcmp(s, "quantize_f32_to_q8_1") == 0 ||
+      strcmp(s, "quantize_f32_to_q8_1_t4") == 0 ||
+      strcmp(s, "gemv_iq3_s_dp4a_pipe2") == 0) {
+    return 0;
+  }
+
+  typedef struct {
+    const char* name;
+    uint8_t tier;
+    uint16_t wg;
+  } hrx_pad_entry_t;
+
+  static const hrx_pad_entry_t kPadAllow[] = {
+      // dense_gemvs_{dp4a,t4}.loom & dense_decode_gemv.loom (guarded, wg=256)
+      {"gemv_q8_0_dp4a", 1, 256},
+      {"gemv_q8_0_f32_direct", 1, 256},
+      {"gemv_q8_0_dp4a_t4", 1, 256},
+      {"gemv_q6_k_dp4a", 1, 256},
+      {"gemv_q6_k_dp4a_t4", 1, 256},
+      {"gemv_q4_k_dp4a", 1, 256},
+      {"gemv_q4_k_dp4a_t4", 1, 256},
+      {"gemv_q4_k_dp4a_pipe", 1, 256},
+      {"gemv_q4_k_dp4a_2row", 1, 256},
+      {"gemv_q5_k_dp4a", 1, 256},
+      {"gemv_q5_k_dp4a_t4", 1, 256},
+      {"gemv_f32_vec4", 1, 256},
+      {"gemv_f32_vec4_t4", 1, 256},
+      {"gemv_bf16_vec4", 1, 256},
+      {"gemv_bf16_vec4_t4", 1, 256},
+      {"gemv_f16_vec4", 1, 256},
+      {"gemv_f16_vec4_t4", 1, 256},
+      // dense_moe_fast_gfx12.loom 2-row GEMVs (@dm.wg=256 in host config)
+      {"gemv_q4_k_dp4a_2row_gfx12", 1, 256},
+      {"gemv_q5_k_dp4a_2row_gfx12", 1, 256},
+      {"gemv_q6_k_dp4a_2row_gfx12", 1, 256},
+      {"gemv_q8_0_dp4a_2row_gfx12", 1, 256},
+      {"gemv_q5_0_dp4a_2row_gfx12", 1, 256},
+      {"gemv_iq4_xs_dp4a_2row_gfx12", 1, 256},
+      // dense_decode_gemv.loom & dense_iq2xxs_fast_gfx12.loom (guarded, wg=256)
+      {"gemv_iq3_s_dp4a_2row_pipe", 1, 256},
+      {"gemv_iq3_xxs_dp4a_2row_x2", 1, 256},
+      {"gemv_iq2_xxs_dp4a_2row_gfx12", 1, 256},
+      {"gemv_iq2_xxs_dp4a_4row_gfx12", 1, 256},
+      // dense_moe_fast_gfx12.loom & dense_moe_ops.loom (guarded, hardcoded wg=128)
+      // Note: *_res_prenorm_q8_1 excluded above because cta_ctr depends on orig_gx.
+      {"dm_moe_proj_f16", 1, 128},
+      {"dm_moe_proj_f32", 1, 128},
+      {"dm_moe_proj_iq2_s", 1, 128},
+      {"dm_moe_proj_iq2_xs", 1, 128},
+      {"dm_moe_proj_iq2_xxs", 1, 128},
+      {"dm_moe_proj_iq3_s", 1, 128},
+      {"dm_moe_proj_iq3_xxs", 1, 128},
+      {"dm_moe_proj_iq4_xs", 1, 128},
+      {"dm_moe_proj_mxfp4", 1, 128},
+      {"dm_moe_proj_q4_0", 1, 128},
+      {"dm_moe_proj_q4_k", 1, 128},
+      {"dm_moe_proj_q6_k", 1, 128},
+      {"dm_moe_proj_q8_0", 1, 128},
+      {"dm_moe_down_combine_f16", 1, 128},
+      {"dm_moe_down_combine_f32", 1, 128},
+      {"dm_moe_down_combine_iq2_s", 1, 128},
+      {"dm_moe_down_combine_iq2_xs", 1, 128},
+      {"dm_moe_down_combine_iq2_xxs", 1, 128},
+      {"dm_moe_down_combine_iq3_s", 1, 128},
+      {"dm_moe_down_combine_iq3_xxs", 1, 128},
+      {"dm_moe_down_combine_iq4_xs", 1, 128},
+      {"dm_moe_down_combine_mxfp4", 1, 128},
+      {"dm_moe_down_combine_mxfp4_bias", 1, 128},
+      {"dm_moe_down_combine_q4_0", 1, 128},
+      {"dm_moe_down_combine_q4_k", 1, 128},
+      {"dm_moe_down_combine_q6_k", 1, 128},
+      {"dm_moe_down_combine_q8_0", 1, 128},
+      // moe_experts_kquant.loom & mtp_q4k_moe.loom (guarded, wg=256; hyb_cnt atomic gated on bx==0)
+      {"fused_moe_gu_swiglu_iq4_xs_dp4a", 1, 256},
+      {"fused_moe_down_combine_addsh_iq4_xs_dp4a", 1, 256},
+      {"fused_moe_gu_swiglu_q4_k_dp4a", 1, 256},
+      {"fused_moe_gu_swiglu_q4_k_dp4a_v2", 1, 256},
+      {"fused_moe_down_combine_addsh_q4_k_dp4a", 1, 256},
+      {"fused_moe_gu_swiglu_q5_k_dp4a", 1, 256},
+      {"fused_moe_down_combine_addsh_q5_k_dp4a", 1, 256},
+      {"fused_moe_gu_swiglu_iq4_xs_dp4a_t4", 1, 256},
+      {"fused_moe_down_combine_addsh_iq4_xs_dp4a_t4", 1, 256},
+      {"fused_moe_gu_swiglu_q4_k_dp4a_t4", 1, 256},
+      {"fused_moe_down_combine_addsh_q4_k_dp4a_t4", 1, 256},
+      {"fused_moe_gu_swiglu_q5_k_dp4a_t4", 1, 256},
+      {"fused_moe_down_combine_addsh_q5_k_dp4a_t4", 1, 256},
+      {"fused_moe_gu_swiglu_iq4_xs_dp4a_hyb", 1, 256},
+      {"fused_moe_down_combine_addsh_iq4_xs_dp4a_hyb", 1, 256},
+      {"fused_moe_gu_swiglu_q4_k_dp4a_hyb", 1, 256},
+      {"fused_moe_down_combine_addsh_q4_k_dp4a_hyb", 1, 256},
+      {"fused_moe_gu_swiglu_q5_k_dp4a_hyb", 1, 256},
+      {"fused_moe_down_combine_addsh_q5_k_dp4a_hyb", 1, 256},
+      {"fused_moe_gu_swiglu_iq4_xs_dp4a_hyb_cnt", 1, 256},
+      {"fused_moe_gu_swiglu_q4_k_dp4a_hyb_cnt", 1, 256},
+      {"fused_moe_gu_swiglu_q5_k_dp4a_hyb_cnt", 1, 256},
+      {"fused_moe_gu_swiglu_iq4_xs_dp4a_t4_hyb_cnt", 1, 256},
+      {"fused_moe_down_combine_addsh_iq4_xs_dp4a_t4_hyb", 1, 256},
+      {"fused_moe_gu_swiglu_q4_k_dp4a_t4_hyb_cnt", 1, 256},
+      {"fused_moe_down_combine_addsh_q4_k_dp4a_t4_hyb", 1, 256},
+      {"fused_moe_gu_swiglu_q5_k_dp4a_t4_hyb_cnt", 1, 256},
+      {"fused_moe_down_combine_addsh_q5_k_dp4a_t4_hyb", 1, 256},
+      // fused_shared_down_* (guarded, wg=256; dense_gemvs.loom fused_shared_down_add_q8 excluded)
+      {"fused_shared_down_add_q8_dp4a", 1, 256},
+      {"fused_shared_down_q8_f32_out", 1, 256},
+      {"fused_shared_down_add_q8_f32_direct", 1, 256},
+      {"fused_shared_down_q8_f32_out_t4", 1, 256},
+      {"fused_shared_down_iq3_xxs_f32_out", 1, 256},
+      {"fused_shared_down_iq3_xxs_f32_out_t4", 1, 256},
+      {"fused_shared_down_q5_k_f32_out", 1, 256},
+      {"fused_shared_down_q4_k_f32_out", 1, 256},
+      {"fused_shared_down_q5_k_f32_out_t4", 1, 256},
+      {"fused_shared_down_q4_k_f32_out_t4", 1, 256},
+      // tier=2: moe_experts_dp4a.loom (@md.wg=256, companion guard patch)
+      {"fused_moe_gu_swiglu_iq3_s_dp4a", 2, 256},
+      {"fused_moe_gu_swiglu_iq2_s_dp4a", 2, 256},
+      {"fused_moe_gu_swiglu_iq2_xs_dp4a", 2, 256},
+      {"fused_moe_gu_swiglu_iq2_xxs_dp4a", 2, 256},
+      {"fused_moe_gu_swiglu_iq3_xxs_dp4a", 2, 256},
+      {"fused_moe_gu_swiglu_iq1_s_dp4a", 2, 256},
+      {"fused_moe_gu_swiglu_iq1_m_dp4a", 2, 256},
+      {"fused_moe_down_combine_addsh_iq3_s_dp4a", 2, 256},
+      {"fused_moe_down_combine_addsh_iq2_s_dp4a", 2, 256},
+      {"fused_moe_down_combine_addsh_iq2_xs_dp4a", 2, 256},
+      {"fused_moe_down_combine_addsh_iq2_xxs_dp4a", 2, 256},
+      {"fused_moe_down_combine_addsh_iq3_xxs_dp4a", 2, 256},
+      {"fused_moe_down_combine_addsh_iq1_s_dp4a", 2, 256},
+      {"fused_moe_down_combine_addsh_iq1_m_dp4a", 2, 256},
+      // tier=2: moe_experts_q8_gfx12.loom (hardcoded wg=1024, companion guard patch)
+      {"fused_moe_gu_swiglu_iq2_xs_dp4a_q8_1", 2, 1024},
+      {"fused_moe_gu_swiglu_iq2_s_dp4a_q8_1", 2, 1024},
+      // tier=2: qwen4_layer_ops_fast.loom (hardcoded wg=1024, companion guard patch)
+      {"fused_hc_up_mix_q8_1_f32", 2, 1024},
+      {"fused_hc_up_mix_q6k_q8_1_f32", 2, 1024},
+  };
+
+  for (size_t i = 0; i < sizeof(kPadAllow) / sizeof(kPadAllow[0]); ++i) {
+    if (strcmp(s, kPadAllow[i].name) == 0) {
+      if (out_wg) *out_wg = (uint32_t)kPadAllow[i].wg;
+      return kPadAllow[i].tier;
+    }
+  }
+  return 0;
+}
+
 int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
                        const char* config_text, const char* kernel_symbol,
                        hrx_hal_kernel_t** out_kernel, double* out_parse_ms,
@@ -636,11 +796,14 @@ int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
           double tc1 = now_us();
           hrx_hal_kernel_t* ck = (hrx_hal_kernel_t*)calloc(1, sizeof(hrx_hal_kernel_t));
           if (ck) {
+            uint32_t dwg = 0;
             ck->executable = cexec;
             ck->function = cfn;
             ck->default_gx = cgx;
             ck->default_gy = cgy;
             ck->default_gz = cgz;
+            ck->pad_gx_safe = hrx_hal_classify_pad_gx_safe(kernel_symbol, &dwg);
+            ck->default_wg = dwg;
             if (out_parse_ms) *out_parse_ms = 0.0;
             if (out_compile_ms) *out_compile_ms = 0.0;
             if (out_load_ms) *out_load_ms = (tc1 - tc0) / 1000.0;
@@ -970,12 +1133,15 @@ int hrx_hal_kernel_jit(hrx_hal_runtime_t* rt, const char* loom_path,
     write_err(err_buf, err_cap, "OOM allocating kernel");
     goto done;
   }
+  uint32_t dwg = 0;
   k->executable = exec;
   exec = NULL;
   k->function = fn;
   k->default_gx = gx;
   k->default_gy = gy;
   k->default_gz = gz;
+  k->pad_gx_safe = hrx_hal_classify_pad_gx_safe(kernel_symbol, &dwg);
+  k->default_wg = dwg;
   *out_kernel = k;
   rc = 0;
 
@@ -1927,6 +2093,18 @@ int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
   int bscope = 1;
   const char* env_bs = getenv("STRATA_HRX_BARRIER_SCOPE");
   if (env_bs && env_bs[0] != '\0') bscope = atoi(env_bs);
+  // STRATA_HRX_GRID_STALL_PAD: 0=off (default), 1=conservative [G] allowlist,
+  // 2=extended ([G] + companion guard patches). gfx12 only.
+  int stall_pad_mode = 0;
+  const char* env_sp = getenv("STRATA_HRX_GRID_STALL_PAD");
+  if (env_sp && env_sp[0] != '\0') {
+    stall_pad_mode = atoi(env_sp);
+    if (stall_pad_mode < 0) stall_pad_mode = 0;
+  }
+  const int stall_pad_gfx12 = (stall_pad_mode > 0) ? hrx_hal_runtime_is_gfx12(rt) : 0;
+  const char* env_sl = getenv("STRATA_HRX_GRID_STALL_LOG");
+  const int stall_pad_log = (env_sl && env_sl[0] != '\0' && atoi(env_sl) != 0) ? 1 : 0;
+  uint32_t stall_padded = 0;
   const iree_hal_memory_barrier_t system_mem_barrier = {
       IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE | IREE_HAL_ACCESS_SCOPE_MEMORY_WRITE,
       IREE_HAL_ACCESS_SCOPE_DISPATCH_READ | IREE_HAL_ACCESS_SCOPE_MEMORY_READ};
@@ -1979,6 +2157,12 @@ int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
     uint32_t gx = d->grid_x ? d->grid_x : d->kernel->default_gx;
     uint32_t gy = d->grid_y ? d->grid_y : d->kernel->default_gy;
     uint32_t gz = d->grid_z ? d->grid_z : d->kernel->default_gz;
+    // Note: Do NOT increment gx on the host after compilation; Loom proves bx < launch_config.gx
+    // and folds away `if (row < rows)` guards when rows % rpw == 0. Grid-stall padding must be
+    // applied inside `.loom` `kernel.launch.config` instead.
+    (void)stall_pad_gfx12;
+    (void)stall_pad_mode;
+    (void)stall_padded;
     st = iree_hal_command_buffer_dispatch(
         c->cmd, d->kernel->executable, d->kernel->function,
         iree_hal_make_static_dispatch_config(gx, gy, gz),
@@ -1993,6 +2177,10 @@ int hrx_hal_cmdbuf_create(hrx_hal_runtime_t* rt,
   }
   if (iree_status_is_ok(st)) {
     st = iree_hal_command_buffer_end(c->cmd);
+  }
+  if (stall_pad_log && stall_pad_mode > 0 && stall_pad_gfx12) {
+    fprintf(stderr, "[hrx_hal] grid_stall_pad mode=%d padded=%u/%zu\n",
+            stall_pad_mode, stall_padded, count);
   }
   double tr1 = now_us();
   if (out_record_us) *out_record_us = tr1 - tr0;

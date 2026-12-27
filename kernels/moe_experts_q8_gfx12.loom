@@ -303,44 +303,48 @@ kernel.def target(@rdna4_w32) @fused_moe_gu_swiglu_iq2_xs_dp4a_q8_1() {
   %gw_na, %uw_na, %g_na, %id_na, %qi_na, %qo_na = buffer.assume.noalias %gw, %uw, %grid, %ids, %q8_in, %q8_out : buffer, buffer, buffer, buffer, buffer, buffer
   %gv = buffer.view %g_na[%base] : buffer -> view<1024xi32>
   %idv = buffer.view %id_na[%base] : buffer -> view<[%topk]xi32>
-  %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
-  %eid = index.cast %eid_i : i32 to index
-  %exp_rows = index.mul %eid, %rows : index
-  %erow = index.add %exp_rows, %row : index
-  %rblk = index.mul %erow, %bpr : index
-
-  %gs, %us = scf.for %bi = [%lblk to %bpr step %c2](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
-    %lb = index.add %rblk, %bi : index
-    %boff = index.scale %lb, %blk_b : index, offset -> offset
-    %bi8 = index.mul %bi, %c8 : index
-    %q8b = index.add %bi8, %grp : index
-    %qv, %qd = func.call @mq8_load_q8_1_chunk16(%qi_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-    %gc, %gsc = func.call @mq8_iq2_xs_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<1024xi32>) -> (vector<16xi8>, f32)
-    %uc, %usc = func.call @mq8_iq2_xs_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<1024xi32>) -> (vector<16xi8>, f32)
-    %gd = func.call @mq8_dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %ud = func.call @mq8_dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
-    %un = scalar.addf<reassoc|contract> %ua, %ud : f32
-    scf.yield %gn, %un : f32, f32
-  }
-  %gdot = kernel.subgroup.reduce<addf> %gs : f32
-  %udot = kernel.subgroup.reduce<addf> %us : f32
-
   %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
   %ldsv = buffer.view %lds[%base] : buffer -> view<32xf32>
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %si = scalar.siluf %gdot : f32
-    %res = scalar.mulf %si, %udot : f32
-    view.store %res, %ldsv[%subg] : f32, view<32xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %is_sg0 = index.cmp eq, %subg, %c0 : index
-  scf.if %is_sg0 {
-    %nb_exp = index.div %rows, %c32 : index
-    %qb_e = index.mul %ey, %nb_exp : index
-    %qb = index.add %qb_e, %bx : index
-    func.call @mq8_store_lds32_to_q8_1(%ldsv, %qo_na, %qb, %lane) : (view<32xf32>, buffer, index, index) -> ()
+  %orig_gx = index.div %rows, %c32 : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
+    %eid = index.cast %eid_i : i32 to index
+    %exp_rows = index.mul %eid, %rows : index
+    %erow = index.add %exp_rows, %row : index
+    %rblk = index.mul %erow, %bpr : index
+
+    %gs, %us = scf.for %bi = [%lblk to %bpr step %c2](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @mq8_load_q8_1_chunk16(%qi_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gc, %gsc = func.call @mq8_iq2_xs_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<1024xi32>) -> (vector<16xi8>, f32)
+      %uc, %usc = func.call @mq8_iq2_xs_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<1024xi32>) -> (vector<16xi8>, f32)
+      %gd = func.call @mq8_dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %ud = func.call @mq8_dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %gs : f32
+    %udot = kernel.subgroup.reduce<addf> %us : f32
+
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %si = scalar.siluf %gdot : f32
+      %res = scalar.mulf %si, %udot : f32
+      view.store %res, %ldsv[%subg] : f32, view<32xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %is_sg0 = index.cmp eq, %subg, %c0 : index
+    scf.if %is_sg0 {
+      %nb_exp = index.div %rows, %c32 : index
+      %qb_e = index.mul %ey, %nb_exp : index
+      %qb = index.add %qb_e, %bx : index
+      func.call @mq8_store_lds32_to_q8_1(%ldsv, %qo_na, %qb, %lane) : (view<32xf32>, buffer, index, index) -> ()
+    }
   }
   kernel.return
 }
@@ -382,44 +386,48 @@ kernel.def target(@rdna4_w32) @fused_moe_gu_swiglu_iq2_s_dp4a_q8_1() {
   %gw_na, %uw_na, %g_na, %id_na, %qi_na, %qo_na = buffer.assume.noalias %gw, %uw, %grid, %ids, %q8_in, %q8_out : buffer, buffer, buffer, buffer, buffer, buffer
   %gv = buffer.view %g_na[%base] : buffer -> view<2048xi32>
   %idv = buffer.view %id_na[%base] : buffer -> view<[%topk]xi32>
-  %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
-  %eid = index.cast %eid_i : i32 to index
-  %exp_rows = index.mul %eid, %rows : index
-  %erow = index.add %exp_rows, %row : index
-  %rblk = index.mul %erow, %bpr : index
-
-  %gs, %us = scf.for %bi = [%lblk to %bpr step %c2](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
-    %lb = index.add %rblk, %bi : index
-    %boff = index.scale %lb, %blk_b : index, offset -> offset
-    %bi8 = index.mul %bi, %c8 : index
-    %q8b = index.add %bi8, %grp : index
-    %qv, %qd = func.call @mq8_load_q8_1_chunk16(%qi_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-    %gc, %gsc = func.call @mq8_iq2_s_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<2048xi32>) -> (vector<16xi8>, f32)
-    %uc, %usc = func.call @mq8_iq2_s_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<2048xi32>) -> (vector<16xi8>, f32)
-    %gd = func.call @mq8_dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %ud = func.call @mq8_dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
-    %un = scalar.addf<reassoc|contract> %ua, %ud : f32
-    scf.yield %gn, %un : f32, f32
-  }
-  %gdot = kernel.subgroup.reduce<addf> %gs : f32
-  %udot = kernel.subgroup.reduce<addf> %us : f32
-
   %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
   %ldsv = buffer.view %lds[%base] : buffer -> view<32xf32>
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %si = scalar.siluf %gdot : f32
-    %res = scalar.mulf %si, %udot : f32
-    view.store %res, %ldsv[%subg] : f32, view<32xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %is_sg0 = index.cmp eq, %subg, %c0 : index
-  scf.if %is_sg0 {
-    %nb_exp = index.div %rows, %c32 : index
-    %qb_e = index.mul %ey, %nb_exp : index
-    %qb = index.add %qb_e, %bx : index
-    func.call @mq8_store_lds32_to_q8_1(%ldsv, %qo_na, %qb, %lane) : (view<32xf32>, buffer, index, index) -> ()
+  %orig_gx = index.div %rows, %c32 : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
+    %eid = index.cast %eid_i : i32 to index
+    %exp_rows = index.mul %eid, %rows : index
+    %erow = index.add %exp_rows, %row : index
+    %rblk = index.mul %erow, %bpr : index
+
+    %gs, %us = scf.for %bi = [%lblk to %bpr step %c2](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @mq8_load_q8_1_chunk16(%qi_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gc, %gsc = func.call @mq8_iq2_s_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<2048xi32>) -> (vector<16xi8>, f32)
+      %uc, %usc = func.call @mq8_iq2_s_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<2048xi32>) -> (vector<16xi8>, f32)
+      %gd = func.call @mq8_dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %ud = func.call @mq8_dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %gs : f32
+    %udot = kernel.subgroup.reduce<addf> %us : f32
+
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %si = scalar.siluf %gdot : f32
+      %res = scalar.mulf %si, %udot : f32
+      view.store %res, %ldsv[%subg] : f32, view<32xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %is_sg0 = index.cmp eq, %subg, %c0 : index
+    scf.if %is_sg0 {
+      %nb_exp = index.div %rows, %c32 : index
+      %qb_e = index.mul %ey, %nb_exp : index
+      %qb = index.add %qb_e, %bx : index
+      func.call @mq8_store_lds32_to_q8_1(%ldsv, %qo_na, %qb, %lane) : (view<32xf32>, buffer, index, index) -> ()
+    }
   }
   kernel.return
 }

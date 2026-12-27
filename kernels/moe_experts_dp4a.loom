@@ -179,34 +179,38 @@ kernel.def @fused_moe_gu_swiglu_iq3_s_dp4a() {
   %gv = buffer.view %g_na[%base] : buffer -> view<512xi32>
   %idv = buffer.view %id_na[%base] : buffer -> view<[%topk]xi32>
   %ov = buffer.view %o_na[%base] : buffer -> view<[%out_len]xf32>
-  %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
-  %eid = index.cast %eid_i : i32 to index
-  %exp_rows = index.mul %eid, %rows : index
-  %erow = index.add %exp_rows, %row : index
-  %rblk = index.mul %erow, %bpr : index
-  %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
-    %lb = index.add %rblk, %bi : index
-    %boff = index.scale %lb, %blk_b : index, offset -> offset
-    %bi8 = index.mul %bi, %c8 : index
-    %q8b = index.add %bi8, %grp : index
-    %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-    %gc, %gsc = func.call @iq3_s_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
-    %uc, %usc = func.call @iq3_s_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
-    %gd = func.call @dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %ud = func.call @dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
-    %un = scalar.addf<reassoc|contract> %ua, %ud : f32
-    scf.yield %gn, %un : f32, f32
-  }
-  %gdot = kernel.subgroup.reduce<addf> %gs : f32
-  %udot = kernel.subgroup.reduce<addf> %us : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %si = scalar.siluf %gdot : f32
-    %res = scalar.mulf %si, %udot : f32
-    %oy = index.mul %ey, %rows : index
-    %oi = index.add %oy, %row : index
-    view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
+    %eid = index.cast %eid_i : i32 to index
+    %exp_rows = index.mul %eid, %rows : index
+    %erow = index.add %exp_rows, %row : index
+    %rblk = index.mul %erow, %bpr : index
+    %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gc, %gsc = func.call @iq3_s_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
+      %uc, %usc = func.call @iq3_s_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
+      %gd = func.call @dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %ud = func.call @dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %gs : f32
+    %udot = kernel.subgroup.reduce<addf> %us : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %si = scalar.siluf %gdot : f32
+      %res = scalar.mulf %si, %udot : f32
+      %oy = index.mul %ey, %rows : index
+      %oi = index.add %oy, %row : index
+      view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+    }
   }
   kernel.return
 }
@@ -439,34 +443,38 @@ kernel.def @fused_moe_gu_swiglu_iq2_s_dp4a() {
   %gv = buffer.view %g_na[%base] : buffer -> view<2048xi32>
   %idv = buffer.view %id_na[%base] : buffer -> view<[%topk]xi32>
   %ov = buffer.view %o_na[%base] : buffer -> view<[%out_len]xf32>
-  %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
-  %eid = index.cast %eid_i : i32 to index
-  %exp_rows = index.mul %eid, %rows : index
-  %erow = index.add %exp_rows, %row : index
-  %rblk = index.mul %erow, %bpr : index
-  %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
-    %lb = index.add %rblk, %bi : index
-    %boff = index.scale %lb, %blk_b : index, offset -> offset
-    %bi8 = index.mul %bi, %c8 : index
-    %q8b = index.add %bi8, %grp : index
-    %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-    %gc, %gsc = func.call @iq2_s_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<2048xi32>) -> (vector<16xi8>, f32)
-    %uc, %usc = func.call @iq2_s_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<2048xi32>) -> (vector<16xi8>, f32)
-    %gd = func.call @dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %ud = func.call @dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
-    %un = scalar.addf<reassoc|contract> %ua, %ud : f32
-    scf.yield %gn, %un : f32, f32
-  }
-  %gdot = kernel.subgroup.reduce<addf> %gs : f32
-  %udot = kernel.subgroup.reduce<addf> %us : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %si = scalar.siluf %gdot : f32
-    %res = scalar.mulf %si, %udot : f32
-    %oy = index.mul %ey, %rows : index
-    %oi = index.add %oy, %row : index
-    view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
+    %eid = index.cast %eid_i : i32 to index
+    %exp_rows = index.mul %eid, %rows : index
+    %erow = index.add %exp_rows, %row : index
+    %rblk = index.mul %erow, %bpr : index
+    %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gc, %gsc = func.call @iq2_s_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<2048xi32>) -> (vector<16xi8>, f32)
+      %uc, %usc = func.call @iq2_s_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<2048xi32>) -> (vector<16xi8>, f32)
+      %gd = func.call @dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %ud = func.call @dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %gs : f32
+    %udot = kernel.subgroup.reduce<addf> %us : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %si = scalar.siluf %gdot : f32
+      %res = scalar.mulf %si, %udot : f32
+      %oy = index.mul %ey, %rows : index
+      %oi = index.add %oy, %row : index
+      view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+    }
   }
   kernel.return
 }
@@ -678,34 +686,38 @@ kernel.def @fused_moe_gu_swiglu_iq2_xs_dp4a() {
   %gv = buffer.view %g_na[%base] : buffer -> view<1024xi32>
   %idv = buffer.view %id_na[%base] : buffer -> view<[%topk]xi32>
   %ov = buffer.view %o_na[%base] : buffer -> view<[%out_len]xf32>
-  %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
-  %eid = index.cast %eid_i : i32 to index
-  %exp_rows = index.mul %eid, %rows : index
-  %erow = index.add %exp_rows, %row : index
-  %rblk = index.mul %erow, %bpr : index
-  %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
-    %lb = index.add %rblk, %bi : index
-    %boff = index.scale %lb, %blk_b : index, offset -> offset
-    %bi8 = index.mul %bi, %c8 : index
-    %q8b = index.add %bi8, %grp : index
-    %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-    %gc, %gsc = func.call @iq2_xs_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<1024xi32>) -> (vector<16xi8>, f32)
-    %uc, %usc = func.call @iq2_xs_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<1024xi32>) -> (vector<16xi8>, f32)
-    %gd = func.call @dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %ud = func.call @dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
-    %un = scalar.addf<reassoc|contract> %ua, %ud : f32
-    scf.yield %gn, %un : f32, f32
-  }
-  %gdot = kernel.subgroup.reduce<addf> %gs : f32
-  %udot = kernel.subgroup.reduce<addf> %us : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %si = scalar.siluf %gdot : f32
-    %res = scalar.mulf %si, %udot : f32
-    %oy = index.mul %ey, %rows : index
-    %oi = index.add %oy, %row : index
-    view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
+    %eid = index.cast %eid_i : i32 to index
+    %exp_rows = index.mul %eid, %rows : index
+    %erow = index.add %exp_rows, %row : index
+    %rblk = index.mul %erow, %bpr : index
+    %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gc, %gsc = func.call @iq2_xs_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<1024xi32>) -> (vector<16xi8>, f32)
+      %uc, %usc = func.call @iq2_xs_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<1024xi32>) -> (vector<16xi8>, f32)
+      %gd = func.call @dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %ud = func.call @dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %gs : f32
+    %udot = kernel.subgroup.reduce<addf> %us : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %si = scalar.siluf %gdot : f32
+      %res = scalar.mulf %si, %udot : f32
+      %oy = index.mul %ey, %rows : index
+      %oi = index.add %oy, %row : index
+      view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+    }
   }
   kernel.return
 }
@@ -920,34 +932,38 @@ kernel.def @fused_moe_gu_swiglu_iq2_xxs_dp4a() {
   %gv = buffer.view %g_na[%base] : buffer -> view<512xi32>
   %idv = buffer.view %id_na[%base] : buffer -> view<[%topk]xi32>
   %ov = buffer.view %o_na[%base] : buffer -> view<[%out_len]xf32>
-  %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
-  %eid = index.cast %eid_i : i32 to index
-  %exp_rows = index.mul %eid, %rows : index
-  %erow = index.add %exp_rows, %row : index
-  %rblk = index.mul %erow, %bpr : index
-  %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
-    %lb = index.add %rblk, %bi : index
-    %boff = index.scale %lb, %blk_b : index, offset -> offset
-    %bi8 = index.mul %bi, %c8 : index
-    %q8b = index.add %bi8, %grp : index
-    %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-    %gc, %gsc = func.call @iq2_xxs_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
-    %uc, %usc = func.call @iq2_xxs_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
-    %gd = func.call @dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %ud = func.call @dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
-    %un = scalar.addf<reassoc|contract> %ua, %ud : f32
-    scf.yield %gn, %un : f32, f32
-  }
-  %gdot = kernel.subgroup.reduce<addf> %gs : f32
-  %udot = kernel.subgroup.reduce<addf> %us : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %si = scalar.siluf %gdot : f32
-    %res = scalar.mulf %si, %udot : f32
-    %oy = index.mul %ey, %rows : index
-    %oi = index.add %oy, %row : index
-    view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
+    %eid = index.cast %eid_i : i32 to index
+    %exp_rows = index.mul %eid, %rows : index
+    %erow = index.add %exp_rows, %row : index
+    %rblk = index.mul %erow, %bpr : index
+    %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gc, %gsc = func.call @iq2_xxs_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
+      %uc, %usc = func.call @iq2_xxs_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
+      %gd = func.call @dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %ud = func.call @dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %gs : f32
+    %udot = kernel.subgroup.reduce<addf> %us : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %si = scalar.siluf %gdot : f32
+      %res = scalar.mulf %si, %udot : f32
+      %oy = index.mul %ey, %rows : index
+      %oi = index.add %oy, %row : index
+      view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+    }
   }
   kernel.return
 }
@@ -1165,34 +1181,38 @@ kernel.def @fused_moe_gu_swiglu_iq3_xxs_dp4a() {
   %gv = buffer.view %g_na[%base] : buffer -> view<256xi32>
   %idv = buffer.view %id_na[%base] : buffer -> view<[%topk]xi32>
   %ov = buffer.view %o_na[%base] : buffer -> view<[%out_len]xf32>
-  %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
-  %eid = index.cast %eid_i : i32 to index
-  %exp_rows = index.mul %eid, %rows : index
-  %erow = index.add %exp_rows, %row : index
-  %rblk = index.mul %erow, %bpr : index
-  %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
-    %lb = index.add %rblk, %bi : index
-    %boff = index.scale %lb, %blk_b : index, offset -> offset
-    %bi8 = index.mul %bi, %c8 : index
-    %q8b = index.add %bi8, %grp : index
-    %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-    %gc, %gsc = func.call @iq3_xxs_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<256xi32>) -> (vector<16xi8>, f32)
-    %uc, %usc = func.call @iq3_xxs_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<256xi32>) -> (vector<16xi8>, f32)
-    %gd = func.call @dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %ud = func.call @dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-    %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
-    %un = scalar.addf<reassoc|contract> %ua, %ud : f32
-    scf.yield %gn, %un : f32, f32
-  }
-  %gdot = kernel.subgroup.reduce<addf> %gs : f32
-  %udot = kernel.subgroup.reduce<addf> %us : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %si = scalar.siluf %gdot : f32
-    %res = scalar.mulf %si, %udot : f32
-    %oy = index.mul %ey, %rows : index
-    %oi = index.add %oy, %row : index
-    view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
+    %eid = index.cast %eid_i : i32 to index
+    %exp_rows = index.mul %eid, %rows : index
+    %erow = index.add %exp_rows, %row : index
+    %rblk = index.mul %erow, %bpr : index
+    %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gc, %gsc = func.call @iq3_xxs_chunk16(%gw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<256xi32>) -> (vector<16xi8>, f32)
+      %uc, %usc = func.call @iq3_xxs_chunk16(%uw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<256xi32>) -> (vector<16xi8>, f32)
+      %gd = func.call @dot4i_s8_scaled(%gc, %qv, %gsc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %ud = func.call @dot4i_s8_scaled(%uc, %qv, %usc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %gs : f32
+    %udot = kernel.subgroup.reduce<addf> %us : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %si = scalar.siluf %gdot : f32
+      %res = scalar.mulf %si, %udot : f32
+      %oy = index.mul %ey, %rows : index
+      %oi = index.add %oy, %row : index
+      view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+    }
   }
   kernel.return
 }
@@ -1421,32 +1441,36 @@ kernel.def @fused_moe_gu_swiglu_iq1_s_dp4a() {
   %gv = buffer.view %g_na[%base] : buffer -> view<4096xi32>
   %idv = buffer.view %id_na[%base] : buffer -> view<[%topk]xi32>
   %ov = buffer.view %o_na[%base] : buffer -> view<[%out_len]xf32>
-  %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
-  %eid = index.cast %eid_i : i32 to index
-  %exp_rows = index.mul %eid, %rows : index
-  %erow = index.add %exp_rows, %row : index
-  %rblk = index.mul %erow, %bpr : index
-  %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
-    %lb = index.add %rblk, %bi : index
-    %boff = index.scale %lb, %blk_b : index, offset -> offset
-    %bi8 = index.mul %bi, %c8 : index
-    %q8b = index.add %bi8, %grp : index
-    %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-    %gd = func.call @iq1_s_chunk16_dot(%gw_na, %boff, %grp, %half, %gv, %qv, %qd) : (buffer, offset, index, index, view<4096xi32>, vector<16xi8>, f32) -> (f32)
-    %ud = func.call @iq1_s_chunk16_dot(%uw_na, %boff, %grp, %half, %gv, %qv, %qd) : (buffer, offset, index, index, view<4096xi32>, vector<16xi8>, f32) -> (f32)
-    %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
-    %un = scalar.addf<reassoc|contract> %ua, %ud : f32
-    scf.yield %gn, %un : f32, f32
-  }
-  %gdot = kernel.subgroup.reduce<addf> %gs : f32
-  %udot = kernel.subgroup.reduce<addf> %us : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %si = scalar.siluf %gdot : f32
-    %res = scalar.mulf %si, %udot : f32
-    %oy = index.mul %ey, %rows : index
-    %oi = index.add %oy, %row : index
-    view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
+    %eid = index.cast %eid_i : i32 to index
+    %exp_rows = index.mul %eid, %rows : index
+    %erow = index.add %exp_rows, %row : index
+    %rblk = index.mul %erow, %bpr : index
+    %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gd = func.call @iq1_s_chunk16_dot(%gw_na, %boff, %grp, %half, %gv, %qv, %qd) : (buffer, offset, index, index, view<4096xi32>, vector<16xi8>, f32) -> (f32)
+      %ud = func.call @iq1_s_chunk16_dot(%uw_na, %boff, %grp, %half, %gv, %qv, %qd) : (buffer, offset, index, index, view<4096xi32>, vector<16xi8>, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %gs : f32
+    %udot = kernel.subgroup.reduce<addf> %us : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %si = scalar.siluf %gdot : f32
+      %res = scalar.mulf %si, %udot : f32
+      %oy = index.mul %ey, %rows : index
+      %oi = index.add %oy, %row : index
+      view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+    }
   }
   kernel.return
 }
@@ -1588,29 +1612,11 @@ kernel.def @fused_moe_down_combine_addsh_iq3_s_dp4a() {
   %ov = buffer.view %o_na[%base] : buffer -> view<[%rows]xf32>
   %c32_sg = index.constant 32 : index
   %is_w32 = index.cmp eq, %sg, %c32_sg : index
-  %sum = scf.if %is_w32 -> (f32) {
-    %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
-      %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
-      %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
-      %eid = index.cast %eid_i : i32 to index
-      %exp_rows = index.mul %eid, %rows : index
-      %erow = index.add %exp_rows, %row : index
-      %rblk = index.mul %erow, %bpr : index
-      %lb = index.add %rblk, %bi : index
-      %boff = index.scale %lb, %blk_b : index, offset -> offset
-      %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
-      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-      %codes, %sc = func.call @iq3_s_chunk16(%dw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
-      %dt = func.call @dot4i_s8_scaled(%codes, %qv, %sc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-      %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
-      %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
-      scf.yield %en : f32
-    }
-    scf.yield %s_w32 : f32
-  } else {
-    %bi_ok = index.cmp ult, %bi, %bpr : index
-    %s_w64 = scf.if %bi_ok -> (f32) {
-      %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %sum = scf.if %is_w32 -> (f32) {
+      %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
         %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
         %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
         %eid = index.cast %eid_i : i32 to index
@@ -1627,18 +1633,40 @@ kernel.def @fused_moe_down_combine_addsh_iq3_s_dp4a() {
         %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
         scf.yield %en : f32
       }
-      scf.yield %s_v : f32
+      scf.yield %s_w32 : f32
     } else {
-      scf.yield %zero : f32
+      %bi_ok = index.cmp ult, %bi, %bpr : index
+      %s_w64 = scf.if %bi_ok -> (f32) {
+        %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+          %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
+          %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
+          %eid = index.cast %eid_i : i32 to index
+          %exp_rows = index.mul %eid, %rows : index
+          %erow = index.add %exp_rows, %row : index
+          %rblk = index.mul %erow, %bpr : index
+          %lb = index.add %rblk, %bi : index
+          %boff = index.scale %lb, %blk_b : index, offset -> offset
+          %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
+          %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+          %codes, %sc = func.call @iq3_s_chunk16(%dw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
+          %dt = func.call @dot4i_s8_scaled(%codes, %qv, %sc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+          %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
+          %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
+          scf.yield %en : f32
+        }
+        scf.yield %s_v : f32
+      } else {
+        scf.yield %zero : f32
+      }
+      scf.yield %s_w64 : f32
     }
-    scf.yield %s_w64 : f32
-  }
-  %dot = kernel.subgroup.reduce<addf> %sum : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
-    %tot_sh = scalar.addf %dot, %shv_r : f32
-    view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    %dot = kernel.subgroup.reduce<addf> %sum : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
+      %tot_sh = scalar.addf %dot, %shv_r : f32
+      view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    }
   }
   kernel.return
 }
@@ -1688,29 +1716,11 @@ kernel.def @fused_moe_down_combine_addsh_iq2_s_dp4a() {
   %ov = buffer.view %o_na[%base] : buffer -> view<[%rows]xf32>
   %c32_sg = index.constant 32 : index
   %is_w32 = index.cmp eq, %sg, %c32_sg : index
-  %sum = scf.if %is_w32 -> (f32) {
-    %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
-      %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
-      %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
-      %eid = index.cast %eid_i : i32 to index
-      %exp_rows = index.mul %eid, %rows : index
-      %erow = index.add %exp_rows, %row : index
-      %rblk = index.mul %erow, %bpr : index
-      %lb = index.add %rblk, %bi : index
-      %boff = index.scale %lb, %blk_b : index, offset -> offset
-      %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
-      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-      %codes, %sc = func.call @iq2_s_chunk16(%dw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<2048xi32>) -> (vector<16xi8>, f32)
-      %dt = func.call @dot4i_s8_scaled(%codes, %qv, %sc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-      %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
-      %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
-      scf.yield %en : f32
-    }
-    scf.yield %s_w32 : f32
-  } else {
-    %bi_ok = index.cmp ult, %bi, %bpr : index
-    %s_w64 = scf.if %bi_ok -> (f32) {
-      %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %sum = scf.if %is_w32 -> (f32) {
+      %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
         %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
         %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
         %eid = index.cast %eid_i : i32 to index
@@ -1727,18 +1737,40 @@ kernel.def @fused_moe_down_combine_addsh_iq2_s_dp4a() {
         %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
         scf.yield %en : f32
       }
-      scf.yield %s_v : f32
+      scf.yield %s_w32 : f32
     } else {
-      scf.yield %zero : f32
+      %bi_ok = index.cmp ult, %bi, %bpr : index
+      %s_w64 = scf.if %bi_ok -> (f32) {
+        %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+          %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
+          %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
+          %eid = index.cast %eid_i : i32 to index
+          %exp_rows = index.mul %eid, %rows : index
+          %erow = index.add %exp_rows, %row : index
+          %rblk = index.mul %erow, %bpr : index
+          %lb = index.add %rblk, %bi : index
+          %boff = index.scale %lb, %blk_b : index, offset -> offset
+          %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
+          %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+          %codes, %sc = func.call @iq2_s_chunk16(%dw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<2048xi32>) -> (vector<16xi8>, f32)
+          %dt = func.call @dot4i_s8_scaled(%codes, %qv, %sc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+          %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
+          %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
+          scf.yield %en : f32
+        }
+        scf.yield %s_v : f32
+      } else {
+        scf.yield %zero : f32
+      }
+      scf.yield %s_w64 : f32
     }
-    scf.yield %s_w64 : f32
-  }
-  %dot = kernel.subgroup.reduce<addf> %sum : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
-    %tot_sh = scalar.addf %dot, %shv_r : f32
-    view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    %dot = kernel.subgroup.reduce<addf> %sum : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
+      %tot_sh = scalar.addf %dot, %shv_r : f32
+      view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    }
   }
   kernel.return
 }
@@ -1788,29 +1820,11 @@ kernel.def @fused_moe_down_combine_addsh_iq2_xs_dp4a() {
   %ov = buffer.view %o_na[%base] : buffer -> view<[%rows]xf32>
   %c32_sg = index.constant 32 : index
   %is_w32 = index.cmp eq, %sg, %c32_sg : index
-  %sum = scf.if %is_w32 -> (f32) {
-    %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
-      %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
-      %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
-      %eid = index.cast %eid_i : i32 to index
-      %exp_rows = index.mul %eid, %rows : index
-      %erow = index.add %exp_rows, %row : index
-      %rblk = index.mul %erow, %bpr : index
-      %lb = index.add %rblk, %bi : index
-      %boff = index.scale %lb, %blk_b : index, offset -> offset
-      %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
-      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-      %codes, %sc = func.call @iq2_xs_chunk16(%dw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<1024xi32>) -> (vector<16xi8>, f32)
-      %dt = func.call @dot4i_s8_scaled(%codes, %qv, %sc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-      %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
-      %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
-      scf.yield %en : f32
-    }
-    scf.yield %s_w32 : f32
-  } else {
-    %bi_ok = index.cmp ult, %bi, %bpr : index
-    %s_w64 = scf.if %bi_ok -> (f32) {
-      %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %sum = scf.if %is_w32 -> (f32) {
+      %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
         %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
         %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
         %eid = index.cast %eid_i : i32 to index
@@ -1827,18 +1841,40 @@ kernel.def @fused_moe_down_combine_addsh_iq2_xs_dp4a() {
         %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
         scf.yield %en : f32
       }
-      scf.yield %s_v : f32
+      scf.yield %s_w32 : f32
     } else {
-      scf.yield %zero : f32
+      %bi_ok = index.cmp ult, %bi, %bpr : index
+      %s_w64 = scf.if %bi_ok -> (f32) {
+        %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+          %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
+          %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
+          %eid = index.cast %eid_i : i32 to index
+          %exp_rows = index.mul %eid, %rows : index
+          %erow = index.add %exp_rows, %row : index
+          %rblk = index.mul %erow, %bpr : index
+          %lb = index.add %rblk, %bi : index
+          %boff = index.scale %lb, %blk_b : index, offset -> offset
+          %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
+          %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+          %codes, %sc = func.call @iq2_xs_chunk16(%dw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<1024xi32>) -> (vector<16xi8>, f32)
+          %dt = func.call @dot4i_s8_scaled(%codes, %qv, %sc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+          %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
+          %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
+          scf.yield %en : f32
+        }
+        scf.yield %s_v : f32
+      } else {
+        scf.yield %zero : f32
+      }
+      scf.yield %s_w64 : f32
     }
-    scf.yield %s_w64 : f32
-  }
-  %dot = kernel.subgroup.reduce<addf> %sum : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
-    %tot_sh = scalar.addf %dot, %shv_r : f32
-    view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    %dot = kernel.subgroup.reduce<addf> %sum : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
+      %tot_sh = scalar.addf %dot, %shv_r : f32
+      view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    }
   }
   kernel.return
 }
@@ -1888,29 +1924,11 @@ kernel.def @fused_moe_down_combine_addsh_iq2_xxs_dp4a() {
   %ov = buffer.view %o_na[%base] : buffer -> view<[%rows]xf32>
   %c32_sg = index.constant 32 : index
   %is_w32 = index.cmp eq, %sg, %c32_sg : index
-  %sum = scf.if %is_w32 -> (f32) {
-    %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
-      %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
-      %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
-      %eid = index.cast %eid_i : i32 to index
-      %exp_rows = index.mul %eid, %rows : index
-      %erow = index.add %exp_rows, %row : index
-      %rblk = index.mul %erow, %bpr : index
-      %lb = index.add %rblk, %bi : index
-      %boff = index.scale %lb, %blk_b : index, offset -> offset
-      %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
-      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-      %codes, %sc = func.call @iq2_xxs_chunk16(%dw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
-      %dt = func.call @dot4i_s8_scaled(%codes, %qv, %sc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-      %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
-      %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
-      scf.yield %en : f32
-    }
-    scf.yield %s_w32 : f32
-  } else {
-    %bi_ok = index.cmp ult, %bi, %bpr : index
-    %s_w64 = scf.if %bi_ok -> (f32) {
-      %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %sum = scf.if %is_w32 -> (f32) {
+      %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
         %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
         %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
         %eid = index.cast %eid_i : i32 to index
@@ -1927,18 +1945,40 @@ kernel.def @fused_moe_down_combine_addsh_iq2_xxs_dp4a() {
         %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
         scf.yield %en : f32
       }
-      scf.yield %s_v : f32
+      scf.yield %s_w32 : f32
     } else {
-      scf.yield %zero : f32
+      %bi_ok = index.cmp ult, %bi, %bpr : index
+      %s_w64 = scf.if %bi_ok -> (f32) {
+        %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+          %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
+          %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
+          %eid = index.cast %eid_i : i32 to index
+          %exp_rows = index.mul %eid, %rows : index
+          %erow = index.add %exp_rows, %row : index
+          %rblk = index.mul %erow, %bpr : index
+          %lb = index.add %rblk, %bi : index
+          %boff = index.scale %lb, %blk_b : index, offset -> offset
+          %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
+          %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+          %codes, %sc = func.call @iq2_xxs_chunk16(%dw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<512xi32>) -> (vector<16xi8>, f32)
+          %dt = func.call @dot4i_s8_scaled(%codes, %qv, %sc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+          %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
+          %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
+          scf.yield %en : f32
+        }
+        scf.yield %s_v : f32
+      } else {
+        scf.yield %zero : f32
+      }
+      scf.yield %s_w64 : f32
     }
-    scf.yield %s_w64 : f32
-  }
-  %dot = kernel.subgroup.reduce<addf> %sum : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
-    %tot_sh = scalar.addf %dot, %shv_r : f32
-    view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    %dot = kernel.subgroup.reduce<addf> %sum : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
+      %tot_sh = scalar.addf %dot, %shv_r : f32
+      view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    }
   }
   kernel.return
 }
@@ -1988,29 +2028,11 @@ kernel.def @fused_moe_down_combine_addsh_iq3_xxs_dp4a() {
   %ov = buffer.view %o_na[%base] : buffer -> view<[%rows]xf32>
   %c32_sg = index.constant 32 : index
   %is_w32 = index.cmp eq, %sg, %c32_sg : index
-  %sum = scf.if %is_w32 -> (f32) {
-    %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
-      %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
-      %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
-      %eid = index.cast %eid_i : i32 to index
-      %exp_rows = index.mul %eid, %rows : index
-      %erow = index.add %exp_rows, %row : index
-      %rblk = index.mul %erow, %bpr : index
-      %lb = index.add %rblk, %bi : index
-      %boff = index.scale %lb, %blk_b : index, offset -> offset
-      %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
-      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-      %codes, %sc = func.call @iq3_xxs_chunk16(%dw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<256xi32>) -> (vector<16xi8>, f32)
-      %dt = func.call @dot4i_s8_scaled(%codes, %qv, %sc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
-      %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
-      %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
-      scf.yield %en : f32
-    }
-    scf.yield %s_w32 : f32
-  } else {
-    %bi_ok = index.cmp ult, %bi, %bpr : index
-    %s_w64 = scf.if %bi_ok -> (f32) {
-      %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %sum = scf.if %is_w32 -> (f32) {
+      %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
         %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
         %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
         %eid = index.cast %eid_i : i32 to index
@@ -2027,18 +2049,40 @@ kernel.def @fused_moe_down_combine_addsh_iq3_xxs_dp4a() {
         %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
         scf.yield %en : f32
       }
-      scf.yield %s_v : f32
+      scf.yield %s_w32 : f32
     } else {
-      scf.yield %zero : f32
+      %bi_ok = index.cmp ult, %bi, %bpr : index
+      %s_w64 = scf.if %bi_ok -> (f32) {
+        %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+          %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
+          %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
+          %eid = index.cast %eid_i : i32 to index
+          %exp_rows = index.mul %eid, %rows : index
+          %erow = index.add %exp_rows, %row : index
+          %rblk = index.mul %erow, %bpr : index
+          %lb = index.add %rblk, %bi : index
+          %boff = index.scale %lb, %blk_b : index, offset -> offset
+          %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
+          %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+          %codes, %sc = func.call @iq3_xxs_chunk16(%dw_na, %boff, %grp, %half, %gv) : (buffer, offset, index, index, view<256xi32>) -> (vector<16xi8>, f32)
+          %dt = func.call @dot4i_s8_scaled(%codes, %qv, %sc, %qd) : (vector<16xi8>, vector<16xi8>, f32, f32) -> (f32)
+          %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
+          %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
+          scf.yield %en : f32
+        }
+        scf.yield %s_v : f32
+      } else {
+        scf.yield %zero : f32
+      }
+      scf.yield %s_w64 : f32
     }
-    scf.yield %s_w64 : f32
-  }
-  %dot = kernel.subgroup.reduce<addf> %sum : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
-    %tot_sh = scalar.addf %dot, %shv_r : f32
-    view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    %dot = kernel.subgroup.reduce<addf> %sum : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
+      %tot_sh = scalar.addf %dot, %shv_r : f32
+      view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    }
   }
   kernel.return
 }
@@ -2088,28 +2132,11 @@ kernel.def @fused_moe_down_combine_addsh_iq1_s_dp4a() {
   %ov = buffer.view %o_na[%base] : buffer -> view<[%rows]xf32>
   %c32_sg = index.constant 32 : index
   %is_w32 = index.cmp eq, %sg, %c32_sg : index
-  %sum = scf.if %is_w32 -> (f32) {
-    %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
-      %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
-      %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
-      %eid = index.cast %eid_i : i32 to index
-      %exp_rows = index.mul %eid, %rows : index
-      %erow = index.add %exp_rows, %row : index
-      %rblk = index.mul %erow, %bpr : index
-      %lb = index.add %rblk, %bi : index
-      %boff = index.scale %lb, %blk_b : index, offset -> offset
-      %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
-      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-      %dt = func.call @iq1_s_chunk16_dot(%dw_na, %boff, %grp, %half, %gv, %qv, %qd) : (buffer, offset, index, index, view<4096xi32>, vector<16xi8>, f32) -> (f32)
-      %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
-      %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
-      scf.yield %en : f32
-    }
-    scf.yield %s_w32 : f32
-  } else {
-    %bi_ok = index.cmp ult, %bi, %bpr : index
-    %s_w64 = scf.if %bi_ok -> (f32) {
-      %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %sum = scf.if %is_w32 -> (f32) {
+      %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
         %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
         %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
         %eid = index.cast %eid_i : i32 to index
@@ -2125,18 +2152,39 @@ kernel.def @fused_moe_down_combine_addsh_iq1_s_dp4a() {
         %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
         scf.yield %en : f32
       }
-      scf.yield %s_v : f32
+      scf.yield %s_w32 : f32
     } else {
-      scf.yield %zero : f32
+      %bi_ok = index.cmp ult, %bi, %bpr : index
+      %s_w64 = scf.if %bi_ok -> (f32) {
+        %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+          %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
+          %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
+          %eid = index.cast %eid_i : i32 to index
+          %exp_rows = index.mul %eid, %rows : index
+          %erow = index.add %exp_rows, %row : index
+          %rblk = index.mul %erow, %bpr : index
+          %lb = index.add %rblk, %bi : index
+          %boff = index.scale %lb, %blk_b : index, offset -> offset
+          %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
+          %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+          %dt = func.call @iq1_s_chunk16_dot(%dw_na, %boff, %grp, %half, %gv, %qv, %qd) : (buffer, offset, index, index, view<4096xi32>, vector<16xi8>, f32) -> (f32)
+          %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
+          %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
+          scf.yield %en : f32
+        }
+        scf.yield %s_v : f32
+      } else {
+        scf.yield %zero : f32
+      }
+      scf.yield %s_w64 : f32
     }
-    scf.yield %s_w64 : f32
-  }
-  %dot = kernel.subgroup.reduce<addf> %sum : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
-    %tot_sh = scalar.addf %dot, %shv_r : f32
-    view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    %dot = kernel.subgroup.reduce<addf> %sum : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
+      %tot_sh = scalar.addf %dot, %shv_r : f32
+      view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    }
   }
   kernel.return
 }
@@ -2322,32 +2370,36 @@ kernel.def @fused_moe_gu_swiglu_iq1_m_dp4a() {
   %gv = buffer.view %g_na[%base] : buffer -> view<4096xi32>
   %idv = buffer.view %id_na[%base] : buffer -> view<[%topk]xi32>
   %ov = buffer.view %o_na[%base] : buffer -> view<[%out_len]xf32>
-  %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
-  %eid = index.cast %eid_i : i32 to index
-  %exp_rows = index.mul %eid, %rows : index
-  %erow = index.add %exp_rows, %row : index
-  %rblk = index.mul %erow, %bpr : index
-  %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
-    %lb = index.add %rblk, %bi : index
-    %boff = index.scale %lb, %blk_b : index, offset -> offset
-    %bi8 = index.mul %bi, %c8 : index
-    %q8b = index.add %bi8, %grp : index
-    %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-    %gd = func.call @iq1_m_chunk16_dot(%gw_na, %boff, %grp, %half, %gv, %qv, %qd) : (buffer, offset, index, index, view<4096xi32>, vector<16xi8>, f32) -> (f32)
-    %ud = func.call @iq1_m_chunk16_dot(%uw_na, %boff, %grp, %half, %gv, %qv, %qd) : (buffer, offset, index, index, view<4096xi32>, vector<16xi8>, f32) -> (f32)
-    %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
-    %un = scalar.addf<reassoc|contract> %ua, %ud : f32
-    scf.yield %gn, %un : f32, f32
-  }
-  %gdot = kernel.subgroup.reduce<addf> %gs : f32
-  %udot = kernel.subgroup.reduce<addf> %us : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %si = scalar.siluf %gdot : f32
-    %res = scalar.mulf %si, %udot : f32
-    %oy = index.mul %ey, %rows : index
-    %oi = index.add %oy, %row : index
-    view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
+    %eid = index.cast %eid_i : i32 to index
+    %exp_rows = index.mul %eid, %rows : index
+    %erow = index.add %exp_rows, %row : index
+    %rblk = index.mul %erow, %bpr : index
+    %gs, %us = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %boff = index.scale %lb, %blk_b : index, offset -> offset
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gd = func.call @iq1_m_chunk16_dot(%gw_na, %boff, %grp, %half, %gv, %qv, %qd) : (buffer, offset, index, index, view<4096xi32>, vector<16xi8>, f32) -> (f32)
+      %ud = func.call @iq1_m_chunk16_dot(%uw_na, %boff, %grp, %half, %gv, %qv, %qd) : (buffer, offset, index, index, view<4096xi32>, vector<16xi8>, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    %gdot = kernel.subgroup.reduce<addf> %gs : f32
+    %udot = kernel.subgroup.reduce<addf> %us : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %si = scalar.siluf %gdot : f32
+      %res = scalar.mulf %si, %udot : f32
+      %oy = index.mul %ey, %rows : index
+      %oi = index.add %oy, %row : index
+      view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+    }
   }
   kernel.return
 }
@@ -2488,28 +2540,11 @@ kernel.def @fused_moe_down_combine_addsh_iq1_m_dp4a() {
   %ov = buffer.view %o_na[%base] : buffer -> view<[%rows]xf32>
   %c32_sg = index.constant 32 : index
   %is_w32 = index.cmp eq, %sg, %c32_sg : index
-  %sum = scf.if %is_w32 -> (f32) {
-    %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
-      %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
-      %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
-      %eid = index.cast %eid_i : i32 to index
-      %exp_rows = index.mul %eid, %rows : index
-      %erow = index.add %exp_rows, %row : index
-      %rblk = index.mul %erow, %bpr : index
-      %lb = index.add %rblk, %bi : index
-      %boff = index.scale %lb, %blk_b : index, offset -> offset
-      %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
-      %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
-      %dt = func.call @iq1_m_chunk16_dot(%dw_na, %boff, %grp, %half, %gv, %qv, %qd) : (buffer, offset, index, index, view<4096xi32>, vector<16xi8>, f32) -> (f32)
-      %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
-      %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
-      scf.yield %en : f32
-    }
-    scf.yield %s_w32 : f32
-  } else {
-    %bi_ok = index.cmp ult, %bi, %bpr : index
-    %s_w64 = scf.if %bi_ok -> (f32) {
-      %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+  %orig_gx = index.div %rows, %spw : index
+  %in_bounds = index.cmp ult, %bx, %orig_gx : index
+  scf.if %in_bounds {
+    %sum = scf.if %is_w32 -> (f32) {
+      %s_w32 = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
         %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
         %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
         %eid = index.cast %eid_i : i32 to index
@@ -2525,18 +2560,39 @@ kernel.def @fused_moe_down_combine_addsh_iq1_m_dp4a() {
         %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
         scf.yield %en : f32
       }
-      scf.yield %s_v : f32
+      scf.yield %s_w32 : f32
     } else {
-      scf.yield %zero : f32
+      %bi_ok = index.cmp ult, %bi, %bpr : index
+      %s_w64 = scf.if %bi_ok -> (f32) {
+        %s_v = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+          %eid_i = view.load %idv[%e] : view<[%topk]xi32> -> i32
+          %rw = view.load %twv[%e] : view<[%topk]xf32> -> f32
+          %eid = index.cast %eid_i : i32 to index
+          %exp_rows = index.mul %eid, %rows : index
+          %erow = index.add %exp_rows, %row : index
+          %rblk = index.mul %erow, %bpr : index
+          %lb = index.add %rblk, %bi : index
+          %boff = index.scale %lb, %blk_b : index, offset -> offset
+          %eoff = index.scale %e, %q8_exp_b : index, offset -> offset
+          %qv, %qd = func.call @load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+          %dt = func.call @iq1_m_chunk16_dot(%dw_na, %boff, %grp, %half, %gv, %qv, %qd) : (buffer, offset, index, index, view<4096xi32>, vector<16xi8>, f32) -> (f32)
+          %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
+          %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
+          scf.yield %en : f32
+        }
+        scf.yield %s_v : f32
+      } else {
+        scf.yield %zero : f32
+      }
+      scf.yield %s_w64 : f32
     }
-    scf.yield %s_w64 : f32
-  }
-  %dot = kernel.subgroup.reduce<addf> %sum : f32
-  %is0 = index.cmp eq, %lane, %c0 : index
-  scf.if %is0 {
-    %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
-    %tot_sh = scalar.addf %dot, %shv_r : f32
-    view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    %dot = kernel.subgroup.reduce<addf> %sum : f32
+    %is0 = index.cmp eq, %lane, %c0 : index
+    scf.if %is0 {
+      %shv_r = view.load %shv[%row] : view<[%rows]xf32> -> f32
+      %tot_sh = scalar.addf %dot, %shv_r : f32
+      view.store %tot_sh, %ov[%row] : f32, view<[%rows]xf32>
+    }
   }
   kernel.return
 }

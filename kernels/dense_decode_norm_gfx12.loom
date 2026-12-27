@@ -47,8 +47,12 @@ kernel.def target(@rdna4_w32) @dn_fused_postnorm_res_prenorm_q8_1() {
 
   // One global round trip: every load is issued before the first wait and the values stay in registers.
   %n = index.div %dim, %wg : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   %v0 = vector.splatf 0.0 : vector<32xf32>
-  %ss_d, %vd, %vx, %vp, %vn = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ad = %v0 : vector<32xf32>, %ax = %v0 : vector<32xf32>, %ap = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>) unroll {
+  // 4-way split accumulators (row_squares pattern; const-folded scf.if avoids addf 0.0).
+  %d0, %d1, %d2, %d3, %vd, %vx, %vp, %vn = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ad = %v0 : vector<32xf32>, %ax = %v0 : vector<32xf32>, %ap = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %v = view.load %dv[%i] : view<[%dim]xf32> -> f32
@@ -60,9 +64,40 @@ kernel.def target(@rdna4_w32) @dn_fused_postnorm_res_prenorm_q8_1() {
     %ap2 = vector.insert %ge into %ap[%k] : f32, vector<32xf32>
     %an2 = vector.insert %ne into %an[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %v, %v : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ad2, %ax2, %ap2, %an2 : f32, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %nd0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %nd1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %nd2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %nd3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %nd0, %nd1, %nd2, %nd3, %ad2, %ax2, %ap2, %an2 : f32, f32, f32, f32, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>
   }
+  %ss_d_01 = scalar.addf<reassoc|contract> %d0, %d1 : f32
+  %ss_d_23 = scalar.addf<reassoc|contract> %d2, %d3 : f32
+  %ss_d = scalar.addf<reassoc|contract> %ss_d_01, %ss_d_23 : f32
   %tot_d = kernel.workgroup.reduce<addf> %ss_d : f32
   %mean_d = scalar.divf %tot_d, %dim_f : f32
   %ve_d = scalar.addf %mean_d, %eps_post : f32
@@ -70,7 +105,7 @@ kernel.def target(@rdna4_w32) @dn_fused_postnorm_res_prenorm_q8_1() {
   %inv_d = scalar.divf %one, %rms_d : f32
 
   // x += rmsnorm(delta, post_w)
-  %ss_x, %vy = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ay = %v0 : vector<32xf32>) -> (f32, vector<32xf32>) unroll {
+  %x0, %x1, %x2, %x3, %vy = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ay = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %xv_e = vector.extract %vx[%k] : vector<32xf32> -> f32
@@ -82,9 +117,40 @@ kernel.def target(@rdna4_w32) @dn_fused_postnorm_res_prenorm_q8_1() {
     view.store %xn, %xv[%i] : f32, view<[%dim]xf32>
     %ay2 = vector.insert %xn into %ay[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %xn, %xn : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ay2 : f32, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %nx0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %nx1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %nx2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %nx3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %nx0, %nx1, %nx2, %nx3, %ay2 : f32, f32, f32, f32, vector<32xf32>
   }
+  %ss_x_01 = scalar.addf<reassoc|contract> %x0, %x1 : f32
+  %ss_x_23 = scalar.addf<reassoc|contract> %x2, %x3 : f32
+  %ss_x = scalar.addf<reassoc|contract> %ss_x_01, %ss_x_23 : f32
   %tot_x = kernel.workgroup.reduce<addf> %ss_x : f32
   %mean_x = scalar.divf %tot_x, %dim_f : f32
   %ve_x = scalar.addf %mean_x, %eps_pre : f32
@@ -177,8 +243,12 @@ kernel.def target(@rdna4_w32) @dn_res_scaled_prenorm_q8_1() {
   %dim_f = scalar.sitofp %dim_i : i32 to f32
 
   %n = index.div %dim, %wg : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   %v0 = vector.splatf 0.0 : vector<32xf32>
-  %ss_x, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, vector<32xf32>, vector<32xf32>) unroll {
+  // 4-way split accumulators (row_squares pattern; const-folded scf.if avoids addf 0.0).
+  %a0, %a1, %a2, %a3, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %xe = view.load %xv[%i] : view<[%dim]xf32> -> f32
@@ -190,9 +260,40 @@ kernel.def target(@rdna4_w32) @dn_res_scaled_prenorm_q8_1() {
     %ay2 = vector.insert %xn into %ay[%k] : f32, vector<32xf32>
     %an2 = vector.insert %ne into %an[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %xn, %xn : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ay2, %an2 : f32, vector<32xf32>, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %n0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %n1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %n2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %n3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %n0, %n1, %n2, %n3, %ay2, %an2 : f32, f32, f32, f32, vector<32xf32>, vector<32xf32>
   }
+  %ss_x_01 = scalar.addf<reassoc|contract> %a0, %a1 : f32
+  %ss_x_23 = scalar.addf<reassoc|contract> %a2, %a3 : f32
+  %ss_x = scalar.addf<reassoc|contract> %ss_x_01, %ss_x_23 : f32
   %tot_x = kernel.workgroup.reduce<addf> %ss_x : f32
   %mean_x = scalar.divf %tot_x, %dim_f : f32
   %ve_x = scalar.addf %mean_x, %eps : f32
@@ -282,8 +383,12 @@ kernel.def target(@rdna4_w32) @dn_rmsnorm_q8_1() {
   %dim_f = scalar.sitofp %dim_i : i32 to f32
 
   %n = index.div %dim, %wg : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   %v0 = vector.splatf 0.0 : vector<32xf32>
-  %ss_x, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, vector<32xf32>, vector<32xf32>) unroll {
+  // 4-way split accumulators (row_squares pattern; const-folded scf.if avoids addf 0.0).
+  %a0, %a1, %a2, %a3, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %xe = view.load %xv[%i] : view<[%dim]xf32> -> f32
@@ -291,9 +396,40 @@ kernel.def target(@rdna4_w32) @dn_rmsnorm_q8_1() {
     %ay2 = vector.insert %xe into %ay[%k] : f32, vector<32xf32>
     %an2 = vector.insert %we into %an[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %xe, %xe : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ay2, %an2 : f32, vector<32xf32>, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %n0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %n1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %n2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %n3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %n0, %n1, %n2, %n3, %ay2, %an2 : f32, f32, f32, f32, vector<32xf32>, vector<32xf32>
   }
+  %ss_x_01 = scalar.addf<reassoc|contract> %a0, %a1 : f32
+  %ss_x_23 = scalar.addf<reassoc|contract> %a2, %a3 : f32
+  %ss_x = scalar.addf<reassoc|contract> %ss_x_01, %ss_x_23 : f32
   %tot_x = kernel.workgroup.reduce<addf> %ss_x : f32
   %mean_x = scalar.divf %tot_x, %dim_f : f32
   %ve_x = scalar.addf %mean_x, %eps : f32
@@ -386,28 +522,70 @@ kernel.def target(@rdna4_w32) @dn_res_scaled_prenorm_q8_1_tail() {
 
   %dp = index.add %dim, %c255 : index
   %n = index.div %dp, %wg : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   %v0 = vector.splatf 0.0 : vector<32xf32>
-  %ss_x, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, vector<32xf32>, vector<32xf32>) unroll {
+  // Branchless loads (tail clamped to index 0, masked via select) + deferred guarded stores
+  // + 4-way split accumulators (row_squares pattern; const-folded scf.if avoids addf 0.0).
+  %a0, %a1, %a2, %a3, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %ok = index.cmp ult, %i, %dim : index
-    %xn, %ne = scf.if %ok -> (f32, f32) {
-      %xe = view.load %xv[%i] : view<[%dim]xf32> -> f32
-      %de = view.load %dv[%i] : view<[%dim]xf32> -> f32
-      %w = view.load %nwv[%i] : view<[%dim]xf32> -> f32
-      %sd = scalar.mulf %de, %rscale : f32
-      %xn_v = scalar.addf %xe, %sd : f32
-      view.store %xn_v, %xv[%i] : f32, view<[%dim]xf32>
-      scf.yield %xn_v, %w : f32, f32
-    } else {
-      scf.yield %zero, %zero : f32, f32
-    }
+    %i_safe = scf.select %ok, %i, %c0 : index
+    %xe = view.load %xv[%i_safe] : view<[%dim]xf32> -> f32
+    %de = view.load %dv[%i_safe] : view<[%dim]xf32> -> f32
+    %w = view.load %nwv[%i_safe] : view<[%dim]xf32> -> f32
+    %sd = scalar.mulf %de, %rscale : f32
+    %xn_v = scalar.addf %xe, %sd : f32
+    %xn = scf.select %ok, %xn_v, %zero : f32
+    %ne = scf.select %ok, %w, %zero : f32
     %ay2 = vector.insert %xn into %ay[%k] : f32, vector<32xf32>
     %an2 = vector.insert %ne into %an[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %xn, %xn : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ay2, %an2 : f32, vector<32xf32>, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %n0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %n1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %n2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %n3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %n0, %n1, %n2, %n3, %ay2, %an2 : f32, f32, f32, f32, vector<32xf32>, vector<32xf32>
   }
+  scf.for %k = [%c0 to %n step %c1] unroll {
+    %b0 = index.mul %k, %wg : index
+    %i = index.add %b0, %tid : index
+    %ok = index.cmp ult, %i, %dim : index
+    %xn = vector.extract %vy[%k] : vector<32xf32> -> f32
+    scf.if %ok {
+      view.store %xn, %xv[%i] : f32, view<[%dim]xf32>
+    }
+  }
+  %ss_x_01 = scalar.addf<reassoc|contract> %a0, %a1 : f32
+  %ss_x_23 = scalar.addf<reassoc|contract> %a2, %a3 : f32
+  %ss_x = scalar.addf<reassoc|contract> %ss_x_01, %ss_x_23 : f32
   %tot_x = kernel.workgroup.reduce<addf> %ss_x : f32
   %mean_x = scalar.divf %tot_x, %dim_f : f32
   %ve_x = scalar.addf %mean_x, %eps : f32
@@ -504,24 +682,58 @@ kernel.def target(@rdna4_w32) @dn_rmsnorm_q8_1_tail() {
 
   %dp = index.add %dim, %c255 : index
   %n = index.div %dp, %wg : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   %v0 = vector.splatf 0.0 : vector<32xf32>
-  %ss_x, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, vector<32xf32>, vector<32xf32>) unroll {
+  // Branchless loads (tail clamped to index 0, masked via select)
+  // + 4-way split accumulators (row_squares pattern; const-folded scf.if avoids addf 0.0).
+  %a0, %a1, %a2, %a3, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %ok = index.cmp ult, %i, %dim : index
-    %xe, %we = scf.if %ok -> (f32, f32) {
-      %xv_e = view.load %xv[%i] : view<[%dim]xf32> -> f32
-      %wv_e = view.load %wv[%i] : view<[%dim]xf32> -> f32
-      scf.yield %xv_e, %wv_e : f32, f32
-    } else {
-      scf.yield %zero, %zero : f32, f32
-    }
+    %i_safe = scf.select %ok, %i, %c0 : index
+    %xv_e = view.load %xv[%i_safe] : view<[%dim]xf32> -> f32
+    %wv_e = view.load %wv[%i_safe] : view<[%dim]xf32> -> f32
+    %xe = scf.select %ok, %xv_e, %zero : f32
+    %we = scf.select %ok, %wv_e, %zero : f32
     %ay2 = vector.insert %xe into %ay[%k] : f32, vector<32xf32>
     %an2 = vector.insert %we into %an[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %xe, %xe : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ay2, %an2 : f32, vector<32xf32>, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %n0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %n1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %n2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %n3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %n0, %n1, %n2, %n3, %ay2, %an2 : f32, f32, f32, f32, vector<32xf32>, vector<32xf32>
   }
+  %ss_x_01 = scalar.addf<reassoc|contract> %a0, %a1 : f32
+  %ss_x_23 = scalar.addf<reassoc|contract> %a2, %a3 : f32
+  %ss_x = scalar.addf<reassoc|contract> %ss_x_01, %ss_x_23 : f32
   %tot_x = kernel.workgroup.reduce<addf> %ss_x : f32
   %mean_x = scalar.divf %tot_x, %dim_f : f32
   %ve_x = scalar.addf %mean_x, %eps : f32
@@ -629,8 +841,12 @@ kernel.def target(@rdna4_w32) @dn_res_rn_scale_prenorm_q8_1() {
 
   // One global round trip: every load is issued before the first wait and the values stay in registers.
   %n = index.div %dim, %wg : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   %v0 = vector.splatf 0.0 : vector<32xf32>
-  %ss_d, %vd, %vx, %vp, %vn = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ad = %v0 : vector<32xf32>, %ax = %v0 : vector<32xf32>, %ap = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>) unroll {
+  // 4-way split accumulators (row_squares pattern; const-folded scf.if avoids addf 0.0).
+  %d0, %d1, %d2, %d3, %vd, %vx, %vp, %vn = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ad = %v0 : vector<32xf32>, %ax = %v0 : vector<32xf32>, %ap = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %v = view.load %dv[%i] : view<[%dim]xf32> -> f32
@@ -642,9 +858,40 @@ kernel.def target(@rdna4_w32) @dn_res_rn_scale_prenorm_q8_1() {
     %ap2 = vector.insert %ge into %ap[%k] : f32, vector<32xf32>
     %an2 = vector.insert %ne into %an[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %v, %v : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ad2, %ax2, %ap2, %an2 : f32, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %nd0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %nd1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %nd2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %nd3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %nd0, %nd1, %nd2, %nd3, %ad2, %ax2, %ap2, %an2 : f32, f32, f32, f32, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>
   }
+  %ss_d_01 = scalar.addf<reassoc|contract> %d0, %d1 : f32
+  %ss_d_23 = scalar.addf<reassoc|contract> %d2, %d3 : f32
+  %ss_d = scalar.addf<reassoc|contract> %ss_d_01, %ss_d_23 : f32
   %tot_d = kernel.workgroup.reduce<addf> %ss_d : f32
   %mean_d = scalar.divf %tot_d, %dim_f : f32
   %ve_d = scalar.addf %mean_d, %eps_post : f32
@@ -652,7 +899,7 @@ kernel.def target(@rdna4_w32) @dn_res_rn_scale_prenorm_q8_1() {
   %inv_d = scalar.divf %one, %rms_d : f32
 
   // x = (x + rmsnorm(delta, post_w)) * lscale
-  %ss_x, %vy = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ay = %v0 : vector<32xf32>) -> (f32, vector<32xf32>) unroll {
+  %x0, %x1, %x2, %x3, %vy = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ay = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %xv_e = vector.extract %vx[%k] : vector<32xf32> -> f32
@@ -665,9 +912,40 @@ kernel.def target(@rdna4_w32) @dn_res_rn_scale_prenorm_q8_1() {
     view.store %xn, %xv[%i] : f32, view<[%dim]xf32>
     %ay2 = vector.insert %xn into %ay[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %xn, %xn : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ay2 : f32, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %nx0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %nx1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %nx2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %nx3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %nx0, %nx1, %nx2, %nx3, %ay2 : f32, f32, f32, f32, vector<32xf32>
   }
+  %ss_x_01 = scalar.addf<reassoc|contract> %x0, %x1 : f32
+  %ss_x_23 = scalar.addf<reassoc|contract> %x2, %x3 : f32
+  %ss_x = scalar.addf<reassoc|contract> %ss_x_01, %ss_x_23 : f32
   %tot_x = kernel.workgroup.reduce<addf> %ss_x : f32
   %mean_x = scalar.divf %tot_x, %dim_f : f32
   %ve_x = scalar.addf %mean_x, %eps_pre : f32
@@ -764,8 +1042,12 @@ kernel.def target(@rdna4_w32) @dn_res_rn_scale_prenorm_q8_1_src() {
   %dim_f = scalar.sitofp %dim_i : i32 to f32
 
   %n = index.div %dim, %wg : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   %v0 = vector.splatf 0.0 : vector<32xf32>
-  %ss_d, %vd, %vx, %vp, %vn = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ad = %v0 : vector<32xf32>, %ax = %v0 : vector<32xf32>, %ap = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>) unroll {
+  // 4-way split accumulators (row_squares pattern; const-folded scf.if avoids addf 0.0).
+  %d0, %d1, %d2, %d3, %vd, %vx, %vp, %vn = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ad = %v0 : vector<32xf32>, %ax = %v0 : vector<32xf32>, %ap = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %v = view.load %dv[%i] : view<[%dim]xf32> -> f32
@@ -777,16 +1059,47 @@ kernel.def target(@rdna4_w32) @dn_res_rn_scale_prenorm_q8_1_src() {
     %ap2 = vector.insert %ge into %ap[%k] : f32, vector<32xf32>
     %an2 = vector.insert %ne into %an[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %v, %v : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ad2, %ax2, %ap2, %an2 : f32, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %nd0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %nd1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %nd2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %nd3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %nd0, %nd1, %nd2, %nd3, %ad2, %ax2, %ap2, %an2 : f32, f32, f32, f32, vector<32xf32>, vector<32xf32>, vector<32xf32>, vector<32xf32>
   }
+  %ss_d_01 = scalar.addf<reassoc|contract> %d0, %d1 : f32
+  %ss_d_23 = scalar.addf<reassoc|contract> %d2, %d3 : f32
+  %ss_d = scalar.addf<reassoc|contract> %ss_d_01, %ss_d_23 : f32
   %tot_d = kernel.workgroup.reduce<addf> %ss_d : f32
   %mean_d = scalar.divf %tot_d, %dim_f : f32
   %ve_d = scalar.addf %mean_d, %eps_post : f32
   %rms_d = scalar.sqrtf %ve_d : f32
   %inv_d = scalar.divf %one, %rms_d : f32
 
-  %ss_x, %vy = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ay = %v0 : vector<32xf32>) -> (f32, vector<32xf32>) unroll {
+  %x0, %x1, %x2, %x3, %vy = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ay = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %xv_e = vector.extract %vx[%k] : vector<32xf32> -> f32
@@ -799,9 +1112,40 @@ kernel.def target(@rdna4_w32) @dn_res_rn_scale_prenorm_q8_1_src() {
     view.store %xn, %xdv[%i] : f32, view<[%dim]xf32>
     %ay2 = vector.insert %xn into %ay[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %xn, %xn : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ay2 : f32, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %nx0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %nx1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %nx2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %nx3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %nx0, %nx1, %nx2, %nx3, %ay2 : f32, f32, f32, f32, vector<32xf32>
   }
+  %ss_x_01 = scalar.addf<reassoc|contract> %x0, %x1 : f32
+  %ss_x_23 = scalar.addf<reassoc|contract> %x2, %x3 : f32
+  %ss_x = scalar.addf<reassoc|contract> %ss_x_01, %ss_x_23 : f32
   %tot_x = kernel.workgroup.reduce<addf> %ss_x : f32
   %mean_x = scalar.divf %tot_x, %dim_f : f32
   %ve_x = scalar.addf %mean_x, %eps_pre : f32
@@ -894,8 +1238,12 @@ kernel.def target(@rdna4_w32) @dn_res_scaled_prenorm_f32_q8_1() {
   %dim_f = scalar.sitofp %dim_i : i32 to f32
 
   %n = index.div %dim, %wg : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   %v0 = vector.splatf 0.0 : vector<32xf32>
-  %ss_x, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, vector<32xf32>, vector<32xf32>) unroll {
+  // 4-way split accumulators (row_squares pattern; const-folded scf.if avoids addf 0.0).
+  %a0, %a1, %a2, %a3, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %xe = view.load %xv[%i] : view<[%dim]xf32> -> f32
@@ -907,9 +1255,40 @@ kernel.def target(@rdna4_w32) @dn_res_scaled_prenorm_f32_q8_1() {
     %ay2 = vector.insert %xn into %ay[%k] : f32, vector<32xf32>
     %an2 = vector.insert %ne into %an[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %xn, %xn : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ay2, %an2 : f32, vector<32xf32>, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %n0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %n1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %n2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %n3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %n0, %n1, %n2, %n3, %ay2, %an2 : f32, f32, f32, f32, vector<32xf32>, vector<32xf32>
   }
+  %ss_x_01 = scalar.addf<reassoc|contract> %a0, %a1 : f32
+  %ss_x_23 = scalar.addf<reassoc|contract> %a2, %a3 : f32
+  %ss_x = scalar.addf<reassoc|contract> %ss_x_01, %ss_x_23 : f32
   %tot_x = kernel.workgroup.reduce<addf> %ss_x : f32
   %mean_x = scalar.divf %tot_x, %dim_f : f32
   %ve_x = scalar.addf %mean_x, %eps : f32
@@ -1003,28 +1382,70 @@ kernel.def target(@rdna4_w32) @dn_res_scaled_prenorm_f32_q8_1_tail() {
 
   %dp = index.add %dim, %c255 : index
   %n = index.div %dp, %wg : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   %v0 = vector.splatf 0.0 : vector<32xf32>
-  %ss_x, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, vector<32xf32>, vector<32xf32>) unroll {
+  // Branchless loads (tail clamped to index 0, masked via select) + deferred guarded stores
+  // + 4-way split accumulators (row_squares pattern; const-folded scf.if avoids addf 0.0).
+  %a0, %a1, %a2, %a3, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %ok = index.cmp ult, %i, %dim : index
-    %xn, %ne = scf.if %ok -> (f32, f32) {
-      %xe = view.load %xv[%i] : view<[%dim]xf32> -> f32
-      %de = view.load %dv[%i] : view<[%dim]xf32> -> f32
-      %w = view.load %nwv[%i] : view<[%dim]xf32> -> f32
-      %sd = scalar.mulf %de, %rscale : f32
-      %xn_v = scalar.addf %xe, %sd : f32
-      view.store %xn_v, %xv[%i] : f32, view<[%dim]xf32>
-      scf.yield %xn_v, %w : f32, f32
-    } else {
-      scf.yield %zero, %zero : f32, f32
-    }
+    %i_safe = scf.select %ok, %i, %c0 : index
+    %xe = view.load %xv[%i_safe] : view<[%dim]xf32> -> f32
+    %de = view.load %dv[%i_safe] : view<[%dim]xf32> -> f32
+    %w = view.load %nwv[%i_safe] : view<[%dim]xf32> -> f32
+    %sd = scalar.mulf %de, %rscale : f32
+    %xn_v = scalar.addf %xe, %sd : f32
+    %xn = scf.select %ok, %xn_v, %zero : f32
+    %ne = scf.select %ok, %w, %zero : f32
     %ay2 = vector.insert %xn into %ay[%k] : f32, vector<32xf32>
     %an2 = vector.insert %ne into %an[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %xn, %xn : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ay2, %an2 : f32, vector<32xf32>, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %n0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %n1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %n2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %n3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %n0, %n1, %n2, %n3, %ay2, %an2 : f32, f32, f32, f32, vector<32xf32>, vector<32xf32>
   }
+  scf.for %k = [%c0 to %n step %c1] unroll {
+    %b0 = index.mul %k, %wg : index
+    %i = index.add %b0, %tid : index
+    %ok = index.cmp ult, %i, %dim : index
+    %xn = vector.extract %vy[%k] : vector<32xf32> -> f32
+    scf.if %ok {
+      view.store %xn, %xv[%i] : f32, view<[%dim]xf32>
+    }
+  }
+  %ss_x_01 = scalar.addf<reassoc|contract> %a0, %a1 : f32
+  %ss_x_23 = scalar.addf<reassoc|contract> %a2, %a3 : f32
+  %ss_x = scalar.addf<reassoc|contract> %ss_x_01, %ss_x_23 : f32
   %tot_x = kernel.workgroup.reduce<addf> %ss_x : f32
   %mean_x = scalar.divf %tot_x, %dim_f : f32
   %ve_x = scalar.addf %mean_x, %eps : f32
@@ -1127,30 +1548,72 @@ kernel.def target(@rdna4_w32) @dn_res_scaled_prenorm_f32_q8_1_tail_bias() {
 
   %dp = index.add %dim, %c255 : index
   %n = index.div %dp, %wg : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
   %v0 = vector.splatf 0.0 : vector<32xf32>
-  %ss_x, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, vector<32xf32>, vector<32xf32>) unroll {
+  // Branchless loads (tail clamped to index 0, masked via select) + deferred guarded stores
+  // + 4-way split accumulators (row_squares pattern; const-folded scf.if avoids addf 0.0).
+  %a0, %a1, %a2, %a3, %vy, %vn = scf.for %k = [%c0 to %n step %c1](%acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32, %ay = %v0 : vector<32xf32>, %an = %v0 : vector<32xf32>) -> (f32, f32, f32, f32, vector<32xf32>, vector<32xf32>) unroll {
     %b0 = index.mul %k, %wg : index
     %i = index.add %b0, %tid : index
     %ok = index.cmp ult, %i, %dim : index
-    %xn, %ne = scf.if %ok -> (f32, f32) {
-      %xe = view.load %xv[%i] : view<[%dim]xf32> -> f32
-      %de = view.load %dv[%i] : view<[%dim]xf32> -> f32
-      %be = view.load %bv[%i] : view<[%dim]xf32> -> f32
-      %w = view.load %nwv[%i] : view<[%dim]xf32> -> f32
-      %deb = scalar.addf %de, %be : f32
-      %sd = scalar.mulf %deb, %rscale : f32
-      %xn_v = scalar.addf %xe, %sd : f32
-      view.store %xn_v, %xv[%i] : f32, view<[%dim]xf32>
-      scf.yield %xn_v, %w : f32, f32
-    } else {
-      scf.yield %zero, %zero : f32, f32
-    }
+    %i_safe = scf.select %ok, %i, %c0 : index
+    %xe = view.load %xv[%i_safe] : view<[%dim]xf32> -> f32
+    %de = view.load %dv[%i_safe] : view<[%dim]xf32> -> f32
+    %be = view.load %bv[%i_safe] : view<[%dim]xf32> -> f32
+    %w = view.load %nwv[%i_safe] : view<[%dim]xf32> -> f32
+    %deb = scalar.addf %de, %be : f32
+    %sd = scalar.mulf %deb, %rscale : f32
+    %xn_v = scalar.addf %xe, %sd : f32
+    %xn = scf.select %ok, %xn_v, %zero : f32
+    %ne = scf.select %ok, %w, %zero : f32
     %ay2 = vector.insert %xn into %ay[%k] : f32, vector<32xf32>
     %an2 = vector.insert %ne into %an[%k] : f32, vector<32xf32>
     %sq = scalar.mulf<contract> %xn, %xn : f32
-    %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-    scf.yield %na, %ay2, %an2 : f32, vector<32xf32>, vector<32xf32>
+    %rm = index.rem %k, %c4 : index
+    %m0 = index.cmp eq, %rm, %c0 : index
+    %m1 = index.cmp eq, %rm, %c1 : index
+    %m2 = index.cmp eq, %rm, %c2 : index
+    %m3 = index.cmp eq, %rm, %c3 : index
+    %n0 = scf.if %m0 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc0, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc0 : f32
+    }
+    %n1 = scf.if %m1 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc1, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc1 : f32
+    }
+    %n2 = scf.if %m2 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc2, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc2 : f32
+    }
+    %n3 = scf.if %m3 -> (f32) {
+      %t = scalar.addf<reassoc|contract> %acc3, %sq : f32
+      scf.yield %t : f32
+    } else {
+      scf.yield %acc3 : f32
+    }
+    scf.yield %n0, %n1, %n2, %n3, %ay2, %an2 : f32, f32, f32, f32, vector<32xf32>, vector<32xf32>
   }
+  scf.for %k = [%c0 to %n step %c1] unroll {
+    %b0 = index.mul %k, %wg : index
+    %i = index.add %b0, %tid : index
+    %ok = index.cmp ult, %i, %dim : index
+    %xn = vector.extract %vy[%k] : vector<32xf32> -> f32
+    scf.if %ok {
+      view.store %xn, %xv[%i] : f32, view<[%dim]xf32>
+    }
+  }
+  %ss_x_01 = scalar.addf<reassoc|contract> %a0, %a1 : f32
+  %ss_x_23 = scalar.addf<reassoc|contract> %a2, %a3 : f32
+  %ss_x = scalar.addf<reassoc|contract> %ss_x_01, %ss_x_23 : f32
   %tot_x = kernel.workgroup.reduce<addf> %ss_x : f32
   %mean_x = scalar.divf %tot_x, %dim_f : f32
   %ve_x = scalar.addf %mean_x, %eps : f32

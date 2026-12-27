@@ -448,13 +448,13 @@ kernel.def target(@rdna4_w32) @dm_router_gemm_f32_bt32() {
 
   %m_base = index.mul %by, %c32 : index
   %n_base = index.mul %bx, %c16 : index
+  // Padded LDS: 32x36xf32 (4608 B) + 16x36xf32 (2304 B) = 6912 B
+  %xs_b = index.constant 4608 : offset
+  %ws_b = index.constant 2304 : offset
+  %xs_buf = buffer.alloca<workgroup> align(16) %xs_b : buffer
+  %ws_buf = buffer.alloca<workgroup> align(16) %ws_b : buffer
   %wg_ok = index.cmp ult, %m_base, %m_act : index
   scf.if %wg_ok {
-    // Padded LDS: 32x36xf32 (4608 B) + 16x36xf32 (2304 B) = 6912 B
-    %xs_b = index.constant 4608 : offset
-    %ws_b = index.constant 2304 : offset
-    %xs_buf = buffer.alloca<workgroup> align(16) %xs_b : buffer
-    %ws_buf = buffer.alloca<workgroup> align(16) %ws_b : buffer
     %xs = buffer.view %xs_buf[%base] : buffer -> view<32x36xf32>
     %ws = buffer.view %ws_buf[%base] : buffer -> view<16x36xf32>
 
@@ -502,10 +502,8 @@ kernel.def target(@rdna4_w32) @dm_router_gemm_f32_bt32() {
         %wv_k = vector.load %ws[%tn, %kk] : view<16x36xf32> -> vector<4xf32>
         %x0_k = vector.load %xs[%tm0, %kk] : view<32x36xf32> -> vector<4xf32>
         %x1_k = vector.load %xs[%tm1, %kk] : view<32x36xf32> -> vector<4xf32>
-        %p0 = vector.mulf<reassoc|contract> %x0_k, %wv_k : vector<4xf32>
-        %p1 = vector.mulf<reassoc|contract> %x1_k, %wv_k : vector<4xf32>
-        %s0 = vector.reduce<addf> %p0, %c0a : vector<4xf32>, f32
-        %s1 = vector.reduce<addf> %p1, %c1a : vector<4xf32>, f32
+        %s0 = vector.dotf %x0_k, %wv_k, %c0a : vector<4xf32>, vector<4xf32>, f32
+        %s1 = vector.dotf %x1_k, %wv_k, %c1a : vector<4xf32>, vector<4xf32>, f32
         scf.yield %s0, %s1 : f32, f32
       }
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)

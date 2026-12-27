@@ -11,6 +11,7 @@ config.def @mk.dn_rows = 2048 : index
 config.def @mk.dn_bpr = 2 : index
 config.def @mk.topk = 8 : index
 config.def @mk.wg = 256 : index
+config.def @mk.pad_gx = 0 : index
 
 // ===========================================================================
 // Shared Helpers
@@ -249,7 +250,24 @@ kernel.def @fused_moe_gu_swiglu_iq4_xs_dp4a() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%gw: buffer, %uw: buffer, %pair: buffer, %ids: buffer, %q8: buffer, %out: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -351,7 +369,24 @@ kernel.def @fused_moe_down_combine_addsh_iq4_xs_dp4a() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %u : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %u, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%dw: buffer, %pair: buffer, %ids: buffer, %tw: buffer, %q8: buffer, %sh_in: buffer, %out: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -456,7 +491,24 @@ kernel.def @fused_moe_gu_swiglu_q4_k_dp4a_v2() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%gw: buffer, %uw: buffer, %ids: buffer, %q8: buffer, %out: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -548,7 +600,24 @@ kernel.def @fused_moe_down_combine_addsh_q4_k_dp4a() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %u : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %u, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%dw: buffer, %ids: buffer, %tw: buffer, %q8: buffer, %sh_in: buffer, %out: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -644,7 +713,24 @@ kernel.def @fused_moe_gu_swiglu_q5_k_dp4a() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%gw: buffer, %uw: buffer, %ids: buffer, %q8: buffer, %out: buffer) {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
@@ -735,7 +821,24 @@ kernel.def @fused_moe_down_combine_addsh_q5_k_dp4a() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %u : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %u, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%dw: buffer, %ids: buffer, %tw: buffer, %q8: buffer, %sh_in: buffer, %out: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -834,7 +937,24 @@ kernel.def @fused_moe_gu_swiglu_iq4_xs_dp4a_t4() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %bt) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %bt : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %bt) workgroup_size(%wg, %u, %u) : index
 } launch(%gw: buffer, %uw: buffer, %pair: buffer, %ids: buffer, %q8: buffer, %out: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -949,7 +1069,24 @@ kernel.def @fused_moe_down_combine_addsh_iq4_xs_dp4a_t4() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %bt, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %bt : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %bt, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%dw: buffer, %pair: buffer, %ids: buffer, %tw: buffer, %q8: buffer, %sh_in: buffer, %out: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -1066,7 +1203,24 @@ kernel.def @fused_moe_gu_swiglu_q4_k_dp4a_t4() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %bt) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %bt : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %bt) workgroup_size(%wg, %u, %u) : index
 } launch(%gw: buffer, %uw: buffer, %ids: buffer, %q8: buffer, %out: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -1171,7 +1325,24 @@ kernel.def @fused_moe_down_combine_addsh_q4_k_dp4a_t4() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %bt, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %bt : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %bt, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%dw: buffer, %ids: buffer, %tw: buffer, %q8: buffer, %sh_in: buffer, %out: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -1279,7 +1450,24 @@ kernel.def @fused_moe_gu_swiglu_q5_k_dp4a_t4() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %bt) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %bt : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %bt) workgroup_size(%wg, %u, %u) : index
 } launch(%gw: buffer, %uw: buffer, %ids: buffer, %q8: buffer, %out: buffer) {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
@@ -1383,7 +1571,24 @@ kernel.def @fused_moe_down_combine_addsh_q5_k_dp4a_t4() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %bt, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %bt : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %bt, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%dw: buffer, %ids: buffer, %tw: buffer, %q8: buffer, %sh_in: buffer, %out: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -1493,7 +1698,24 @@ kernel.def @fused_moe_gu_swiglu_iq4_xs_dp4a_hyb() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %pair_lut: buffer, %slot_map: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -1608,7 +1830,24 @@ kernel.def @fused_moe_down_combine_addsh_iq4_xs_dp4a_hyb() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %u : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %u, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%dw_gtt: buffer, %dw_v: buffer, %pair_lut: buffer, %slot_map: buffer, %topk_ids: buffer, %topk_w: buffer, %q8_inter: buffer, %sh_out: buffer, %out_y: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -1726,7 +1965,24 @@ kernel.def @fused_moe_gu_swiglu_q4_k_dp4a_hyb() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %slot_map: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -1831,7 +2087,24 @@ kernel.def @fused_moe_down_combine_addsh_q4_k_dp4a_hyb() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %u : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %u, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%dw_gtt: buffer, %dw_v: buffer, %slot_map: buffer, %topk_ids: buffer, %topk_w: buffer, %q8_inter: buffer, %sh_out: buffer, %out_y: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -1940,7 +2213,24 @@ kernel.def @fused_moe_gu_swiglu_q5_k_dp4a_hyb() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %slot_map: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
@@ -2044,7 +2334,24 @@ kernel.def @fused_moe_down_combine_addsh_q5_k_dp4a_hyb() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %u : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %u, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%dw_gtt: buffer, %dw_v: buffer, %slot_map: buffer, %topk_ids: buffer, %topk_w: buffer, %q8_inter: buffer, %sh_out: buffer, %out_y: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -2180,7 +2487,24 @@ kernel.def @fused_moe_gu_swiglu_iq4_xs_dp4a_hyb_cnt() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %pair_lut: buffer, %slot_map: buffer, %hit_cnt: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -2305,7 +2629,24 @@ kernel.def @fused_moe_gu_swiglu_q4_k_dp4a_hyb_cnt() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %slot_map: buffer, %hit_cnt: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -2420,7 +2761,24 @@ kernel.def @fused_moe_gu_swiglu_q5_k_dp4a_hyb_cnt() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %slot_map: buffer, %hit_cnt: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
@@ -2539,7 +2897,24 @@ kernel.def @fused_moe_gu_swiglu_iq4_xs_dp4a_t4_hyb_cnt() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %bt) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %bt : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %bt) workgroup_size(%wg, %u, %u) : index
 } launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %pair_lut: buffer, %slot_map: buffer, %hit_cnt: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -2676,7 +3051,24 @@ kernel.def @fused_moe_down_combine_addsh_iq4_xs_dp4a_t4_hyb() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %bt, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %bt : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %bt, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%dw_gtt: buffer, %dw_v: buffer, %pair_lut: buffer, %slot_map: buffer, %topk_ids: buffer, %topk_w: buffer, %q8_inter: buffer, %sh_out: buffer, %out_y: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -2806,7 +3198,24 @@ kernel.def @fused_moe_gu_swiglu_q4_k_dp4a_t4_hyb_cnt() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %bt) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %bt : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %bt) workgroup_size(%wg, %u, %u) : index
 } launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %slot_map: buffer, %hit_cnt: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -2933,7 +3342,24 @@ kernel.def @fused_moe_down_combine_addsh_q4_k_dp4a_t4_hyb() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %bt, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %bt : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %bt, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%dw_gtt: buffer, %dw_v: buffer, %slot_map: buffer, %topk_ids: buffer, %topk_w: buffer, %q8_inter: buffer, %sh_out: buffer, %out_y: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index
@@ -3054,7 +3480,24 @@ kernel.def @fused_moe_gu_swiglu_q5_k_dp4a_t4_hyb_cnt() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %topk, %bt) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %topk : index
+  %gxyz_pg = index.mul %gxy_pg, %bt : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %topk, %bt) workgroup_size(%wg, %u, %u) : index
 } launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %slot_map: buffer, %hit_cnt: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
@@ -3180,7 +3623,24 @@ kernel.def @fused_moe_down_combine_addsh_q5_k_dp4a_t4_hyb() {
   %spw_m1 = index.sub %spw, %u : index
   %rp = index.add %rows, %spw_m1 : index
   %gx = index.div %rp, %spw : index
-  kernel.launch.config workgroups(%gx, %bt, %u) workgroup_size(%wg, %u, %u) : index
+  %pad_en_pg = config.get @mk.pad_gx : index
+  %c0_pg = index.constant 0 : index
+  %c1_pg = index.constant 1 : index
+  %c256_pg = index.constant 256 : index
+  %c65536_pg = index.constant 65536 : index
+  %pad_on_pg = index.cmp ne, %pad_en_pg, %c0_pg : index
+  %grem256_pg = index.rem %gx, %c256_pg : index
+  %hit256_pg = index.cmp eq, %grem256_pg, %c0_pg : index
+  %gxy_pg = index.mul %gx, %bt : index
+  %gxyz_pg = index.mul %gxy_pg, %u : index
+  %gtot_pg = index.mul %gxyz_pg, %wg : index
+  %grem64k_pg = index.rem %gtot_pg, %c65536_pg : index
+  %hit64k_pg = index.cmp eq, %grem64k_pg, %c0_pg : index
+  %hit_any_pg = scalar.ori %hit256_pg, %hit64k_pg : i1
+  %do_pad_pg = scalar.andi %pad_on_pg, %hit_any_pg : i1
+  %gx_inc_pg = index.add %gx, %c1_pg : index
+  %gx_pad = scf.select %do_pad_pg, %gx_inc_pg, %gx : index
+  kernel.launch.config workgroups(%gx_pad, %bt, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%dw_gtt: buffer, %dw_v: buffer, %slot_map: buffer, %topk_ids: buffer, %topk_w: buffer, %q8_inter: buffer, %sh_out: buffer, %out_y: buffer) {
   %base = index.constant 0 : offset
   %p_d = index.constant 2 : index

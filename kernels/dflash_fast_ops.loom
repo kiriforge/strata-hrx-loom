@@ -41,27 +41,435 @@ kernel.def @df_rmsnorm_f32_f16_batch() {
     %o16v = buffer.view %o16_na[%base] : buffer -> view<[%max_m]x[%dim]xf16>
     %pv = buffer.view %p_na[%base] : buffer -> view<1xf32>
     %eps = view.load %pv[%c0] : view<1xf32> -> f32
-    %ss = scf.for %i = [%tid to %dim step %wg](%acc = %zero : f32) -> (f32) {
-      %v = view.load %xv[%tok, %i] : view<[%max_m]x[%dim]xf32> -> f32
-      %sq = scalar.mulf<contract> %v, %v : f32
-      %na = scalar.addf<reassoc|contract> %acc, %sq : f32
-      scf.yield %na : f32
-    }
-    %tot = kernel.workgroup.reduce<addf> %ss : f32
     %dim_i = index.cast %dim : index to i32
     %dim_f = scalar.sitofp %dim_i : i32 to f32
-    %mean = scalar.divf %tot, %dim_f : f32
-    %ve = scalar.addf %mean, %eps : f32
-    %rms = scalar.sqrtf %ve : f32
-    %inv = scalar.divf %one, %rms : f32
-    scf.for %i = [%tid to %dim step %wg] {
-      %v = view.load %xv[%tok, %i] : view<[%max_m]x[%dim]xf32> -> f32
-      %g = view.load %wv[%i] : view<[%dim]xf32> -> f32
-      %vn = scalar.mulf %v, %inv : f32
-      %y = scalar.mulf %vn, %g : f32
-      view.store %y, %o32v[%tok, %i] : f32, view<[%max_m]x[%dim]xf32>
-      %yh = scalar.fptrunc %y : f32 to f16
-      view.store %yh, %o16v[%tok, %i] : f16, view<[%max_m]x[%dim]xf16>
+    %c8 = index.constant 8 : index
+    %c26 = index.constant 26 : index
+    %wg2 = index.add %wg, %wg : index
+    %wg3 = index.add %wg2, %wg : index
+    %wg4 = index.add %wg2, %wg2 : index
+    %wg5 = index.add %wg4, %wg : index
+    %wg6 = index.add %wg4, %wg2 : index
+    %wg7 = index.add %wg4, %wg3 : index
+    %wg8 = index.mul %wg, %c8 : index
+    %wg26 = index.mul %wg, %c26 : index
+    %is_26x = index.cmp eq, %dim, %wg26 : index
+    scf.if %is_26x {
+      // 1-pass register-resident path for default dim = 26 * wg (6656, wg=256).
+      // Pre-issue x loads in 8-load-in-flight batches to eliminate 2nd-pass reloads.
+      %i1  = index.add %tid, %wg : index
+      %i2  = index.add %tid, %wg2 : index
+      %i3  = index.add %tid, %wg3 : index
+      %i4  = index.add %tid, %wg4 : index
+      %i5  = index.add %tid, %wg5 : index
+      %i6  = index.add %tid, %wg6 : index
+      %i7  = index.add %tid, %wg7 : index
+      %i8  = index.add %tid, %wg8 : index
+      %i9  = index.add %i8, %wg : index
+      %i10 = index.add %i8, %wg2 : index
+      %i11 = index.add %i8, %wg3 : index
+      %i12 = index.add %i8, %wg4 : index
+      %i13 = index.add %i8, %wg5 : index
+      %i14 = index.add %i8, %wg6 : index
+      %i15 = index.add %i8, %wg7 : index
+      %i16 = index.add %i8, %wg8 : index
+      %i17 = index.add %i16, %wg : index
+      %i18 = index.add %i16, %wg2 : index
+      %i19 = index.add %i16, %wg3 : index
+      %i20 = index.add %i16, %wg4 : index
+      %i21 = index.add %i16, %wg5 : index
+      %i22 = index.add %i16, %wg6 : index
+      %i23 = index.add %i16, %wg7 : index
+      %i24 = index.add %i16, %wg8 : index
+      %i25 = index.add %i24, %wg : index
+
+      %v0  = view.load %xv[%tok, %tid] : view<[%max_m]x[%dim]xf32> -> f32
+      %v1  = view.load %xv[%tok, %i1]  : view<[%max_m]x[%dim]xf32> -> f32
+      %v2  = view.load %xv[%tok, %i2]  : view<[%max_m]x[%dim]xf32> -> f32
+      %v3  = view.load %xv[%tok, %i3]  : view<[%max_m]x[%dim]xf32> -> f32
+      %v4  = view.load %xv[%tok, %i4]  : view<[%max_m]x[%dim]xf32> -> f32
+      %v5  = view.load %xv[%tok, %i5]  : view<[%max_m]x[%dim]xf32> -> f32
+      %v6  = view.load %xv[%tok, %i6]  : view<[%max_m]x[%dim]xf32> -> f32
+      %v7  = view.load %xv[%tok, %i7]  : view<[%max_m]x[%dim]xf32> -> f32
+      %v8  = view.load %xv[%tok, %i8]  : view<[%max_m]x[%dim]xf32> -> f32
+      %v9  = view.load %xv[%tok, %i9]  : view<[%max_m]x[%dim]xf32> -> f32
+      %v10 = view.load %xv[%tok, %i10] : view<[%max_m]x[%dim]xf32> -> f32
+      %v11 = view.load %xv[%tok, %i11] : view<[%max_m]x[%dim]xf32> -> f32
+      %v12 = view.load %xv[%tok, %i12] : view<[%max_m]x[%dim]xf32> -> f32
+      %v13 = view.load %xv[%tok, %i13] : view<[%max_m]x[%dim]xf32> -> f32
+      %v14 = view.load %xv[%tok, %i14] : view<[%max_m]x[%dim]xf32> -> f32
+      %v15 = view.load %xv[%tok, %i15] : view<[%max_m]x[%dim]xf32> -> f32
+      %v16 = view.load %xv[%tok, %i16] : view<[%max_m]x[%dim]xf32> -> f32
+      %v17 = view.load %xv[%tok, %i17] : view<[%max_m]x[%dim]xf32> -> f32
+      %v18 = view.load %xv[%tok, %i18] : view<[%max_m]x[%dim]xf32> -> f32
+      %v19 = view.load %xv[%tok, %i19] : view<[%max_m]x[%dim]xf32> -> f32
+      %v20 = view.load %xv[%tok, %i20] : view<[%max_m]x[%dim]xf32> -> f32
+      %v21 = view.load %xv[%tok, %i21] : view<[%max_m]x[%dim]xf32> -> f32
+      %v22 = view.load %xv[%tok, %i22] : view<[%max_m]x[%dim]xf32> -> f32
+      %v23 = view.load %xv[%tok, %i23] : view<[%max_m]x[%dim]xf32> -> f32
+      %v24 = view.load %xv[%tok, %i24] : view<[%max_m]x[%dim]xf32> -> f32
+      %v25 = view.load %xv[%tok, %i25] : view<[%max_m]x[%dim]xf32> -> f32
+
+      // 8 split accumulators (row_squares pattern)
+      %p0  = scalar.mulf<contract> %v0, %v0 : f32
+      %p1  = scalar.mulf<contract> %v1, %v1 : f32
+      %p2  = scalar.mulf<contract> %v2, %v2 : f32
+      %p3  = scalar.mulf<contract> %v3, %v3 : f32
+      %p4  = scalar.mulf<contract> %v4, %v4 : f32
+      %p5  = scalar.mulf<contract> %v5, %v5 : f32
+      %p6  = scalar.mulf<contract> %v6, %v6 : f32
+      %p7  = scalar.mulf<contract> %v7, %v7 : f32
+      %p8  = scalar.mulf<contract> %v8, %v8 : f32
+      %p9  = scalar.mulf<contract> %v9, %v9 : f32
+      %p10 = scalar.mulf<contract> %v10, %v10 : f32
+      %p11 = scalar.mulf<contract> %v11, %v11 : f32
+      %p12 = scalar.mulf<contract> %v12, %v12 : f32
+      %p13 = scalar.mulf<contract> %v13, %v13 : f32
+      %p14 = scalar.mulf<contract> %v14, %v14 : f32
+      %p15 = scalar.mulf<contract> %v15, %v15 : f32
+      %p16 = scalar.mulf<contract> %v16, %v16 : f32
+      %p17 = scalar.mulf<contract> %v17, %v17 : f32
+      %p18 = scalar.mulf<contract> %v18, %v18 : f32
+      %p19 = scalar.mulf<contract> %v19, %v19 : f32
+      %p20 = scalar.mulf<contract> %v20, %v20 : f32
+      %p21 = scalar.mulf<contract> %v21, %v21 : f32
+      %p22 = scalar.mulf<contract> %v22, %v22 : f32
+      %p23 = scalar.mulf<contract> %v23, %v23 : f32
+      %p24 = scalar.mulf<contract> %v24, %v24 : f32
+      %p25 = scalar.mulf<contract> %v25, %v25 : f32
+
+      %a0_1 = scalar.addf<reassoc|contract> %p0, %p8 : f32
+      %a0_2 = scalar.addf<reassoc|contract> %p16, %p24 : f32
+      %a0   = scalar.addf<reassoc|contract> %a0_1, %a0_2 : f32
+      %a1_1 = scalar.addf<reassoc|contract> %p1, %p9 : f32
+      %a1_2 = scalar.addf<reassoc|contract> %p17, %p25 : f32
+      %a1   = scalar.addf<reassoc|contract> %a1_1, %a1_2 : f32
+      %a2_1 = scalar.addf<reassoc|contract> %p2, %p10 : f32
+      %a2   = scalar.addf<reassoc|contract> %a2_1, %p18 : f32
+      %a3_1 = scalar.addf<reassoc|contract> %p3, %p11 : f32
+      %a3   = scalar.addf<reassoc|contract> %a3_1, %p19 : f32
+      %a4_1 = scalar.addf<reassoc|contract> %p4, %p12 : f32
+      %a4   = scalar.addf<reassoc|contract> %a4_1, %p20 : f32
+      %a5_1 = scalar.addf<reassoc|contract> %p5, %p13 : f32
+      %a5   = scalar.addf<reassoc|contract> %a5_1, %p21 : f32
+      %a6_1 = scalar.addf<reassoc|contract> %p6, %p14 : f32
+      %a6   = scalar.addf<reassoc|contract> %a6_1, %p22 : f32
+      %a7_1 = scalar.addf<reassoc|contract> %p7, %p15 : f32
+      %a7   = scalar.addf<reassoc|contract> %a7_1, %p23 : f32
+
+      %s01 = scalar.addf<reassoc|contract> %a0, %a1 : f32
+      %s23 = scalar.addf<reassoc|contract> %a2, %a3 : f32
+      %s45 = scalar.addf<reassoc|contract> %a4, %a5 : f32
+      %s67 = scalar.addf<reassoc|contract> %a6, %a7 : f32
+      %s03 = scalar.addf<reassoc|contract> %s01, %s23 : f32
+      %s47 = scalar.addf<reassoc|contract> %s45, %s67 : f32
+      %ss  = scalar.addf<reassoc|contract> %s03, %s47 : f32
+
+      %tot = kernel.workgroup.reduce<addf> %ss : f32
+      %mean = scalar.divf %tot, %dim_f : f32
+      %ve = scalar.addf %mean, %eps : f32
+      %rms = scalar.sqrtf %ve : f32
+      %inv = scalar.divf %one, %rms : f32
+
+      // Batch 0: 8-load-in-flight weight preload + f32/f16 store
+      %g0 = view.load %wv[%tid] : view<[%dim]xf32> -> f32
+      %g1 = view.load %wv[%i1] : view<[%dim]xf32> -> f32
+      %g2 = view.load %wv[%i2] : view<[%dim]xf32> -> f32
+      %g3 = view.load %wv[%i3] : view<[%dim]xf32> -> f32
+      %g4 = view.load %wv[%i4] : view<[%dim]xf32> -> f32
+      %g5 = view.load %wv[%i5] : view<[%dim]xf32> -> f32
+      %g6 = view.load %wv[%i6] : view<[%dim]xf32> -> f32
+      %g7 = view.load %wv[%i7] : view<[%dim]xf32> -> f32
+      %y0 = scalar.mulf %v0, %inv : f32
+      %z0 = scalar.mulf %y0, %g0 : f32
+      view.store %z0, %o32v[%tok, %tid] : f32, view<[%max_m]x[%dim]xf32>
+      %h0 = scalar.fptrunc %z0 : f32 to f16
+      view.store %h0, %o16v[%tok, %tid] : f16, view<[%max_m]x[%dim]xf16>
+      %y1 = scalar.mulf %v1, %inv : f32
+      %z1 = scalar.mulf %y1, %g1 : f32
+      view.store %z1, %o32v[%tok, %i1] : f32, view<[%max_m]x[%dim]xf32>
+      %h1 = scalar.fptrunc %z1 : f32 to f16
+      view.store %h1, %o16v[%tok, %i1] : f16, view<[%max_m]x[%dim]xf16>
+      %y2 = scalar.mulf %v2, %inv : f32
+      %z2 = scalar.mulf %y2, %g2 : f32
+      view.store %z2, %o32v[%tok, %i2] : f32, view<[%max_m]x[%dim]xf32>
+      %h2 = scalar.fptrunc %z2 : f32 to f16
+      view.store %h2, %o16v[%tok, %i2] : f16, view<[%max_m]x[%dim]xf16>
+      %y3 = scalar.mulf %v3, %inv : f32
+      %z3 = scalar.mulf %y3, %g3 : f32
+      view.store %z3, %o32v[%tok, %i3] : f32, view<[%max_m]x[%dim]xf32>
+      %h3 = scalar.fptrunc %z3 : f32 to f16
+      view.store %h3, %o16v[%tok, %i3] : f16, view<[%max_m]x[%dim]xf16>
+      %y4 = scalar.mulf %v4, %inv : f32
+      %z4 = scalar.mulf %y4, %g4 : f32
+      view.store %z4, %o32v[%tok, %i4] : f32, view<[%max_m]x[%dim]xf32>
+      %h4 = scalar.fptrunc %z4 : f32 to f16
+      view.store %h4, %o16v[%tok, %i4] : f16, view<[%max_m]x[%dim]xf16>
+      %y5 = scalar.mulf %v5, %inv : f32
+      %z5 = scalar.mulf %y5, %g5 : f32
+      view.store %z5, %o32v[%tok, %i5] : f32, view<[%max_m]x[%dim]xf32>
+      %h5 = scalar.fptrunc %z5 : f32 to f16
+      view.store %h5, %o16v[%tok, %i5] : f16, view<[%max_m]x[%dim]xf16>
+      %y6 = scalar.mulf %v6, %inv : f32
+      %z6 = scalar.mulf %y6, %g6 : f32
+      view.store %z6, %o32v[%tok, %i6] : f32, view<[%max_m]x[%dim]xf32>
+      %h6 = scalar.fptrunc %z6 : f32 to f16
+      view.store %h6, %o16v[%tok, %i6] : f16, view<[%max_m]x[%dim]xf16>
+      %y7 = scalar.mulf %v7, %inv : f32
+      %z7 = scalar.mulf %y7, %g7 : f32
+      view.store %z7, %o32v[%tok, %i7] : f32, view<[%max_m]x[%dim]xf32>
+      %h7 = scalar.fptrunc %z7 : f32 to f16
+      view.store %h7, %o16v[%tok, %i7] : f16, view<[%max_m]x[%dim]xf16>
+
+      // Batch 1: 8-load-in-flight weight preload + f32/f16 store
+      %g8  = view.load %wv[%i8]  : view<[%dim]xf32> -> f32
+      %g9  = view.load %wv[%i9]  : view<[%dim]xf32> -> f32
+      %g10 = view.load %wv[%i10] : view<[%dim]xf32> -> f32
+      %g11 = view.load %wv[%i11] : view<[%dim]xf32> -> f32
+      %g12 = view.load %wv[%i12] : view<[%dim]xf32> -> f32
+      %g13 = view.load %wv[%i13] : view<[%dim]xf32> -> f32
+      %g14 = view.load %wv[%i14] : view<[%dim]xf32> -> f32
+      %g15 = view.load %wv[%i15] : view<[%dim]xf32> -> f32
+      %y8  = scalar.mulf %v8, %inv : f32
+      %z8  = scalar.mulf %y8, %g8 : f32
+      view.store %z8, %o32v[%tok, %i8] : f32, view<[%max_m]x[%dim]xf32>
+      %h8  = scalar.fptrunc %z8 : f32 to f16
+      view.store %h8, %o16v[%tok, %i8] : f16, view<[%max_m]x[%dim]xf16>
+      %y9  = scalar.mulf %v9, %inv : f32
+      %z9  = scalar.mulf %y9, %g9 : f32
+      view.store %z9, %o32v[%tok, %i9] : f32, view<[%max_m]x[%dim]xf32>
+      %h9  = scalar.fptrunc %z9 : f32 to f16
+      view.store %h9, %o16v[%tok, %i9] : f16, view<[%max_m]x[%dim]xf16>
+      %y10 = scalar.mulf %v10, %inv : f32
+      %z10 = scalar.mulf %y10, %g10 : f32
+      view.store %z10, %o32v[%tok, %i10] : f32, view<[%max_m]x[%dim]xf32>
+      %h10 = scalar.fptrunc %z10 : f32 to f16
+      view.store %h10, %o16v[%tok, %i10] : f16, view<[%max_m]x[%dim]xf16>
+      %y11 = scalar.mulf %v11, %inv : f32
+      %z11 = scalar.mulf %y11, %g11 : f32
+      view.store %z11, %o32v[%tok, %i11] : f32, view<[%max_m]x[%dim]xf32>
+      %h11 = scalar.fptrunc %z11 : f32 to f16
+      view.store %h11, %o16v[%tok, %i11] : f16, view<[%max_m]x[%dim]xf16>
+      %y12 = scalar.mulf %v12, %inv : f32
+      %z12 = scalar.mulf %y12, %g12 : f32
+      view.store %z12, %o32v[%tok, %i12] : f32, view<[%max_m]x[%dim]xf32>
+      %h12 = scalar.fptrunc %z12 : f32 to f16
+      view.store %h12, %o16v[%tok, %i12] : f16, view<[%max_m]x[%dim]xf16>
+      %y13 = scalar.mulf %v13, %inv : f32
+      %z13 = scalar.mulf %y13, %g13 : f32
+      view.store %z13, %o32v[%tok, %i13] : f32, view<[%max_m]x[%dim]xf32>
+      %h13 = scalar.fptrunc %z13 : f32 to f16
+      view.store %h13, %o16v[%tok, %i13] : f16, view<[%max_m]x[%dim]xf16>
+      %y14 = scalar.mulf %v14, %inv : f32
+      %z14 = scalar.mulf %y14, %g14 : f32
+      view.store %z14, %o32v[%tok, %i14] : f32, view<[%max_m]x[%dim]xf32>
+      %h14 = scalar.fptrunc %z14 : f32 to f16
+      view.store %h14, %o16v[%tok, %i14] : f16, view<[%max_m]x[%dim]xf16>
+      %y15 = scalar.mulf %v15, %inv : f32
+      %z15 = scalar.mulf %y15, %g15 : f32
+      view.store %z15, %o32v[%tok, %i15] : f32, view<[%max_m]x[%dim]xf32>
+      %h15 = scalar.fptrunc %z15 : f32 to f16
+      view.store %h15, %o16v[%tok, %i15] : f16, view<[%max_m]x[%dim]xf16>
+
+      // Batch 2: 8-load-in-flight weight preload + f32/f16 store
+      %g16 = view.load %wv[%i16] : view<[%dim]xf32> -> f32
+      %g17 = view.load %wv[%i17] : view<[%dim]xf32> -> f32
+      %g18 = view.load %wv[%i18] : view<[%dim]xf32> -> f32
+      %g19 = view.load %wv[%i19] : view<[%dim]xf32> -> f32
+      %g20 = view.load %wv[%i20] : view<[%dim]xf32> -> f32
+      %g21 = view.load %wv[%i21] : view<[%dim]xf32> -> f32
+      %g22 = view.load %wv[%i22] : view<[%dim]xf32> -> f32
+      %g23 = view.load %wv[%i23] : view<[%dim]xf32> -> f32
+      %y16 = scalar.mulf %v16, %inv : f32
+      %z16 = scalar.mulf %y16, %g16 : f32
+      view.store %z16, %o32v[%tok, %i16] : f32, view<[%max_m]x[%dim]xf32>
+      %h16 = scalar.fptrunc %z16 : f32 to f16
+      view.store %h16, %o16v[%tok, %i16] : f16, view<[%max_m]x[%dim]xf16>
+      %y17 = scalar.mulf %v17, %inv : f32
+      %z17 = scalar.mulf %y17, %g17 : f32
+      view.store %z17, %o32v[%tok, %i17] : f32, view<[%max_m]x[%dim]xf32>
+      %h17 = scalar.fptrunc %z17 : f32 to f16
+      view.store %h17, %o16v[%tok, %i17] : f16, view<[%max_m]x[%dim]xf16>
+      %y18 = scalar.mulf %v18, %inv : f32
+      %z18 = scalar.mulf %y18, %g18 : f32
+      view.store %z18, %o32v[%tok, %i18] : f32, view<[%max_m]x[%dim]xf32>
+      %h18 = scalar.fptrunc %z18 : f32 to f16
+      view.store %h18, %o16v[%tok, %i18] : f16, view<[%max_m]x[%dim]xf16>
+      %y19 = scalar.mulf %v19, %inv : f32
+      %z19 = scalar.mulf %y19, %g19 : f32
+      view.store %z19, %o32v[%tok, %i19] : f32, view<[%max_m]x[%dim]xf32>
+      %h19 = scalar.fptrunc %z19 : f32 to f16
+      view.store %h19, %o16v[%tok, %i19] : f16, view<[%max_m]x[%dim]xf16>
+      %y20 = scalar.mulf %v20, %inv : f32
+      %z20 = scalar.mulf %y20, %g20 : f32
+      view.store %z20, %o32v[%tok, %i20] : f32, view<[%max_m]x[%dim]xf32>
+      %h20 = scalar.fptrunc %z20 : f32 to f16
+      view.store %h20, %o16v[%tok, %i20] : f16, view<[%max_m]x[%dim]xf16>
+      %y21 = scalar.mulf %v21, %inv : f32
+      %z21 = scalar.mulf %y21, %g21 : f32
+      view.store %z21, %o32v[%tok, %i21] : f32, view<[%max_m]x[%dim]xf32>
+      %h21 = scalar.fptrunc %z21 : f32 to f16
+      view.store %h21, %o16v[%tok, %i21] : f16, view<[%max_m]x[%dim]xf16>
+      %y22 = scalar.mulf %v22, %inv : f32
+      %z22 = scalar.mulf %y22, %g22 : f32
+      view.store %z22, %o32v[%tok, %i22] : f32, view<[%max_m]x[%dim]xf32>
+      %h22 = scalar.fptrunc %z22 : f32 to f16
+      view.store %h22, %o16v[%tok, %i22] : f16, view<[%max_m]x[%dim]xf16>
+      %y23 = scalar.mulf %v23, %inv : f32
+      %z23 = scalar.mulf %y23, %g23 : f32
+      view.store %z23, %o32v[%tok, %i23] : f32, view<[%max_m]x[%dim]xf32>
+      %h23 = scalar.fptrunc %z23 : f32 to f16
+      view.store %h23, %o16v[%tok, %i23] : f16, view<[%max_m]x[%dim]xf16>
+
+      // Tail (2 elems)
+      %g24 = view.load %wv[%i24] : view<[%dim]xf32> -> f32
+      %g25 = view.load %wv[%i25] : view<[%dim]xf32> -> f32
+      %y24 = scalar.mulf %v24, %inv : f32
+      %z24 = scalar.mulf %y24, %g24 : f32
+      view.store %z24, %o32v[%tok, %i24] : f32, view<[%max_m]x[%dim]xf32>
+      %h24 = scalar.fptrunc %z24 : f32 to f16
+      view.store %h24, %o16v[%tok, %i24] : f16, view<[%max_m]x[%dim]xf16>
+      %y25 = scalar.mulf %v25, %inv : f32
+      %z25 = scalar.mulf %y25, %g25 : f32
+      view.store %z25, %o32v[%tok, %i25] : f32, view<[%max_m]x[%dim]xf32>
+      %h25 = scalar.fptrunc %z25 : f32 to f16
+      view.store %h25, %o16v[%tok, %i25] : f16, view<[%max_m]x[%dim]xf16>
+    } else {
+      // Generic 8-load-in-flight fallback with 8 split accumulators + tail
+      %n8 = index.div %dim, %wg8 : index
+      %vec_end = index.mul %n8, %wg8 : index
+      %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7 = scf.for %b = [%c0 to %vec_end step %wg8](
+        %acc0 = %zero : f32, %acc1 = %zero : f32, %acc2 = %zero : f32, %acc3 = %zero : f32,
+        %acc4 = %zero : f32, %acc5 = %zero : f32, %acc6 = %zero : f32, %acc7 = %zero : f32
+      ) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+        %i0 = index.add %b, %tid : index
+        %i1 = index.add %i0, %wg : index
+        %i2 = index.add %i1, %wg : index
+        %i3 = index.add %i2, %wg : index
+        %i4 = index.add %i3, %wg : index
+        %i5 = index.add %i4, %wg : index
+        %i6 = index.add %i5, %wg : index
+        %i7 = index.add %i6, %wg : index
+        %v0 = view.load %xv[%tok, %i0] : view<[%max_m]x[%dim]xf32> -> f32
+        %v1 = view.load %xv[%tok, %i1] : view<[%max_m]x[%dim]xf32> -> f32
+        %v2 = view.load %xv[%tok, %i2] : view<[%max_m]x[%dim]xf32> -> f32
+        %v3 = view.load %xv[%tok, %i3] : view<[%max_m]x[%dim]xf32> -> f32
+        %v4 = view.load %xv[%tok, %i4] : view<[%max_m]x[%dim]xf32> -> f32
+        %v5 = view.load %xv[%tok, %i5] : view<[%max_m]x[%dim]xf32> -> f32
+        %v6 = view.load %xv[%tok, %i6] : view<[%max_m]x[%dim]xf32> -> f32
+        %v7 = view.load %xv[%tok, %i7] : view<[%max_m]x[%dim]xf32> -> f32
+        %q0 = scalar.mulf<contract> %v0, %v0 : f32
+        %q1 = scalar.mulf<contract> %v1, %v1 : f32
+        %q2 = scalar.mulf<contract> %v2, %v2 : f32
+        %q3 = scalar.mulf<contract> %v3, %v3 : f32
+        %q4 = scalar.mulf<contract> %v4, %v4 : f32
+        %q5 = scalar.mulf<contract> %v5, %v5 : f32
+        %q6 = scalar.mulf<contract> %v6, %v6 : f32
+        %q7 = scalar.mulf<contract> %v7, %v7 : f32
+        %n0 = scalar.addf<reassoc|contract> %acc0, %q0 : f32
+        %n1 = scalar.addf<reassoc|contract> %acc1, %q1 : f32
+        %n2 = scalar.addf<reassoc|contract> %acc2, %q2 : f32
+        %n3 = scalar.addf<reassoc|contract> %acc3, %q3 : f32
+        %n4 = scalar.addf<reassoc|contract> %acc4, %q4 : f32
+        %n5 = scalar.addf<reassoc|contract> %acc5, %q5 : f32
+        %n6 = scalar.addf<reassoc|contract> %acc6, %q6 : f32
+        %n7 = scalar.addf<reassoc|contract> %acc7, %q7 : f32
+        scf.yield %n0, %n1, %n2, %n3, %n4, %n5, %n6, %n7 : f32, f32, f32, f32, f32, f32, f32, f32
+      }
+      %s01 = scalar.addf<reassoc|contract> %a0, %a1 : f32
+      %s23 = scalar.addf<reassoc|contract> %a2, %a3 : f32
+      %s45 = scalar.addf<reassoc|contract> %a4, %a5 : f32
+      %s67 = scalar.addf<reassoc|contract> %a6, %a7 : f32
+      %s03 = scalar.addf<reassoc|contract> %s01, %s23 : f32
+      %s47 = scalar.addf<reassoc|contract> %s45, %s67 : f32
+      %ss_main = scalar.addf<reassoc|contract> %s03, %s47 : f32
+      %rem_start = index.add %vec_end, %tid : index
+      %ss = scf.for %i = [%rem_start to %dim step %wg](%acc = %ss_main : f32) -> (f32) {
+        %v = view.load %xv[%tok, %i] : view<[%max_m]x[%dim]xf32> -> f32
+        %sq = scalar.mulf<contract> %v, %v : f32
+        %na = scalar.addf<reassoc|contract> %acc, %sq : f32
+        scf.yield %na : f32
+      }
+      %tot = kernel.workgroup.reduce<addf> %ss : f32
+      %mean = scalar.divf %tot, %dim_f : f32
+      %ve = scalar.addf %mean, %eps : f32
+      %rms = scalar.sqrtf %ve : f32
+      %inv = scalar.divf %one, %rms : f32
+      scf.for %b = [%c0 to %vec_end step %wg8] {
+        %i0 = index.add %b, %tid : index
+        %i1 = index.add %i0, %wg : index
+        %i2 = index.add %i1, %wg : index
+        %i3 = index.add %i2, %wg : index
+        %i4 = index.add %i3, %wg : index
+        %i5 = index.add %i4, %wg : index
+        %i6 = index.add %i5, %wg : index
+        %i7 = index.add %i6, %wg : index
+        %v0 = view.load %xv[%tok, %i0] : view<[%max_m]x[%dim]xf32> -> f32
+        %v1 = view.load %xv[%tok, %i1] : view<[%max_m]x[%dim]xf32> -> f32
+        %v2 = view.load %xv[%tok, %i2] : view<[%max_m]x[%dim]xf32> -> f32
+        %v3 = view.load %xv[%tok, %i3] : view<[%max_m]x[%dim]xf32> -> f32
+        %v4 = view.load %xv[%tok, %i4] : view<[%max_m]x[%dim]xf32> -> f32
+        %v5 = view.load %xv[%tok, %i5] : view<[%max_m]x[%dim]xf32> -> f32
+        %v6 = view.load %xv[%tok, %i6] : view<[%max_m]x[%dim]xf32> -> f32
+        %v7 = view.load %xv[%tok, %i7] : view<[%max_m]x[%dim]xf32> -> f32
+        %g0 = view.load %wv[%i0] : view<[%dim]xf32> -> f32
+        %g1 = view.load %wv[%i1] : view<[%dim]xf32> -> f32
+        %g2 = view.load %wv[%i2] : view<[%dim]xf32> -> f32
+        %g3 = view.load %wv[%i3] : view<[%dim]xf32> -> f32
+        %g4 = view.load %wv[%i4] : view<[%dim]xf32> -> f32
+        %g5 = view.load %wv[%i5] : view<[%dim]xf32> -> f32
+        %g6 = view.load %wv[%i6] : view<[%dim]xf32> -> f32
+        %g7 = view.load %wv[%i7] : view<[%dim]xf32> -> f32
+        %y0 = scalar.mulf %v0, %inv : f32
+        %z0 = scalar.mulf %y0, %g0 : f32
+        view.store %z0, %o32v[%tok, %i0] : f32, view<[%max_m]x[%dim]xf32>
+        %h0 = scalar.fptrunc %z0 : f32 to f16
+        view.store %h0, %o16v[%tok, %i0] : f16, view<[%max_m]x[%dim]xf16>
+        %y1 = scalar.mulf %v1, %inv : f32
+        %z1 = scalar.mulf %y1, %g1 : f32
+        view.store %z1, %o32v[%tok, %i1] : f32, view<[%max_m]x[%dim]xf32>
+        %h1 = scalar.fptrunc %z1 : f32 to f16
+        view.store %h1, %o16v[%tok, %i1] : f16, view<[%max_m]x[%dim]xf16>
+        %y2 = scalar.mulf %v2, %inv : f32
+        %z2 = scalar.mulf %y2, %g2 : f32
+        view.store %z2, %o32v[%tok, %i2] : f32, view<[%max_m]x[%dim]xf32>
+        %h2 = scalar.fptrunc %z2 : f32 to f16
+        view.store %h2, %o16v[%tok, %i2] : f16, view<[%max_m]x[%dim]xf16>
+        %y3 = scalar.mulf %v3, %inv : f32
+        %z3 = scalar.mulf %y3, %g3 : f32
+        view.store %z3, %o32v[%tok, %i3] : f32, view<[%max_m]x[%dim]xf32>
+        %h3 = scalar.fptrunc %z3 : f32 to f16
+        view.store %h3, %o16v[%tok, %i3] : f16, view<[%max_m]x[%dim]xf16>
+        %y4 = scalar.mulf %v4, %inv : f32
+        %z4 = scalar.mulf %y4, %g4 : f32
+        view.store %z4, %o32v[%tok, %i4] : f32, view<[%max_m]x[%dim]xf32>
+        %h4 = scalar.fptrunc %z4 : f32 to f16
+        view.store %h4, %o16v[%tok, %i4] : f16, view<[%max_m]x[%dim]xf16>
+        %y5 = scalar.mulf %v5, %inv : f32
+        %z5 = scalar.mulf %y5, %g5 : f32
+        view.store %z5, %o32v[%tok, %i5] : f32, view<[%max_m]x[%dim]xf32>
+        %h5 = scalar.fptrunc %z5 : f32 to f16
+        view.store %h5, %o16v[%tok, %i5] : f16, view<[%max_m]x[%dim]xf16>
+        %y6 = scalar.mulf %v6, %inv : f32
+        %z6 = scalar.mulf %y6, %g6 : f32
+        view.store %z6, %o32v[%tok, %i6] : f32, view<[%max_m]x[%dim]xf32>
+        %h6 = scalar.fptrunc %z6 : f32 to f16
+        view.store %h6, %o16v[%tok, %i6] : f16, view<[%max_m]x[%dim]xf16>
+        %y7 = scalar.mulf %v7, %inv : f32
+        %z7 = scalar.mulf %y7, %g7 : f32
+        view.store %z7, %o32v[%tok, %i7] : f32, view<[%max_m]x[%dim]xf32>
+        %h7 = scalar.fptrunc %z7 : f32 to f16
+        view.store %h7, %o16v[%tok, %i7] : f16, view<[%max_m]x[%dim]xf16>
+      }
+      scf.for %i = [%rem_start to %dim step %wg] {
+        %v = view.load %xv[%tok, %i] : view<[%max_m]x[%dim]xf32> -> f32
+        %g = view.load %wv[%i] : view<[%dim]xf32> -> f32
+        %vn = scalar.mulf %v, %inv : f32
+        %y = scalar.mulf %vn, %g : f32
+        view.store %y, %o32v[%tok, %i] : f32, view<[%max_m]x[%dim]xf32>
+        %yh = scalar.fptrunc %y : f32 to f16
+        view.store %yh, %o16v[%tok, %i] : f16, view<[%max_m]x[%dim]xf16>
+      }
     }
   }
   kernel.return

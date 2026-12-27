@@ -168,6 +168,68 @@ kernel.def @hc_rmsnorm_q8_1_t4() {
   kernel.return
 }
 
+// Fused Broadcast (emb[4, 2048] -> R[4, 4, 2048]) + HC RMSNorm + Q8_1 (T=4)
+// Matches @hc_rmsnorm_q8_1_t4 exactly (bx=c, by=t, wg=1024, 2 elems/thread).
+kernel.def @broadcast_hc_rmsnorm_q8_1_t4() {
+  %u = index.constant 1 : index
+  %hc = config.get @qt.hc : index
+  %bt = config.get @qt.batch : index
+  %wg = index.constant 1024 : index
+  kernel.launch.config workgroups(%hc, %bt, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%emb_t4: buffer, %w: buffer, %R_t4: buffer, %xn_t4: buffer, %q8_out_t4: buffer) {
+  %base = index.constant 0 : offset
+  %c32 = index.constant 32 : index
+  %c1024 = index.constant 1024 : index
+  %hc = config.get @qt.hc : index
+  %dim = config.get @qt.n_embd : index
+  %c = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %nb_per_c = index.div %dim, %c32 : index
+  %nb_per_t = index.mul %hc, %nb_per_c : index
+  %q8_t = index.mul %t, %nb_per_t : index
+  %q8_c0 = index.mul %c, %nb_per_c : index
+  %q8_c = index.add %q8_t, %q8_c0 : index
+  %d1 = index.add %tid, %c1024 : index
+  %one = scalar.constant 1.0 : f32
+  %eps = scalar.constant 1e-6 : f32
+  %emb_na, %w_na, %r_na, %y_na, %q_na = buffer.assume.noalias %emb_t4, %w, %R_t4, %xn_t4, %q8_out_t4 : buffer, buffer, buffer, buffer, buffer
+  %ev = buffer.view %emb_na[%base] : buffer -> view<4x[%dim]xf32>
+  %wv = buffer.view %w_na[%base] : buffer -> view<[%hc]x[%dim]xf32>
+  %rv = buffer.view %r_na[%base] : buffer -> view<4x[%hc]x[%dim]xf32>
+  %yv = buffer.view %y_na[%base] : buffer -> view<4x[%hc]x[%dim]xf32>
+  %v0 = view.load %ev[%t, %tid] : view<4x[%dim]xf32> -> f32
+  %v1 = view.load %ev[%t, %d1] : view<4x[%dim]xf32> -> f32
+  view.store %v0, %rv[%t, %c, %tid] : f32, view<4x[%hc]x[%dim]xf32>
+  view.store %v1, %rv[%t, %c, %d1] : f32, view<4x[%hc]x[%dim]xf32>
+  %s0 = scalar.mulf<contract> %v0, %v0 : f32
+  %s1 = scalar.mulf<contract> %v1, %v1 : f32
+  %ss = scalar.addf<reassoc|contract> %s0, %s1 : f32
+  %tot = kernel.workgroup.reduce<addf> %ss : f32
+  %dim_i = index.cast %dim : index to i32
+  %dim_f = scalar.sitofp %dim_i : i32 to f32
+  %mean = scalar.divf %tot, %dim_f : f32
+  %ve = scalar.addf %mean, %eps : f32
+  %rms = scalar.sqrtf %ve : f32
+  %inv = scalar.divf %one, %rms : f32
+  %g0 = view.load %wv[%c, %tid] : view<[%hc]x[%dim]xf32> -> f32
+  %g1 = view.load %wv[%c, %d1] : view<[%hc]x[%dim]xf32> -> f32
+  %vn0 = scalar.mulf %v0, %inv : f32
+  %vn1 = scalar.mulf %v1, %inv : f32
+  %o0 = scalar.mulf %vn0, %g0 : f32
+  %o1 = scalar.mulf %vn1, %g1 : f32
+  view.store %o0, %yv[%t, %c, %tid] : f32, view<4x[%hc]x[%dim]xf32>
+  view.store %o1, %yv[%t, %c, %d1] : f32, view<4x[%hc]x[%dim]xf32>
+  %db0 = index.div %tid, %c32 : index
+  %db1 = index.div %d1, %c32 : index
+  %qb0 = index.add %q8_c, %db0 : index
+  %qb1 = index.add %q8_c, %db1 : index
+  func.call @qt_store_q8_1_warp(%q_na, %qb0, %lane, %o0) : (buffer, index, index, f32) -> ()
+  func.call @qt_store_q8_1_warp(%q_na, %qb1, %lane, %o1) : (buffer, index, index, f32) -> ()
+  kernel.return
+}
+
 kernel.def @fused_hc_write_rmsnorm_q8_1_t4() {
   %u = index.constant 1 : index
   %hc = config.get @qt.hc : index

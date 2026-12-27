@@ -1,0 +1,1026 @@
+// Qwen4 MTP 1-bit Sign Shortlist Kernels (Lossless 248K Vocab Draft lm_head Acceleration)
+// Ported from 9070XT-Qwen4-35B-A3B-EXL3 src/kernels/mtp_shortlist.hip for HRX-Loom (gfx12 / RDNA4 Wave32).
+//
+// Kernels (5 entries, target(@rdna4_w32)):
+//   1. @mtp_sl_wht_quant_x(%x, %xq, %xsum)
+//        1 WG x 256 threads. 128-elem block FWHT (lower 5 stages via subgroup.shuffle<xor>,
+//        upper 2 stages in-thread registers, 0 LDS, 0 barriers for FWHT) -> absmax -> INT8 quant
+//        to xq[512] (i32 = 2048 i8) + xsum[1] (i32).
+//   2. @mtp_sl_score_blocks(%signs, %row_scale, %xq, %xsum, %blk_scores)
+//        ceil(vocab/blk) WG x blk threads. 64 transposed sign words x xq via vector.dot4i<u8s8>
+//        -> (2*acc - xsum) * row_scale[col] -> WG maxnumf -> blk_scores[bx].
+//   3. @mtp_sl_select_topk_blocks(%blk_scores, %selected)
+//        1 WG x 256 threads. Monotonic u32 4-pass 8-bit Radix Select (desc) with deterministic
+//        ascending-ID tie-break -> selected[0..topk_blks-1]. LDS <= 2.1 KB.
+//   4. @mtp_sl_gemv_selected_q6k_argmax(%w, %q8, %selected, %arg_val, %arg_idx)
+//        topk_blks WG x 256 threads. Exact Q6_K DP4A GEMV on selected blocks only -> WG argmax
+//        (val desc, vocab id asc) -> arg_val[bx], arg_idx[bx].
+//   5. @mtp_sl_gemv_selected_q5k_argmax(%w, %q8, %selected, %arg_val, %arg_idx)
+//        Same structure for Q5_K.
+
+config.def @msl.vocab = 248320 : index
+config.def @msl.dim = 2048 : index
+config.def @msl.blk = 128 : index
+config.def @msl.topk_blks = 128 : index
+config.def @msl.bpr256 = 8 : index
+
+amdgpu.target<gfx12-generic> @rdna4_w32 {subgroup_size = 32}
+
+// ===========================================================================
+// Helpers: FWHT butterfly, f32 -> INT8 quant/pack, monotonic f32 -> u32 key
+// ===========================================================================
+
+// One XOR butterfly stage in registers via Wave32 subgroup shuffle<xor>.
+func.def inline @msl_fwht_stage_sg(%a: f32, %lane: i32, %s: i32) -> (f32) {
+  %c0_i = scalar.constant 0 : i32
+  %c32_i = scalar.constant 32 : i32
+  %b, %vld = kernel.subgroup.shuffle<xor> %a, %s, %c32_i : f32, i32, i32
+  %bit = scalar.andi %lane, %s : i32
+  %is_hi = scalar.cmpi ne, %bit, %c0_i : i32
+  %sum = scalar.addf %a, %b : f32
+  %dif = scalar.subf %b, %a : f32
+  %res = scf.select %is_hi, %dif, %sum : f32
+  func.return %res : f32
+}
+
+// Normalized 128-element FWHT for a Wave32 holding e = lane + 32*k (k = 0..3).
+// Lower 5 stages (s=1,2,4,8,16) use subgroup.shuffle<xor>; stages s=32,64 stay in registers.
+func.def inline @msl_fwht128_wave32(
+    %v0: f32, %v1: f32, %v2: f32, %v3: f32, %lane_i: i32) -> (f32, f32, f32, f32) {
+  %s1 = scalar.constant 1 : i32
+  %s2 = scalar.constant 2 : i32
+  %s4 = scalar.constant 4 : i32
+  %s8 = scalar.constant 8 : i32
+  %s16 = scalar.constant 16 : i32
+  %inv_sq = scalar.constant 0.08838834764831845 : f32
+
+  %a0_1 = func.call @msl_fwht_stage_sg(%v0, %lane_i, %s1) : (f32, i32, i32) -> (f32)
+  %a0_2 = func.call @msl_fwht_stage_sg(%a0_1, %lane_i, %s2) : (f32, i32, i32) -> (f32)
+  %a0_4 = func.call @msl_fwht_stage_sg(%a0_2, %lane_i, %s4) : (f32, i32, i32) -> (f32)
+  %a0_8 = func.call @msl_fwht_stage_sg(%a0_4, %lane_i, %s8) : (f32, i32, i32) -> (f32)
+  %a0 = func.call @msl_fwht_stage_sg(%a0_8, %lane_i, %s16) : (f32, i32, i32) -> (f32)
+
+  %a1_1 = func.call @msl_fwht_stage_sg(%v1, %lane_i, %s1) : (f32, i32, i32) -> (f32)
+  %a1_2 = func.call @msl_fwht_stage_sg(%a1_1, %lane_i, %s2) : (f32, i32, i32) -> (f32)
+  %a1_4 = func.call @msl_fwht_stage_sg(%a1_2, %lane_i, %s4) : (f32, i32, i32) -> (f32)
+  %a1_8 = func.call @msl_fwht_stage_sg(%a1_4, %lane_i, %s8) : (f32, i32, i32) -> (f32)
+  %a1 = func.call @msl_fwht_stage_sg(%a1_8, %lane_i, %s16) : (f32, i32, i32) -> (f32)
+
+  %a2_1 = func.call @msl_fwht_stage_sg(%v2, %lane_i, %s1) : (f32, i32, i32) -> (f32)
+  %a2_2 = func.call @msl_fwht_stage_sg(%a2_1, %lane_i, %s2) : (f32, i32, i32) -> (f32)
+  %a2_4 = func.call @msl_fwht_stage_sg(%a2_2, %lane_i, %s4) : (f32, i32, i32) -> (f32)
+  %a2_8 = func.call @msl_fwht_stage_sg(%a2_4, %lane_i, %s8) : (f32, i32, i32) -> (f32)
+  %a2 = func.call @msl_fwht_stage_sg(%a2_8, %lane_i, %s16) : (f32, i32, i32) -> (f32)
+
+  %a3_1 = func.call @msl_fwht_stage_sg(%v3, %lane_i, %s1) : (f32, i32, i32) -> (f32)
+  %a3_2 = func.call @msl_fwht_stage_sg(%a3_1, %lane_i, %s2) : (f32, i32, i32) -> (f32)
+  %a3_4 = func.call @msl_fwht_stage_sg(%a3_2, %lane_i, %s4) : (f32, i32, i32) -> (f32)
+  %a3_8 = func.call @msl_fwht_stage_sg(%a3_4, %lane_i, %s8) : (f32, i32, i32) -> (f32)
+  %a3 = func.call @msl_fwht_stage_sg(%a3_8, %lane_i, %s16) : (f32, i32, i32) -> (f32)
+
+  // Stage s=32: pairs (a0, a1) and (a2, a3)
+  %t0 = scalar.addf %a0, %a1 : f32
+  %t1 = scalar.subf %a0, %a1 : f32
+  %t2 = scalar.addf %a2, %a3 : f32
+  %t3 = scalar.subf %a2, %a3 : f32
+
+  // Stage s=64: pairs (t0, t2) and (t1, t3)
+  %u0 = scalar.addf %t0, %t2 : f32
+  %u1 = scalar.addf %t1, %t3 : f32
+  %u2 = scalar.subf %t0, %t2 : f32
+  %u3 = scalar.subf %t1, %t3 : f32
+
+  %r0 = scalar.mulf %u0, %inv_sq : f32
+  %r1 = scalar.mulf %u1, %inv_sq : f32
+  %r2 = scalar.mulf %u2, %inv_sq : f32
+  %r3 = scalar.mulf %u3, %inv_sq : f32
+  func.return %r0, %r1, %r2, %r3 : f32, f32, f32, f32
+}
+
+// Quantize one f32 value to clamped INT8 in [-127, 127] (round half away from zero).
+func.def inline @msl_quant_i8(%v: f32, %scale: f32) -> (i32) {
+  %zero = scalar.constant 0.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %neg_half = scalar.constant -0.5 : f32
+  %c127 = scalar.constant 127.0 : f32
+  %c_neg127 = scalar.constant -127.0 : f32
+  %sc = scalar.mulf %v, %scale : f32
+  %cl0 = scalar.maxnumf %sc, %c_neg127 : f32
+  %cl1 = scalar.minnumf %cl0, %c127 : f32
+  %is_neg = scalar.cmpf olt, %cl1, %zero : f32
+  %bias = scf.select %is_neg, %neg_half, %half : f32
+  %rnd = scalar.addf %cl1, %bias : f32
+  %qi = scalar.fptosi %rnd : f32 to i32
+  func.return %qi : i32
+}
+
+// Pack 4 contiguous lanes' signed i8 values (in i32) into one u32 word via Wave32 xor shuffles.
+// Returns valid packed word on lanes where (lane & 3) == 0.
+func.def inline @msl_pack4_sg(%q: i32) -> (i32) {
+  %c1_i = scalar.constant 1 : i32
+  %c2_i = scalar.constant 2 : i32
+  %c8_i = scalar.constant 8 : i32
+  %c16_i = scalar.constant 16 : i32
+  %c24_i = scalar.constant 24 : i32
+  %c32_i = scalar.constant 32 : i32
+  %m_ff = scalar.constant 255 : i32
+
+  %b0 = scalar.andi %q, %m_ff : i32
+  %p1, %_v1 = kernel.subgroup.shuffle<xor> %b0, %c1_i, %c32_i : i32, i32, i32
+  %p2, %_v2 = kernel.subgroup.shuffle<xor> %b0, %c2_i, %c32_i : i32, i32, i32
+  %p3, %_v3 = kernel.subgroup.shuffle<xor> %p2, %c1_i, %c32_i : i32, i32, i32
+  %s1 = scalar.shli %p1, %c8_i : i32
+  %s2 = scalar.shli %p2, %c16_i : i32
+  %s3 = scalar.shli %p3, %c24_i : i32
+  %o01 = scalar.ori %b0, %s1 : i32
+  %o23 = scalar.ori %s2, %s3 : i32
+  %packed = scalar.ori %o01, %o23 : i32
+  func.return %packed : i32
+}
+
+// Convert f32 score to order-preserving monotonic u32 key (larger float -> larger u32).
+// Normalizes -0.0 to +0.0 and maps NaN to 0 (strictly below finite floats and -Inf).
+func.def inline @msl_f32_to_mono_u32(%x: f32) -> (i32) {
+  %c0_i = scalar.constant 0 : i32
+  %c31_i = scalar.constant 31 : i32
+  %sign_bit = scalar.constant -2147483648 : i32    // 0x80000000
+  %mag_mask = scalar.constant 2147483647 : i32     // 0x7FFFFFFF
+  %exp_mask = scalar.constant 2139095040 : i32     // 0x7F800000
+  %mant_mask = scalar.constant 8388607 : i32       // 0x007FFFFF
+
+  %raw = scalar.bitcast %x : f32 to i32
+  %mag = scalar.andi %raw, %mag_mask : i32
+  %is_zero = scalar.cmpi eq, %mag, %c0_i : i32
+  %b = scf.select %is_zero, %c0_i, %raw : i32
+  %exp = scalar.andi %b, %exp_mask : i32
+  %mant = scalar.andi %b, %mant_mask : i32
+  %is_inf_nan = scalar.cmpi eq, %exp, %exp_mask : i32
+  %has_mant = scalar.cmpi ne, %mant, %c0_i : i32
+  %is_nan = scalar.andi %is_inf_nan, %has_mant : i1
+  %sign = scalar.shrsi %b, %c31_i : i32
+  %mask = scalar.ori %sign, %sign_bit : i32
+  %flipped = scalar.xori %b, %mask : i32
+  %key = scf.select %is_nan, %c0_i, %flipped : i32
+  func.return %key : i32
+}
+
+// ===========================================================================
+// Helpers: Q8_1 load, K-quant scale/min decode, Q6_K / Q5_K DP4A sub-block dot
+// ===========================================================================
+
+func.def inline @msl_load_q8_1_half(%q8_na: buffer, %q8_blk: index, %half: index) -> (vector<16xi8>, f32) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %blk_b = index.constant 36 : offset
+  %qs_off = index.constant 4 : offset
+  %bo = index.scale %q8_blk, %blk_b : index, offset -> offset
+  %dv = buffer.view %q8_na[%bo] : buffer -> view<1xf16>
+  %df = view.load %dv[%c0] : view<1xf16> -> f16
+  %d = scalar.extf %df : f16 to f32
+  %qa = index.add %bo, %qs_off : offset
+  %qv = buffer.view %q8_na[%qa] : buffer -> view<32xi8>
+  %hi = index.mul %half, %c16 : index
+  %vals = vector.load %qv[%hi] : view<32xi8> -> vector<16xi8>
+  func.return %vals, %d : vector<16xi8>, f32
+}
+
+func.def inline @msl_kq_sc_from_hdr16(%h: vector<4xi32>, %j: index) -> (f32, f32) {
+  %c4_i = scalar.constant 4 : i32
+  %c6_i = scalar.constant 6 : i32
+  %c8_i = scalar.constant 8 : i32
+  %c15_i = scalar.constant 15 : i32
+  %c16_i = scalar.constant 16 : i32
+  %c63_i = scalar.constant 63 : i32
+  %h0 = vector.extract %h[0] : vector<4xi32> -> i32
+  %h1 = vector.extract %h[1] : vector<4xi32> -> i32
+  %h2 = vector.extract %h[2] : vector<4xi32> -> i32
+  %h3 = vector.extract %h[3] : vector<4xi32> -> i32
+  %d_i16 = scalar.trunci %h0 : i32 to i16
+  %d_f16 = scalar.bitcast %d_i16 : i16 to f16
+  %d = scalar.extf %d_f16 : f16 to f32
+  %dm_s = scalar.shrui %h0, %c16_i : i32
+  %dm_i16 = scalar.trunci %dm_s : i32 to i16
+  %dm_f16 = scalar.bitcast %dm_i16 : i16 to f16
+  %dm = scalar.extf %dm_f16 : f16 to f32
+  %ji = index.cast %j : index to i32
+  %is_low = scalar.cmpi slt, %ji, %c4_i : i32
+  %jm4 = scalar.subi %ji, %c4_i : i32
+  %jloc = scf.select %is_low, %ji, %jm4 : i32
+  %sh8 = scalar.muli %jloc, %c8_i : i32
+  %b0 = scalar.shrui %h1, %sh8 : i32
+  %b4 = scalar.shrui %h2, %sh8 : i32
+  %b8 = scalar.shrui %h3, %sh8 : i32
+  %sc_lo = scalar.andi %b0, %c63_i : i32
+  %mn_lo = scalar.andi %b4, %c63_i : i32
+  %sc_h0 = scalar.andi %b8, %c15_i : i32
+  %sc_h1t = scalar.shrui %b0, %c6_i : i32
+  %sc_h1 = scalar.shli %sc_h1t, %c4_i : i32
+  %sc_h1m = scalar.andi %sc_h1, %c63_i : i32
+  %sc_hi = scalar.ori %sc_h0, %sc_h1m : i32
+  %mn_h0 = scalar.shrui %b8, %c4_i : i32
+  %mn_h0m = scalar.andi %mn_h0, %c15_i : i32
+  %mn_h1t = scalar.shrui %b4, %c6_i : i32
+  %mn_h1 = scalar.shli %mn_h1t, %c4_i : i32
+  %mn_h1m = scalar.andi %mn_h1, %c63_i : i32
+  %mn_hi = scalar.ori %mn_h0m, %mn_h1m : i32
+  %sc_i = scf.select %is_low, %sc_lo, %sc_hi : i32
+  %mn_i = scf.select %is_low, %mn_lo, %mn_hi : i32
+  %sc_f = scalar.sitofp %sc_i : i32 to f32
+  %mn_f = scalar.sitofp %mn_i : i32 to f32
+  %dsc = scalar.mulf<reassoc|contract> %d, %sc_f : f32
+  %dmn = scalar.mulf<reassoc|contract> %dm, %mn_f : f32
+  func.return %dsc, %dmn : f32, f32
+}
+
+func.def inline @msl_q6_k_sub16_dp4a(%w_na: buffer, %lb: index, %sub: index, %qv: vector<16xi8>, %qd: f32) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %blk_b = index.constant 210 : offset
+  %qh_off = index.constant 128 : offset
+  %sc_off = index.constant 192 : offset
+  %d_off = index.constant 208 : offset
+  %c4_i = scalar.constant 4 : i32
+  %m_0f = scalar.constant 252645135 : i32    // 0x0F0F0F0F
+  %m_03 = scalar.constant 50529027 : i32     // 0x03030303
+  %sub32 = scalar.constant 538976288 : i32   // 0x20202020
+  %z_i = scalar.constant 0 : i32
+  %z_v = vector.splati 0 : vector<4xi32>
+
+  %bo = index.scale %lb, %blk_b : index, offset -> offset
+  %da = index.add %bo, %d_off : offset
+  %dv = buffer.view %w_na[%da] : buffer -> view<1xf16>
+  %df = view.load %dv[%c0] : view<1xf16> -> f16
+  %d = scalar.extf %df : f16 to f32
+  %sca = index.add %bo, %sc_off : offset
+  %scv = buffer.view %w_na[%sca] : buffer -> view<16xi8>
+  %scr = view.load %scv[%sub] : view<16xi8> -> i8
+  %sci = scalar.extsi %scr : i8 to i32
+  %scf = scalar.sitofp %sci : i32 to f32
+  %dsc = scalar.mulf %d, %scf : f32
+
+  %n = index.div %sub, %c8 : index
+  %p = index.rem %sub, %c8 : index
+  %pair = index.div %p, %c2 : index
+  %half = index.rem %p, %c2 : index
+  %p_mod2 = index.rem %pair, %c2 : index
+  %p_div2 = index.div %pair, %c2 : index
+
+  %ql_base = index.mul %n, %c64 : index
+  %ql_p = index.mul %p_mod2, %c32 : index
+  %ql_h = index.mul %half, %c16 : index
+  %ql_t = index.add %ql_base, %ql_p : index
+  %ql_idx = index.add %ql_t, %ql_h : index
+  %ql_w = index.div %ql_idx, %c4 : index
+
+  %qh_base = index.mul %n, %c32 : index
+  %qh_idx = index.add %qh_base, %ql_h : index
+  %qh_w = index.div %qh_idx, %c4 : index
+
+  %qha = index.add %bo, %qh_off : offset
+  %qlv = buffer.view %w_na[%bo] : buffer -> view<32xi32, align(2)>
+  %qhv = buffer.view %w_na[%qha] : buffer -> view<16xi32, align(2)>
+  %ql4 = vector.load %qlv[%ql_w] : view<32xi32, align(2)> -> vector<4xi32>
+  %qh4 = vector.load %qhv[%qh_w] : view<16xi32, align(2)> -> vector<4xi32>
+
+  %lsh_idx = index.mul %p_div2, %c4 : index
+  %lsh = index.cast %lsh_idx : index to i32
+  %hsh_idx = index.mul %pair, %c2 : index
+  %hsh = index.cast %hsh_idx : index to i32
+
+  %init = vector.splati 0 : vector<4xi32>
+  %words = scf.for %k = [%c0 to %c4 step %c1](%cur = %init : vector<4xi32>) -> (vector<4xi32>) unroll {
+    %wl = vector.extract %ql4[%k] : vector<4xi32> -> i32
+    %wh = vector.extract %qh4[%k] : vector<4xi32> -> i32
+    %l1 = scalar.shrui %wl, %lsh : i32
+    %lm = scalar.andi %l1, %m_0f : i32
+    %h1 = scalar.shrui %wh, %hsh : i32
+    %hm = scalar.andi %h1, %m_03 : i32
+    %hu = scalar.shli %hm, %c4_i : i32
+    %q6 = scalar.ori %lm, %hu : i32
+    %qs = scalar.subi %q6, %sub32 : i32
+    %nxt = vector.insert %qs into %cur[%k] : i32, vector<4xi32>
+    scf.yield %nxt : vector<4xi32>
+  }
+  %codes = vector.bitcast %words : vector<4xi32> to vector<16xi8>
+  %part = vector.dot4i<s8s8> %codes, %qv, %z_v : vector<16xi8>, vector<16xi8>, vector<4xi32>
+  %idot = vector.reduce<addi> %part, %z_i : vector<4xi32>, i32
+  %fdot = scalar.sitofp %idot : i32 to f32
+  %sc = scalar.mulf<reassoc|contract> %dsc, %qd : f32
+  %res = scalar.mulf<reassoc|contract> %sc, %fdot : f32
+  func.return %res : f32
+}
+
+func.def inline @msl_q5_k_sub16_dp4a(%w_na: buffer, %lb: index, %sub: index, %qv: vector<16xi8>, %qd: f32) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %blk_b = index.constant 176 : offset
+  %qh_off = index.constant 16 : offset
+  %qs_off = index.constant 48 : offset
+  %c4_i = scalar.constant 4 : i32
+  %m_0f = scalar.constant 252645135 : i32    // 0x0F0F0F0F
+  %m_01 = scalar.constant 16843009 : i32     // 0x01010101
+  %ones_v = vector.splati 1 : vector<16xi8>
+  %z_i = scalar.constant 0 : i32
+  %z_v = vector.splati 0 : vector<4xi32>
+
+  %bo = index.scale %lb, %blk_b : index, offset -> offset
+  %hv = buffer.view %w_na[%bo] : buffer -> view<4xi32>
+  %hdr = vector.load %hv[%c0] : view<4xi32> -> vector<4xi32>
+
+  %j = index.div %sub, %c2 : index
+  %half = index.rem %sub, %c2 : index
+  %g = index.div %j, %c2 : index
+  %is_hi = index.rem %j, %c2 : index
+  %t0, %m0 = func.call @msl_kq_sc_from_hdr16(%hdr, %j) : (vector<4xi32>, index) -> (f32, f32)
+
+  %qha = index.add %bo, %qh_off : offset
+  %qhv = buffer.view %w_na[%qha] : buffer -> view<8xi32, align(2)>
+  %qh_w = index.mul %half, %c4 : index
+  %qh4 = vector.load %qhv[%qh_w] : view<8xi32, align(2)> -> vector<4xi32>
+
+  %qsa = index.add %bo, %qs_off : offset
+  %qsv = buffer.view %w_na[%qsa] : buffer -> view<32xi32, align(2)>
+  %qw_g = index.mul %g, %c8 : index
+  %qw = index.add %qw_g, %qh_w : index
+  %packed = vector.load %qsv[%qw] : view<32xi32, align(2)> -> vector<4xi32>
+
+  %lsh_idx = index.mul %is_hi, %c4 : index
+  %lsh = index.cast %lsh_idx : index to i32
+  %hsh = index.cast %j : index to i32
+
+  %init = vector.splati 0 : vector<4xi32>
+  %words = scf.for %k = [%c0 to %c4 step %c1](%cur = %init : vector<4xi32>) -> (vector<4xi32>) unroll {
+    %raw = vector.extract %packed[%k] : vector<4xi32> -> i32
+    %hw = vector.extract %qh4[%k] : vector<4xi32> -> i32
+    %s1 = scalar.shrui %raw, %lsh : i32
+    %lo = scalar.andi %s1, %m_0f : i32
+    %hs = scalar.shrui %hw, %hsh : i32
+    %hb = scalar.andi %hs, %m_01 : i32
+    %hi = scalar.shli %hb, %c4_i : i32
+    %q5 = scalar.ori %lo, %hi : i32
+    %nxt = vector.insert %q5 into %cur[%k] : i32, vector<4xi32>
+    scf.yield %nxt : vector<4xi32>
+  }
+  %codes = vector.bitcast %words : vector<4xi32> to vector<16xi8>
+  %p_q = vector.dot4i<s8s8> %codes, %qv, %z_v : vector<16xi8>, vector<16xi8>, vector<4xi32>
+  %p_s = vector.dot4i<s8s8> %ones_v, %qv, %z_v : vector<16xi8>, vector<16xi8>, vector<4xi32>
+  %iq = vector.reduce<addi> %p_q, %z_i : vector<4xi32>, i32
+  %is = vector.reduce<addi> %p_s, %z_i : vector<4xi32>, i32
+  %fq = scalar.sitofp %iq : i32 to f32
+  %fs = scalar.sitofp %is : i32 to f32
+  %t1 = scalar.mulf<reassoc|contract> %t0, %fq : f32
+  %m1 = scalar.mulf<reassoc|contract> %m0, %fs : f32
+  %diff = scalar.subf<reassoc|contract> %t1, %m1 : f32
+  %res = scalar.mulf<reassoc|contract> %diff, %qd : f32
+  func.return %res : f32
+}
+
+// ===========================================================================
+// 1. @mtp_sl_wht_quant_x(%x, %xq, %xsum) — 1 WG x 256
+//    128-elem block FWHT -> absmax -> INT8 quant xq[512] (i32) + xsum[1] (i32)
+// ===========================================================================
+kernel.def target(@rdna4_w32) @mtp_sl_wht_quant_x() {
+  %u = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%u, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%x: buffer, %xq: buffer, %xsum: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c96 = index.constant 96 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %c1024 = index.constant 1024 : index
+  %c127_f = scalar.constant 127.0 : f32
+  %eps = scalar.constant 1.0e-10 : f32
+  %dim = config.get @msl.dim : index
+  %tx = kernel.workitem.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %lane_i = index.cast %lane : index to i32
+
+  %x_na, %xq_na, %xs_na = buffer.assume.noalias %x, %xq, %xsum : buffer, buffer, buffer
+  %xv = buffer.view %x_na[%base] : buffer -> view<[%dim]xf32>
+  %xqv = buffer.view %xq_na[%base] : buffer -> view<512xi32>
+  %xsv = buffer.view %xs_na[%base] : buffer -> view<1xi32>
+
+  // Wave w in [0..7] handles two 128-elem blocks: b0 = w, b1 = w + 8 (total 16 * 128 = 2048).
+  %b0_base = index.mul %wave, %c128 : index
+  %b1_base = index.add %b0_base, %c1024 : index
+  %i0_0 = index.add %b0_base, %lane : index
+  %i0_1 = index.add %i0_0, %c32 : index
+  %i0_2 = index.add %i0_0, %c64 : index
+  %i0_3 = index.add %i0_0, %c96 : index
+  %i1_0 = index.add %b1_base, %lane : index
+  %i1_1 = index.add %i1_0, %c32 : index
+  %i1_2 = index.add %i1_0, %c64 : index
+  %i1_3 = index.add %i1_0, %c96 : index
+
+  %v0_0 = view.load %xv[%i0_0] : view<[%dim]xf32> -> f32
+  %v0_1 = view.load %xv[%i0_1] : view<[%dim]xf32> -> f32
+  %v0_2 = view.load %xv[%i0_2] : view<[%dim]xf32> -> f32
+  %v0_3 = view.load %xv[%i0_3] : view<[%dim]xf32> -> f32
+  %v1_0 = view.load %xv[%i1_0] : view<[%dim]xf32> -> f32
+  %v1_1 = view.load %xv[%i1_1] : view<[%dim]xf32> -> f32
+  %v1_2 = view.load %xv[%i1_2] : view<[%dim]xf32> -> f32
+  %v1_3 = view.load %xv[%i1_3] : view<[%dim]xf32> -> f32
+
+  %w0_0, %w0_1, %w0_2, %w0_3 = func.call @msl_fwht128_wave32(%v0_0, %v0_1, %v0_2, %v0_3, %lane_i) : (f32, f32, f32, f32, i32) -> (f32, f32, f32, f32)
+  %w1_0, %w1_1, %w1_2, %w1_3 = func.call @msl_fwht128_wave32(%v1_0, %v1_1, %v1_2, %v1_3, %lane_i) : (f32, f32, f32, f32, i32) -> (f32, f32, f32, f32)
+
+  %a0 = scalar.absf %w0_0 : f32
+  %a1 = scalar.absf %w0_1 : f32
+  %a2 = scalar.absf %w0_2 : f32
+  %a3 = scalar.absf %w0_3 : f32
+  %a4 = scalar.absf %w1_0 : f32
+  %a5 = scalar.absf %w1_1 : f32
+  %a6 = scalar.absf %w1_2 : f32
+  %a7 = scalar.absf %w1_3 : f32
+  %m01 = scalar.maxnumf %a0, %a1 : f32
+  %m23 = scalar.maxnumf %a2, %a3 : f32
+  %m45 = scalar.maxnumf %a4, %a5 : f32
+  %m67 = scalar.maxnumf %a6, %a7 : f32
+  %m03 = scalar.maxnumf %m01, %m23 : f32
+  %m47 = scalar.maxnumf %m45, %m67 : f32
+  %lmax = scalar.maxnumf %m03, %m47 : f32
+
+  %peak = kernel.workgroup.reduce<maxnumf> %lmax : f32
+  %denom = scalar.maxnumf %peak, %eps : f32
+  %scale = scalar.divf %c127_f, %denom : f32
+
+  %q0_0 = func.call @msl_quant_i8(%w0_0, %scale) : (f32, f32) -> (i32)
+  %q0_1 = func.call @msl_quant_i8(%w0_1, %scale) : (f32, f32) -> (i32)
+  %q0_2 = func.call @msl_quant_i8(%w0_2, %scale) : (f32, f32) -> (i32)
+  %q0_3 = func.call @msl_quant_i8(%w0_3, %scale) : (f32, f32) -> (i32)
+  %q1_0 = func.call @msl_quant_i8(%w1_0, %scale) : (f32, f32) -> (i32)
+  %q1_1 = func.call @msl_quant_i8(%w1_1, %scale) : (f32, f32) -> (i32)
+  %q1_2 = func.call @msl_quant_i8(%w1_2, %scale) : (f32, f32) -> (i32)
+  %q1_3 = func.call @msl_quant_i8(%w1_3, %scale) : (f32, f32) -> (i32)
+
+  %p0_0 = func.call @msl_pack4_sg(%q0_0) : (i32) -> (i32)
+  %p0_1 = func.call @msl_pack4_sg(%q0_1) : (i32) -> (i32)
+  %p0_2 = func.call @msl_pack4_sg(%q0_2) : (i32) -> (i32)
+  %p0_3 = func.call @msl_pack4_sg(%q0_3) : (i32) -> (i32)
+  %p1_0 = func.call @msl_pack4_sg(%q1_0) : (i32) -> (i32)
+  %p1_1 = func.call @msl_pack4_sg(%q1_1) : (i32) -> (i32)
+  %p1_2 = func.call @msl_pack4_sg(%q1_2) : (i32) -> (i32)
+  %p1_3 = func.call @msl_pack4_sg(%q1_3) : (i32) -> (i32)
+
+  %lmod4 = index.rem %lane, %c4 : index
+  %is_leader = index.cmp eq, %lmod4, %c0 : index
+  scf.if %is_leader {
+    %g = index.div %lane, %c4 : index
+    %w0_off = index.mul %wave, %c32 : index
+    %o0_0 = index.add %w0_off, %g : index
+    %o0_1 = index.add %o0_0, %c8 : index
+    %o0_2 = index.add %o0_1, %c8 : index
+    %o0_3 = index.add %o0_2, %c8 : index
+    %o1_0 = index.add %o0_0, %c256 : index
+    %o1_1 = index.add %o1_0, %c8 : index
+    %o1_2 = index.add %o1_1, %c8 : index
+    %o1_3 = index.add %o1_2, %c8 : index
+    view.store %p0_0, %xqv[%o0_0] : i32, view<512xi32>
+    view.store %p0_1, %xqv[%o0_1] : i32, view<512xi32>
+    view.store %p0_2, %xqv[%o0_2] : i32, view<512xi32>
+    view.store %p0_3, %xqv[%o0_3] : i32, view<512xi32>
+    view.store %p1_0, %xqv[%o1_0] : i32, view<512xi32>
+    view.store %p1_1, %xqv[%o1_1] : i32, view<512xi32>
+    view.store %p1_2, %xqv[%o1_2] : i32, view<512xi32>
+    view.store %p1_3, %xqv[%o1_3] : i32, view<512xi32>
+  }
+
+  %s01 = scalar.addi %q0_0, %q0_1 : i32
+  %s23 = scalar.addi %q0_2, %q0_3 : i32
+  %s45 = scalar.addi %q1_0, %q1_1 : i32
+  %s67 = scalar.addi %q1_2, %q1_3 : i32
+  %s03 = scalar.addi %s01, %s23 : i32
+  %s47 = scalar.addi %s45, %s67 : i32
+  %lsum = scalar.addi %s03, %s47 : i32
+  %xsum_tot = kernel.workgroup.reduce<addi> %lsum : i32
+  %is0 = index.cmp eq, %tx, %c0 : index
+  scf.if %is0 {
+    view.store %xsum_tot, %xsv[%c0] : i32, view<1xi32>
+  }
+  kernel.return
+}
+
+// ===========================================================================
+// 2. @mtp_sl_score_blocks(%signs, %row_scale, %xq, %xsum, %blk_scores)
+//    ceil(vocab/blk) WG x blk threads
+//    64 transposed sign words x xq via vector.dot4i<u8s8> -> WG maxnumf
+// ===========================================================================
+kernel.def target(@rdna4_w32) @mtp_sl_score_blocks() {
+  %u = index.constant 1 : index
+  %vocab = config.get @msl.vocab : index
+  %blk = config.get @msl.blk : index
+  %bm1 = index.sub %blk, %u : index
+  %vp = index.add %vocab, %bm1 : index
+  %gx = index.div %vp, %blk : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%blk, %u, %u) : index
+} launch(%signs: buffer, %row_scale: buffer, %xq: buffer, %xsum: buffer, %blk_scores: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c64 = index.constant 64 : index
+  %c1_i = scalar.constant 1 : i32
+  %c2_i = scalar.constant 2 : i32
+  %c3_i = scalar.constant 3 : i32
+  %c4_i = scalar.constant 4 : i32
+  %c5_i = scalar.constant 5 : i32
+  %c6_i = scalar.constant 6 : i32
+  %c7_i = scalar.constant 7 : i32
+  %m_01 = scalar.constant 16843009 : i32    // 0x01010101
+  %z_i = scalar.constant 0 : i32
+  %z_v = vector.splati 0 : vector<4xi32>
+  %neg_inf = scalar.constant -3.4e+38 : f32
+
+  %vocab = config.get @msl.vocab : index
+  %blk = config.get @msl.blk : index
+  %bx = kernel.workgroup.id<x> : index
+  %tx = kernel.workitem.id<x> : index
+  %rbase = index.mul %bx, %blk : index
+  %col = index.add %rbase, %tx : index
+  %valid = index.cmp ult, %col, %vocab : index
+  %bm1 = index.sub %blk, %c1 : index
+  %vp = index.add %vocab, %bm1 : index
+  %n_blk = index.div %vp, %blk : index
+
+  %sg_na, %rs_na, %xq_na, %xs_na, %bs_na = buffer.assume.noalias %signs, %row_scale, %xq, %xsum, %blk_scores : buffer, buffer, buffer, buffer, buffer
+  %sgv = buffer.view %sg_na[%base] : buffer -> view<64x[%vocab]xi32>
+  %rsv = buffer.view %rs_na[%base] : buffer -> view<[%vocab]xf32>
+  %xqv = buffer.view %xq_na[%base] : buffer -> view<512xi32>
+  %xsv = buffer.view %xs_na[%base] : buffer -> view<1xi32>
+  %bsv = buffer.view %bs_na[%base] : buffer -> view<[%n_blk]xf32>
+
+  %score = scf.if %valid -> (f32) {
+    %acc_v = scf.for %w = [%c0 to %c64 step %c1](%acc = %z_v : vector<4xi32>) -> (vector<4xi32>) {
+      %bits = view.load %sgv[%w, %col] : view<64x[%vocab]xi32> -> i32
+      %w8 = index.mul %w, %c8 : index
+      %w8_hi = index.add %w8, %c4 : index
+      %xq_lo4 = vector.load %xqv[%w8] : view<512xi32> -> vector<4xi32>
+      %xq_hi4 = vector.load %xqv[%w8_hi] : view<512xi32> -> vector<4xi32>
+      %xq_lo = vector.bitcast %xq_lo4 : vector<4xi32> to vector<16xi8>
+      %xq_hi = vector.bitcast %xq_hi4 : vector<4xi32> to vector<16xi8>
+
+      %b0 = scalar.andi %bits, %m_01 : i32
+      %s1 = scalar.shrui %bits, %c1_i : i32
+      %b1 = scalar.andi %s1, %m_01 : i32
+      %s2 = scalar.shrui %bits, %c2_i : i32
+      %b2 = scalar.andi %s2, %m_01 : i32
+      %s3 = scalar.shrui %bits, %c3_i : i32
+      %b3 = scalar.andi %s3, %m_01 : i32
+      %s4 = scalar.shrui %bits, %c4_i : i32
+      %b4 = scalar.andi %s4, %m_01 : i32
+      %s5 = scalar.shrui %bits, %c5_i : i32
+      %b5 = scalar.andi %s5, %m_01 : i32
+      %s6 = scalar.shrui %bits, %c6_i : i32
+      %b6 = scalar.andi %s6, %m_01 : i32
+      %s7 = scalar.shrui %bits, %c7_i : i32
+      %b7 = scalar.andi %s7, %m_01 : i32
+
+      %vl0 = vector.insert %b0 into %z_v[0] : i32, vector<4xi32>
+      %vl1 = vector.insert %b1 into %vl0[1] : i32, vector<4xi32>
+      %vl2 = vector.insert %b2 into %vl1[2] : i32, vector<4xi32>
+      %vl3 = vector.insert %b3 into %vl2[3] : i32, vector<4xi32>
+      %vh0 = vector.insert %b4 into %z_v[0] : i32, vector<4xi32>
+      %vh1 = vector.insert %b5 into %vh0[1] : i32, vector<4xi32>
+      %vh2 = vector.insert %b6 into %vh1[2] : i32, vector<4xi32>
+      %vh3 = vector.insert %b7 into %vh2[3] : i32, vector<4xi32>
+
+      %bl = vector.bitcast %vl3 : vector<4xi32> to vector<16xi8>
+      %bh = vector.bitcast %vh3 : vector<4xi32> to vector<16xi8>
+      %a1 = vector.dot4i<u8s8> %bl, %xq_lo, %acc : vector<16xi8>, vector<16xi8>, vector<4xi32>
+      %a2 = vector.dot4i<u8s8> %bh, %xq_hi, %a1 : vector<16xi8>, vector<16xi8>, vector<4xi32>
+      scf.yield %a2 : vector<4xi32>
+    }
+    %acc_tot = vector.reduce<addi> %acc_v, %z_i : vector<4xi32>, i32
+    %acc2 = scalar.shli %acc_tot, %c1_i : i32
+    %xs = view.load %xsv[%c0] : view<1xi32> -> i32
+    %diff_i = scalar.subi %acc2, %xs : i32
+    %diff_f = scalar.sitofp %diff_i : i32 to f32
+    %rs = view.load %rsv[%col] : view<[%vocab]xf32> -> f32
+    %sc = scalar.mulf %diff_f, %rs : f32
+    scf.yield %sc : f32
+  } else {
+    scf.yield %neg_inf : f32
+  }
+
+  %blk_max = kernel.workgroup.reduce<maxnumf> %score : f32
+  %is0 = index.cmp eq, %tx, %c0 : index
+  scf.if %is0 {
+    view.store %blk_max, %bsv[%bx] : f32, view<[%n_blk]xf32>
+  }
+  kernel.return
+}
+
+// ===========================================================================
+// 3. @mtp_sl_select_topk_blocks(%blk_scores, %selected) — 1 WG x 256
+//    4-pass 8-bit Radix Select on monotonic u32 keys (desc), deterministic ascending-ID tie-break.
+//    LDS: hist[256] (1024 B) + flags[256] (1024 B) + ctrl[4] (16 B) = 2064 B (<= 16 KB).
+// ===========================================================================
+kernel.def target(@rdna4_w32) @mtp_sl_select_topk_blocks() {
+  %u = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%u, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%blk_scores: buffer, %selected: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %lds_1k = index.constant 1024 : offset
+  %lds_16 = index.constant 16 : offset
+  %c0_i = scalar.constant 0 : i32
+  %c1_i = scalar.constant 1 : i32
+  %c2_i = scalar.constant 2 : i32
+  %c8_i = scalar.constant 8 : i32
+  %c24_i = scalar.constant 24 : i32
+  %c255_i = scalar.constant 255 : i32
+  %neg1_i = scalar.constant -1 : i32
+
+  %vocab = config.get @msl.vocab : index
+  %blk = config.get @msl.blk : index
+  %topk = config.get @msl.topk_blks : index
+  %bm1 = index.sub %blk, %c1 : index
+  %vp = index.add %vocab, %bm1 : index
+  %n_blk = index.div %vp, %blk : index
+  %lt_nblk = index.cmp ult, %n_blk, %topk : index
+  %k_eff = scf.select %lt_nblk, %n_blk, %topk : index
+  %k_eff_i = index.cast %k_eff : index to i32
+
+  %tid = kernel.workitem.id<x> : index
+  %is0 = index.cmp eq, %tid, %c0 : index
+
+  %bs_na, %sel_na = buffer.assume.noalias %blk_scores, %selected : buffer, buffer
+  %bsv = buffer.view %bs_na[%base] : buffer -> view<[%n_blk]xf32>
+  %selv = buffer.view %sel_na[%base] : buffer -> view<[%topk]xi32>
+
+  %lds_hist = buffer.alloca<workgroup> align(16) %lds_1k : buffer
+  %lds_flag = buffer.alloca<workgroup> align(16) %lds_1k : buffer
+  %lds_ctrl = buffer.alloca<workgroup> align(16) %lds_16 : buffer
+  %histv = buffer.view %lds_hist[%base] : buffer -> view<256xi32>
+  %flagv = buffer.view %lds_flag[%base] : buffer -> view<256xi32>
+  %ctrlv = buffer.view %lds_ctrl[%base] : buffer -> view<4xi32>
+
+  scf.if %is0 {
+    view.store %c0_i, %ctrlv[%c0] : i32, view<4xi32>       // prefix
+    view.store %c0_i, %ctrlv[%c1] : i32, view<4xi32>       // match_mask
+    view.store %k_eff_i, %ctrlv[%c2] : i32, view<4xi32>    // rem
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  // 4-pass MSB->LSB 8-bit Radix Select (p = 0,1,2,3 -> shift = 24,16,8,0)
+  scf.for %p = [%c0 to %c4 step %c1] {
+    %pi = index.cast %p : index to i32
+    %sh_sub = scalar.muli %pi, %c8_i : i32
+    %sh = scalar.subi %c24_i, %sh_sub : i32
+    %prefix = view.load %ctrlv[%c0] : view<4xi32> -> i32
+    %mmask = view.load %ctrlv[%c1] : view<4xi32> -> i32
+    %rem = view.load %ctrlv[%c2] : view<4xi32> -> i32
+
+    view.store %c0_i, %histv[%tid] : i32, view<256xi32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    scf.for %idx = [%tid to %n_blk step %c256] {
+      %sc = view.load %bsv[%idx] : view<[%n_blk]xf32> -> f32
+      %key = func.call @msl_f32_to_mono_u32(%sc) : (f32) -> (i32)
+      %km = scalar.andi %key, %mmask : i32
+      %match = scalar.cmpi eq, %km, %prefix : i32
+      scf.if %match {
+        %ds = scalar.shrui %key, %sh : i32
+        %d_i = scalar.andi %ds, %c255_i : i32
+        %d_raw = index.cast %d_i : i32 to index
+        %d = index.assume %d_raw [ge(%d_raw, 0), lt(%d_raw, 256)] : index
+        %_old = view.atomic.rmw<addi> %c1_i, %histv[%d] {ordering = relaxed, scope = workgroup} : i32, view<256xi32> -> i32
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    scf.if %is0 {
+      %f_acc, %f_done, %f_piv, %f_nrem = scf.for %rev = [%c0 to %c256 step %c1](
+        %acc = %c0_i : i32, %done = %c0_i : i32, %piv = %c0_i : i32, %nrem = %rem : i32
+      ) -> (i32, i32, i32, i32) {
+        %d_raw = index.sub %c255, %rev : index
+        %d = index.assume %d_raw [ge(%d_raw, 0), lt(%d_raw, 256)] : index
+        %cnt = view.load %histv[%d] : view<256xi32> -> i32
+        %nxt_acc = scalar.addi %acc, %cnt : i32
+        %not_done = scalar.cmpi eq, %done, %c0_i : i32
+        %hit = scalar.cmpi sge, %nxt_acc, %rem : i32
+        %take = scalar.andi %not_done, %hit : i1
+        %d_i = index.cast %d : index to i32
+        %nd = scf.select %take, %c1_i, %done : i32
+        %np = scf.select %take, %d_i, %piv : i32
+        %nr_cand = scalar.subi %rem, %acc : i32
+        %nr = scf.select %take, %nr_cand, %nrem : i32
+        scf.yield %nxt_acc, %nd, %np, %nr : i32, i32, i32, i32
+      }
+      %p_sh = scalar.shli %f_piv, %sh : i32
+      %m_sh = scalar.shli %c255_i, %sh : i32
+      %npref = scalar.ori %prefix, %p_sh : i32
+      %nmask = scalar.ori %mmask, %m_sh : i32
+      view.store %npref, %ctrlv[%c0] : i32, view<4xi32>
+      view.store %nmask, %ctrlv[%c1] : i32, view<4xi32>
+      view.store %f_nrem, %ctrlv[%c2] : i32, view<4xi32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+
+  // Deterministic output pass in ascending block-ID order:
+  //   - All blocks with key > pivot_key go to selected[0 .. n_gt-1]
+  //   - First tie_quota (= rem) blocks with key == pivot_key go to selected[n_gt .. k_eff-1]
+  %pivot_key = view.load %ctrlv[%c0] : view<4xi32> -> i32
+  %tie_quota = view.load %ctrlv[%c2] : view<4xi32> -> i32
+  %n_gt = scalar.subi %k_eff_i, %tie_quota : i32
+  %m255 = index.add %n_blk, %c255 : index
+  %n_chunks = index.div %m255, %c256 : index
+
+  scf.if %is0 {
+    view.store %c0_i, %ctrlv[%c0] : i32, view<4xi32>   // out_gt
+    view.store %c0_i, %ctrlv[%c1] : i32, view<4xi32>   // out_eq
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  scf.for %ch = [%c0 to %n_chunks step %c1] {
+    %ch_base = index.mul %ch, %c256 : index
+    %idx = index.add %ch_base, %tid : index
+    %in_b = index.cmp ult, %idx, %n_blk : index
+    %flag = scf.if %in_b -> (i32) {
+      %sc = view.load %bsv[%idx] : view<[%n_blk]xf32> -> f32
+      %key = func.call @msl_f32_to_mono_u32(%sc) : (f32) -> (i32)
+      %is_gt = scalar.cmpi ugt, %key, %pivot_key : i32
+      %is_eq = scalar.cmpi eq, %key, %pivot_key : i32
+      %f1 = scf.select %is_eq, %c1_i, %c0_i : i32
+      %f2 = scf.select %is_gt, %c2_i, %f1 : i32
+      scf.yield %f2 : i32
+    } else {
+      scf.yield %c0_i : i32
+    }
+    view.store %flag, %flagv[%tid] : i32, view<256xi32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    scf.if %is0 {
+      %og0 = view.load %ctrlv[%c0] : view<4xi32> -> i32
+      %oe0 = view.load %ctrlv[%c1] : view<4xi32> -> i32
+      %og1, %oe1 = scf.for %j = [%c0 to %c256 step %c1](%og = %og0 : i32, %oe = %oe0 : i32) -> (i32, i32) {
+        %fj = view.load %flagv[%j] : view<256xi32> -> i32
+        %id_idx = index.add %ch_base, %j : index
+        %id_i = index.cast %id_idx : index to i32
+        %do_gt = scalar.cmpi eq, %fj, %c2_i : i32
+        %is_eq = scalar.cmpi eq, %fj, %c1_i : i32
+        %eq_room = scalar.cmpi slt, %oe, %tie_quota : i32
+        %do_eq = scalar.andi %is_eq, %eq_room : i1
+        %nog = scf.if %do_gt -> (i32) {
+          %p_raw = index.cast %og : i32 to index
+          %p = index.assume %p_raw [ge(%p_raw, 0), lt(%p_raw, %topk)] : index
+          view.store %id_i, %selv[%p] : i32, view<[%topk]xi32>
+          %nx = scalar.addi %og, %c1_i : i32
+          scf.yield %nx : i32
+        } else {
+          scf.yield %og : i32
+        }
+        %noe = scf.if %do_eq -> (i32) {
+          %pos_i = scalar.addi %n_gt, %oe : i32
+          %p_raw = index.cast %pos_i : i32 to index
+          %p = index.assume %p_raw [ge(%p_raw, 0), lt(%p_raw, %topk)] : index
+          view.store %id_i, %selv[%p] : i32, view<[%topk]xi32>
+          %nx = scalar.addi %oe, %c1_i : i32
+          scf.yield %nx : i32
+        } else {
+          scf.yield %oe : i32
+        }
+        scf.yield %nog, %noe : i32, i32
+      }
+      view.store %og1, %ctrlv[%c0] : i32, view<4xi32>
+      view.store %oe1, %ctrlv[%c1] : i32, view<4xi32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+
+  // Pad remaining slots with -1 if n_blk < topk_blks.
+  scf.for %s = [%tid to %topk step %c256] {
+    %pad = index.cmp uge, %s, %k_eff : index
+    scf.if %pad {
+      view.store %neg1_i, %selv[%s] : i32, view<[%topk]xi32>
+    }
+  }
+  kernel.return
+}
+
+// ===========================================================================
+// 4. @mtp_sl_gemv_selected_q6k_argmax(%w, %q8, %selected, %arg_val, %arg_idx)
+//    topk_blks WG x 256 threads. Selected blocks only -> WG argmax (val desc, id asc).
+// ===========================================================================
+kernel.def target(@rdna4_w32) @mtp_sl_gemv_selected_q6k_argmax() {
+  %u = index.constant 1 : index
+  %topk = config.get @msl.topk_blks : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%topk, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%w: buffer, %q8: buffer, %selected: buffer, %arg_val: buffer, %arg_idx: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %zero = scalar.constant 0.0 : f32
+  %neg_inf = scalar.constant -3.4e+38 : f32
+  %big_id = scalar.constant 2147483647 : i32
+  %c0_i = scalar.constant 0 : i32
+
+  %vocab = config.get @msl.vocab : index
+  %blk = config.get @msl.blk : index
+  %topk = config.get @msl.topk_blks : index
+  %bpr = config.get @msl.bpr256 : index
+  %spw = index.div %c256, %c32 : index   // 8 subgroups/WG
+  %bpi = index.div %c32, %c16 : index    // 2 Q6_K blocks/wave step
+
+  %bx = kernel.workgroup.id<x> : index
+  %tx = kernel.workitem.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %lblk = index.div %lane, %c16 : index
+  %sub = index.rem %lane, %c16 : index
+  %grp = index.div %sub, %c2 : index
+  %half = index.rem %sub, %c2 : index
+
+  %w_na, %q_na, %sel_na, %av_na, %ai_na = buffer.assume.noalias %w, %q8, %selected, %arg_val, %arg_idx : buffer, buffer, buffer, buffer, buffer
+  %selv = buffer.view %sel_na[%base] : buffer -> view<[%topk]xi32>
+  %avv = buffer.view %av_na[%base] : buffer -> view<[%topk]xf32>
+  %aiv = buffer.view %ai_na[%base] : buffer -> view<[%topk]xi32>
+
+  %sel_i = view.load %selv[%bx] : view<[%topk]xi32> -> i32
+  %sel_ok = scalar.cmpi sge, %sel_i, %c0_i : i32
+  %sel_raw = index.cast %sel_i : i32 to index
+  %blk_base = index.mul %sel_raw, %blk : index
+
+  %best_v, %best_i = scf.if %sel_ok -> (f32, i32) {
+    %bv, %bi = scf.for %lrow = [%subg to %blk step %spw](
+      %mv = %neg_inf : f32, %mi = %big_id : i32
+    ) -> (f32, i32) {
+      %row = index.add %blk_base, %lrow : index
+      %rvalid = index.cmp ult, %row, %vocab : index
+      %sum = scf.if %rvalid -> (f32) {
+        %rblk = index.mul %row, %bpr : index
+        %acc = scf.for %bk = [%lblk to %bpr step %bpi](%a = %zero : f32) -> (f32) {
+          %lb = index.add %rblk, %bk : index
+          %bi8 = index.mul %bk, %c8 : index
+          %q8b = index.add %bi8, %grp : index
+          %qv, %qd = func.call @msl_load_q8_1_half(%q_na, %q8b, %half) : (buffer, index, index) -> (vector<16xi8>, f32)
+          %c = func.call @msl_q6_k_sub16_dp4a(%w_na, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+          %n = scalar.addf<reassoc|contract> %a, %c : f32
+          scf.yield %n : f32
+        }
+        scf.yield %acc : f32
+      } else {
+        scf.yield %neg_inf : f32
+      }
+      %dot_raw = kernel.subgroup.reduce<addf> %sum : f32
+      %dot = scf.select %rvalid, %dot_raw, %neg_inf : f32
+      %ri = index.cast %row : index to i32
+      %gt = scalar.cmpf ogt, %dot, %mv : f32
+      %eq = scalar.cmpf oeq, %dot, %mv : f32
+      %lt_id = scalar.cmpi slt, %ri, %mi : i32
+      %tie = scalar.andi %eq, %lt_id : i1
+      %take = scalar.ori %gt, %tie : i1
+      %nv = scf.select %take, %dot, %mv : f32
+      %ni = scf.select %take, %ri, %mi : i32
+      scf.yield %nv, %ni : f32, i32
+    }
+    scf.yield %bv, %bi : f32, i32
+  } else {
+    scf.yield %neg_inf, %big_id : f32, i32
+  }
+
+  %wmax = kernel.workgroup.reduce<maxnumf> %best_v : f32
+  %is_best = scalar.cmpf oeq, %best_v, %wmax : f32
+  %cid = scf.select %is_best, %best_i, %big_id : i32
+  %win = kernel.workgroup.reduce<minsi> %cid : i32
+
+  %is0 = index.cmp eq, %tx, %c0 : index
+  scf.if %is0 {
+    view.store %wmax, %avv[%bx] : f32, view<[%topk]xf32>
+    view.store %win, %aiv[%bx] : i32, view<[%topk]xi32>
+  }
+  kernel.return
+}
+
+// ===========================================================================
+// 5. @mtp_sl_gemv_selected_q5k_argmax(%w, %q8, %selected, %arg_val, %arg_idx)
+//    topk_blks WG x 256 threads. Selected blocks only -> WG argmax (val desc, id asc).
+// ===========================================================================
+kernel.def target(@rdna4_w32) @mtp_sl_gemv_selected_q5k_argmax() {
+  %u = index.constant 1 : index
+  %topk = config.get @msl.topk_blks : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%topk, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%w: buffer, %q8: buffer, %selected: buffer, %arg_val: buffer, %arg_idx: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %zero = scalar.constant 0.0 : f32
+  %neg_inf = scalar.constant -3.4e+38 : f32
+  %big_id = scalar.constant 2147483647 : i32
+  %c0_i = scalar.constant 0 : i32
+
+  %vocab = config.get @msl.vocab : index
+  %blk = config.get @msl.blk : index
+  %topk = config.get @msl.topk_blks : index
+  %bpr = config.get @msl.bpr256 : index
+  %spw = index.div %c256, %c32 : index   // 8 subgroups/WG
+  %bpi = index.div %c32, %c16 : index    // 2 Q5_K blocks/wave step
+
+  %bx = kernel.workgroup.id<x> : index
+  %tx = kernel.workitem.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %lblk = index.div %lane, %c16 : index
+  %sub = index.rem %lane, %c16 : index
+  %grp = index.div %sub, %c2 : index
+  %half = index.rem %sub, %c2 : index
+
+  %w_na, %q_na, %sel_na, %av_na, %ai_na = buffer.assume.noalias %w, %q8, %selected, %arg_val, %arg_idx : buffer, buffer, buffer, buffer, buffer
+  %selv = buffer.view %sel_na[%base] : buffer -> view<[%topk]xi32>
+  %avv = buffer.view %av_na[%base] : buffer -> view<[%topk]xf32>
+  %aiv = buffer.view %ai_na[%base] : buffer -> view<[%topk]xi32>
+
+  %sel_i = view.load %selv[%bx] : view<[%topk]xi32> -> i32
+  %sel_ok = scalar.cmpi sge, %sel_i, %c0_i : i32
+  %sel_raw = index.cast %sel_i : i32 to index
+  %blk_base = index.mul %sel_raw, %blk : index
+
+  %best_v, %best_i = scf.if %sel_ok -> (f32, i32) {
+    %bv, %bi = scf.for %lrow = [%subg to %blk step %spw](
+      %mv = %neg_inf : f32, %mi = %big_id : i32
+    ) -> (f32, i32) {
+      %row = index.add %blk_base, %lrow : index
+      %rvalid = index.cmp ult, %row, %vocab : index
+      %sum = scf.if %rvalid -> (f32) {
+        %rblk = index.mul %row, %bpr : index
+        %acc = scf.for %bk = [%lblk to %bpr step %bpi](%a = %zero : f32) -> (f32) {
+          %lb = index.add %rblk, %bk : index
+          %bi8 = index.mul %bk, %c8 : index
+          %q8b = index.add %bi8, %grp : index
+          %qv, %qd = func.call @msl_load_q8_1_half(%q_na, %q8b, %half) : (buffer, index, index) -> (vector<16xi8>, f32)
+          %c = func.call @msl_q5_k_sub16_dp4a(%w_na, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+          %n = scalar.addf<reassoc|contract> %a, %c : f32
+          scf.yield %n : f32
+        }
+        scf.yield %acc : f32
+      } else {
+        scf.yield %neg_inf : f32
+      }
+      %dot_raw = kernel.subgroup.reduce<addf> %sum : f32
+      %dot = scf.select %rvalid, %dot_raw, %neg_inf : f32
+      %ri = index.cast %row : index to i32
+      %gt = scalar.cmpf ogt, %dot, %mv : f32
+      %eq = scalar.cmpf oeq, %dot, %mv : f32
+      %lt_id = scalar.cmpi slt, %ri, %mi : i32
+      %tie = scalar.andi %eq, %lt_id : i1
+      %take = scalar.ori %gt, %tie : i1
+      %nv = scf.select %take, %dot, %mv : f32
+      %ni = scf.select %take, %ri, %mi : i32
+      scf.yield %nv, %ni : f32, i32
+    }
+    scf.yield %bv, %bi : f32, i32
+  } else {
+    scf.yield %neg_inf, %big_id : f32, i32
+  }
+
+  %wmax = kernel.workgroup.reduce<maxnumf> %best_v : f32
+  %is_best = scalar.cmpf oeq, %best_v, %wmax : f32
+  %cid = scf.select %is_best, %best_i, %big_id : i32
+  %win = kernel.workgroup.reduce<minsi> %cid : i32
+
+  %is0 = index.cmp eq, %tx, %c0 : index
+  scf.if %is0 {
+    view.store %wmax, %avv[%bx] : f32, view<[%topk]xf32>
+    view.store %win, %aiv[%bx] : i32, view<[%topk]xi32>
+  }
+  kernel.return
+}

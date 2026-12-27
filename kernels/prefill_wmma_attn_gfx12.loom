@@ -881,7 +881,7 @@ kernel.def target(@rdna4_w32) @wmma_gdn_chunk_scan_gfx12() {
   %sg = index.assume %sg0 [range(%sg0, 0, 3)] : index
   %lane = kernel.subgroup.lane.id : index
 
-  %q_h = index.div %h, %gqa_gdn : index
+  %q_h = index.rem %h, %hk : index
   %k_h = index.add %hk, %q_h : index
   %v_h = index.add %hk2, %h : index
   %alpha_i = index.add %hv, %h : index
