@@ -3217,6 +3217,10 @@ struct Engine {
       bool shexp_q4k = allow_shexp_kq_t4 && (sh_g_t == GGML_Q4_K && sh_u_t == GGML_Q4_K && sh_d_t == GGML_Q4_K);
       bool shexp_kq_fused = (shexp_q5k || shexp_q4k);
       const char* shexp_kq_suf = shexp_q5k ? "q5_k" : "q4_k";
+      const bool allow_shexp_iq_t4 =
+          (!std::getenv("STRATA_HRX_SHEXP_IQ_FUSE") || std::string(std::getenv("STRATA_HRX_SHEXP_IQ_FUSE")) != "0");
+      bool shexp_iq3xxs = allow_shexp_iq_t4 &&
+                          (sh_g_t == GGML_IQ3_XXS && sh_u_t == GGML_IQ3_XXS && sh_d_t == GGML_IQ3_XXS);
       emit_dense_t4(verify_items, pfx + "ffn_gate_inp.weight", b_mixed_t4, b_router_logits_t4, b_q8_mixed_t4, true);
       if (shexp_q8) {
         push(verify_items, k_sh_gu_t4, {weights.at(pfx + "ffn_gate_shexp.weight"), weights.at(pfx + "ffn_up_shexp.weight"), b_q8_mixed_t4, b_sh_inter_t4});
@@ -3224,6 +3228,10 @@ struct Engine {
         auto* k_sh_gu_kq_t4 = get_kernel("qwen4_shexp_kquant_t4.loom", "",
                                          std::string("fused_shared_gu_swiglu_") + shexp_kq_suf + "_dp4a_t4");
         push(verify_items, k_sh_gu_kq_t4, {weights.at(pfx + "ffn_gate_shexp.weight"), weights.at(pfx + "ffn_up_shexp.weight"), b_q8_mixed_t4, b_sh_inter_t4});
+      } else if (shexp_iq3xxs) {
+        auto* k_sh_gu_iq_t4 = get_kernel("qwen4_shexp_iq_t4.loom", "",
+                                         "fused_shared_gu_swiglu_iq3_xxs_dp4a_t4");
+        push(verify_items, k_sh_gu_iq_t4, {weights.at(pfx + "ffn_gate_shexp.weight"), weights.at(pfx + "ffn_up_shexp.weight"), b_iq3xxs_grid, b_q8_mixed_t4, b_sh_inter_t4});
       } else {
         // Generic non-Q8_0 shared expert fallback (e.g., JP-UD-IQ2_S Q5_K)
         emit_dense_t4(verify_items, pfx + "ffn_gate_shexp.weight", b_mixed_t4, b_ple_val_t4, b_q8_mixed_t4, true);
@@ -3262,6 +3270,10 @@ struct Engine {
         auto* k_sh_dn_kq_t4 = get_kernel("qwen4_shexp_kquant_t4.loom", "",
                                          std::string("fused_shared_down_") + shexp_kq_suf + "_f32_out_t4");
         push(verify_items, k_sh_dn_kq_t4, {weights.at(pfx + "ffn_down_shexp.weight"), b_sh_inter_t4, b_shexp_gate_t4, b_sh_out_t4});
+      } else if (shexp_iq3xxs) {
+        auto* k_sh_dn_iq_t4 = get_kernel("qwen4_shexp_iq_t4.loom", "",
+                                         "fused_shared_down_iq3_xxs_f32_out_t4");
+        push(verify_items, k_sh_dn_iq_t4, {weights.at(pfx + "ffn_down_shexp.weight"), b_iq3xxs_grid, b_sh_inter_t4, b_shexp_gate_t4, b_sh_out_t4});
       } else {
         push(verify_items, k_qsh_t4, {b_sh_inter_t4, b_q8_sh_t4});
         emit_dense_t4(verify_items, pfx + "ffn_down_shexp.weight", b_sh_inter_t4, b_ple_val_t4, b_q8_sh_t4, true);
@@ -3368,30 +3380,48 @@ struct Engine {
     push(draft_items, k_q2k_1, {b_mixed, b_q8_mixed});
     uint32_t gu40_type = wmeta.at(p40 + "ffn_gate_exps.weight").type;
     uint32_t dn40_type = wmeta.at(p40 + "ffn_down_exps.weight").type;
+    const uint32_t sh40_g_t = wmeta.at(p40 + "ffn_gate_shexp.weight").type;
+    const uint32_t sh40_u_t = wmeta.at(p40 + "ffn_up_shexp.weight").type;
+    const uint32_t sh40_d_t = wmeta.at(p40 + "ffn_down_shexp.weight").type;
+    const bool allow_shexp40_kq = (!std::getenv("STRATA_HRX_SHEXP_KQ_FUSE") || std::string(std::getenv("STRATA_HRX_SHEXP_KQ_FUSE")) != "0");
+    const bool sh40_q8 = allow_shexp40_kq && (sh40_g_t == GGML_Q8_0 && sh40_u_t == GGML_Q8_0 && sh40_d_t == GGML_Q8_0);
+    const bool sh40_q5k = allow_shexp40_kq && (sh40_g_t == GGML_Q5_K && sh40_u_t == GGML_Q5_K && sh40_d_t == GGML_Q5_K);
+    const bool sh40_q4k = allow_shexp40_kq && (sh40_g_t == GGML_Q4_K && sh40_u_t == GGML_Q4_K && sh40_d_t == GGML_Q4_K);
+    auto emit_shexp40_fused = [&]() {
+      if (sh40_q8) {
+        push(draft_items, get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_gu_swiglu_q8_dp4a"),
+             {weights.at(p40 + "ffn_gate_shexp.weight"), weights.at(p40 + "ffn_up_shexp.weight"), b_q8_mixed, b_sh_inter});
+        push(draft_items, get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_down_q8_f32_out"),
+             {weights.at(p40 + "ffn_down_shexp.weight"), b_sh_inter, b_shexp_gate, b_hc_up});
+      } else if (sh40_q5k || sh40_q4k) {
+        const char* suf = sh40_q5k ? "q5_k" : "q4_k";
+        push(draft_items, get_kernel("qwen4_shexp_kquant.loom", "", std::string("fused_shared_gu_swiglu_") + suf + "_dp4a"),
+             {weights.at(p40 + "ffn_gate_shexp.weight"), weights.at(p40 + "ffn_up_shexp.weight"), b_q8_mixed, b_sh_inter});
+        push(draft_items, get_kernel("qwen4_shexp_kquant.loom", "", std::string("fused_shared_down_") + suf + "_f32_out"),
+             {weights.at(p40 + "ffn_down_shexp.weight"), b_sh_inter, b_shexp_gate, b_hc_up});
+      } else {
+        emit_dense_gemv(draft_items, p40 + "ffn_gate_shexp.weight", b_mixed, b_ple_val, b_q8_mixed, true);
+        emit_dense_gemv(draft_items, p40 + "ffn_up_shexp.weight", b_mixed, b_block_out, b_q8_mixed, true);
+        push(draft_items, get_kernel("qwen4_layer_ops_fast.loom", "", "swiglu_f32_512"), {b_ple_val, b_block_out, b_sh_inter});
+        push(draft_items, k_q512_1, {b_sh_inter, b_q8_sh});
+        emit_dense_gemv(draft_items, p40 + "ffn_down_shexp.weight", b_sh_inter, b_ple_val, b_q8_sh, true);
+        push(draft_items, get_kernel("qwen4_layer_ops_fast.loom", "", "scale_vec2048_f32"), {b_ple_val, b_shexp_gate, b_hc_up});
+      }
+    };
     if (gu40_type == GGML_Q4_K && dn40_type == GGML_Q4_K) {
       push(draft_items, get_kernel("mtp_q4k_moe.loom", "", "fused_moe_gu_swiglu_q4_k_dp4a"),
            {weights.at(p40 + "ffn_gate_exps.weight"), weights.at(p40 + "ffn_up_exps.weight"), b_topk_ids, b_q8_mixed, b_moe_inter});
       push(draft_items, k_q4k_1, {b_moe_inter, b_q8_4096});
       push(draft_items, get_kernel("mtp_q4k_moe.loom", "", "fused_moe_down_combine_q4_k_dp4a"),
            {weights.at(p40 + "ffn_down_exps.weight"), b_topk_ids, b_topk_w, b_q8_4096, b_moe_out});
-      emit_dense_gemv(draft_items, p40 + "ffn_gate_shexp.weight", b_mixed, b_ple_val, b_q8_mixed, true);
-      emit_dense_gemv(draft_items, p40 + "ffn_up_shexp.weight", b_mixed, b_block_out, b_q8_mixed, true);
-      push(draft_items, get_kernel("qwen4_layer_ops_fast.loom", "", "swiglu_f32_512"), {b_ple_val, b_block_out, b_sh_inter});
-      push(draft_items, k_q512_1, {b_sh_inter, b_q8_sh});
-      emit_dense_gemv(draft_items, p40 + "ffn_down_shexp.weight", b_sh_inter, b_ple_val, b_q8_sh, true);
-      push(draft_items, get_kernel("qwen4_layer_ops_fast.loom", "", "scale_vec2048_f32"), {b_ple_val, b_shexp_gate, b_hc_up});
+      emit_shexp40_fused();
       push(draft_items, k_hcw, {b_R, b_moe_out, b_hc_inj});
       push(draft_items, k_hcw, {b_R, b_hc_up, b_hc_inj});
     } else {
       push_moe_gu(draft_items, gu40_type, false,
                   weights.at(p40 + "ffn_gate_exps.weight"), weights.at(p40 + "ffn_up_exps.weight"),
                   b_topk_ids, b_q8_mixed, b_moe_inter);
-      emit_dense_gemv(draft_items, p40 + "ffn_gate_shexp.weight", b_mixed, b_ple_val, b_q8_mixed, true);
-      emit_dense_gemv(draft_items, p40 + "ffn_up_shexp.weight", b_mixed, b_block_out, b_q8_mixed, true);
-      push(draft_items, get_kernel("qwen4_layer_ops_fast.loom", "", "swiglu_f32_512"), {b_ple_val, b_block_out, b_sh_inter});
-      push(draft_items, k_q512_1, {b_sh_inter, b_q8_sh});
-      emit_dense_gemv(draft_items, p40 + "ffn_down_shexp.weight", b_sh_inter, b_ple_val, b_q8_sh, true);
-      push(draft_items, get_kernel("qwen4_layer_ops_fast.loom", "", "scale_vec2048_f32"), {b_ple_val, b_shexp_gate, b_hc_up});
+      emit_shexp40_fused();
       push(draft_items, k_q4k_1, {b_moe_inter, b_q8_4096});
       push_moe_dn_addsh(draft_items, dn40_type, false,
                         weights.at(p40 + "ffn_down_exps.weight"),
