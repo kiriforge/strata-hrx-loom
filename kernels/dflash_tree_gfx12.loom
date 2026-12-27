@@ -510,7 +510,7 @@ func.def inline @tr_phase_c_step64_typed(
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
   vector.fragment.store<result> %o3, %my_tv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
 
   %pva = vector.load %my_tv[%lr0, %lc4] : view<16x16xf32> -> vector<4xf32>
   %pvb = vector.load %my_tv[%lr1, %lc4] : view<16x16xf32> -> vector<4xf32>
@@ -607,7 +607,7 @@ func.def inline @tr_fa2_gqa_split_core(
     %kv_lv = buffer.view %kv_lds[%base] : buffer -> view<64x72xf16>
     %kt_layout = encoding.layout.strided [1, 72] : encoding<layout>
     %kt_lv = buffer.view %kv_lds[%base] : buffer -> view<72x64xf16, %kt_layout>
-    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x64xf32>
+    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x68xf32>
     %ml_lv = buffer.view %ml_lds[%base] : buffer -> view<32x3xf32>
 
     %is_r32 = index.cmp ult, %tid, %c32 : index
@@ -698,7 +698,7 @@ func.def inline @tr_fa2_gqa_split_core(
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.yield %m3 : vector<8xf32>
       }
-      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x64xf32>
+      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x68xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %kp0 = index.add %kv_base, %lane : index
@@ -719,8 +719,8 @@ func.def inline @tr_fa2_gqa_split_core(
         %t_swa_r = index.sub %q_end, %swa_idx : index
         %r_start = scf.select %swa_on, %t_swa_r, %c0 : index
 
-        %v0_raw = view.load %s_lv[%r, %lane] : view<32x64xf32> -> f32
-        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x64xf32> -> f32
+        %v0_raw = view.load %s_lv[%r, %lane] : view<32x68xf32> -> f32
+        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x68xf32> -> f32
         %sc0_0 = scalar.mulf %v0_raw, %scale : f32
         %sc1_0 = scalar.mulf %v1_raw, %scale : f32
         %sc0_c, %sc1_c = scf.if %use_cap -> (f32, f32) {
@@ -985,7 +985,7 @@ func.def inline @tr_fa2_gqa_direct_core(
     %kv_lv = buffer.view %kv_lds[%base] : buffer -> view<64x72xf16>
     %kt_layout = encoding.layout.strided [1, 72] : encoding<layout>
     %kt_lv = buffer.view %kv_lds[%base] : buffer -> view<72x64xf16, %kt_layout>
-    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x64xf32>
+    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x68xf32>
     %ml_lv = buffer.view %ml_lds[%base] : buffer -> view<32x3xf32>
 
     %is_r32 = index.cmp ult, %tid, %c32 : index
@@ -1051,7 +1051,7 @@ func.def inline @tr_fa2_gqa_direct_core(
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.yield %m3 : vector<8xf32>
       }
-      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x64xf32>
+      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x68xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %kp0 = index.add %kv_base, %lane : index
@@ -1072,8 +1072,8 @@ func.def inline @tr_fa2_gqa_direct_core(
         %t_swa_r = index.sub %q_end, %swa_idx : index
         %r_start = scf.select %swa_on, %t_swa_r, %c0 : index
 
-        %v0_raw = view.load %s_lv[%r, %lane] : view<32x64xf32> -> f32
-        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x64xf32> -> f32
+        %v0_raw = view.load %s_lv[%r, %lane] : view<32x68xf32> -> f32
+        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x68xf32> -> f32
         %sc0_0 = scalar.mulf %v0_raw, %scale : f32
         %sc1_0 = scalar.mulf %v1_raw, %scale : f32
         %sc0_c, %sc1_c = scf.if %use_cap -> (f32, f32) {

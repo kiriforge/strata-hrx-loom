@@ -20,6 +20,13 @@
 #include <windows.h>
 #endif
 
+#if (defined(_WIN32) && (defined(_M_X64) || defined(_M_IX86))) || defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+#define STRATA_DF_HAS_PREFETCH 1
+#else
+#define STRATA_DF_HAS_PREFETCH 0
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -245,14 +252,30 @@ inline void build_dflash2_tree_m16(
     int32_t tok;
     int32_t depth;
   };
-  std::vector<FrontierCand> frontier;
-  frontier.reserve((size_t)(node_cap * branch_cap));
+  static constexpr size_t kMaxFrontier = (size_t)DFlashTree::kMaxNodes * 16u;
+  FrontierCand frontier[kMaxFrontier];
+  size_t frontier_size = 0;
   float node_cum_logp[DFlashTree::kMaxNodes] = {};
   int node_children[DFlashTree::kMaxNodes] = {};
   node_cum_logp[0] = 0.0f;
 
-  std::vector<float> cond(rank, 0.0f);
-  std::vector<float> scores(top_k, 0.0f);
+  static constexpr uint32_t kStackRank = 512u;
+  float cond_stack[kStackRank];
+  std::vector<float> cond_heap;
+  float* cond = cond_stack;
+  if (rank > kStackRank) {
+    cond_heap.resize(rank);
+    cond = cond_heap.data();
+  }
+
+  static constexpr uint32_t kStackTopK = 64u;
+  float scores_stack[kStackTopK];
+  std::vector<float> scores_heap;
+  float* scores = scores_stack;
+  if (top_k > kStackTopK) {
+    scores_heap.resize(top_k);
+    scores = scores_heap.data();
+  }
 
   auto expand_node = [&](int u) {
     int d = out.depth[u];
@@ -266,17 +289,45 @@ inline void build_dflash2_tree_m16(
         cond[r] = dt::dt_bf16_to_f32(prow[r]) * grow[r];
       }
     } else {
-      std::fill(cond.begin(), cond.end(), 0.0f);
+      std::fill(cond, cond + rank, 0.0f);
     }
 
     const int32_t* crows = cand_ids + (size_t)pos * top_k;
     const float* urows = unary_vals + (size_t)pos * top_k;
+#if STRATA_DF_HAS_PREFETCH
+    const size_t row_bytes = (size_t)rank * sizeof(uint16_t);
+    const uint32_t pf_init = std::min<uint32_t>(top_k, 16u);
+    for (uint32_t pv = 0; pv < pf_init; ++pv) {
+      int32_t pcid = crows[pv];
+      if (pcid >= 0 && (uint32_t)pcid < vocab_size) {
+        const char* p = reinterpret_cast<const char*>(next_bf16 + (size_t)pcid * rank);
+        _mm_prefetch(p, _MM_HINT_T0);
+        if (row_bytes > 64u) _mm_prefetch(p + 64, _MM_HINT_T0);
+      }
+    }
+#endif
     float max_s = -1e38f;
     for (uint32_t v = 0; v < top_k; ++v) {
+#if STRATA_DF_HAS_PREFETCH
+      if (v + 16u < top_k) {
+        int32_t pcid = crows[v + 16u];
+        if (pcid >= 0 && (uint32_t)pcid < vocab_size) {
+          const char* p = reinterpret_cast<const char*>(next_bf16 + (size_t)pcid * rank);
+          _mm_prefetch(p, _MM_HINT_T0);
+          if (row_bytes > 64u) _mm_prefetch(p + 64, _MM_HINT_T0);
+        }
+      }
+#endif
       int32_t cid = crows[v];
       float dot = 0.0f;
       if (cid >= 0 && (uint32_t)cid < vocab_size) {
         const uint16_t* nrow = next_bf16 + (size_t)cid * rank;
+#if STRATA_DF_HAS_PREFETCH
+        const char* np = reinterpret_cast<const char*>(nrow);
+        for (size_t off = 128u; off < row_bytes; off += 64u) {
+          _mm_prefetch(np + off, _MM_HINT_T0);
+        }
+#endif
         for (uint32_t r = 0; r < rank; ++r) {
           dot += dt::dt_bf16_to_f32(nrow[r]) * cond[r];
         }
@@ -326,20 +377,21 @@ inline void build_dflash2_tree_m16(
       }
     }
     for (int j = 0; j < n_chosen; ++j) {
-      frontier.push_back({node_cum_logp[u] + chosen_lp[j], (int32_t)u, chosen_toks[j], (int32_t)(d + 1)});
+      if (frontier_size < kMaxFrontier) {
+        frontier[frontier_size++] = {node_cum_logp[u] + chosen_lp[j], (int32_t)u, chosen_toks[j], (int32_t)(d + 1)};
+      }
     }
   };
 
   expand_node(0);
 
-  while (out.count < node_cap && !frontier.empty()) {
+  while (out.count < node_cap && frontier_size > 0) {
     size_t best_i = 0;
-    for (size_t i = 1; i < frontier.size(); ++i) {
+    for (size_t i = 1; i < frontier_size; ++i) {
       if (frontier[i].cum_logp > frontier[best_i].cum_logp) best_i = i;
     }
     FrontierCand best = frontier[best_i];
-    frontier[best_i] = frontier.back();
-    frontier.pop_back();
+    frontier[best_i] = frontier[--frontier_size];
 
     if (node_children[best.parent] >= branch_cap) continue;
     int idx = out.count++;
@@ -358,10 +410,12 @@ inline void build_dflash2_tree_m16(
   // to node indices 0..k while preserving topological order (parent[i] < i) and
   // mask invariants. When verification accepts a prefix of that likeliest path,
   // compact_tree_state() sees accepted_nodes[i] == i and skips the GPU copy.
-  bool likeliest_first = true;
-  if (const char* el = std::getenv("STRATA_HRX_DF_TREE_LIKELIEST_FIRST")) {
-    if (std::string(el) == "0") likeliest_first = false;
-  }
+  static const bool likeliest_first = []() {
+    if (const char* el = std::getenv("STRATA_HRX_DF_TREE_LIKELIEST_FIRST")) {
+      if (el[0] == '0' && el[1] == '\0') return false;
+    }
+    return true;
+  }();
   if (likeliest_first && out.count > 2) {
     int n = out.count;
     bool on_path[DFlashTree::kMaxNodes] = {};
@@ -1272,6 +1326,9 @@ struct DFlashDrafter {
   int pending_inj_ver_m = 0;
   int32_t pending_inj_ver_pos = 0;
   bool h_dr_emb_mask_ready = false;
+  bool tree_env_ready = false;
+  float cached_tree_temp = 1.5f;
+  int cached_tree_max_branch = 4;
 
   ~DFlashDrafter() {
     if (inj_pf_cmd) hrx_hal_cmdbuf_destroy(inj_pf_cmd);
@@ -1924,6 +1981,7 @@ struct DFlashDrafter {
             nullptr, log_fp, &target_eng);
       }
     }
+    cache_tree_env();
     graphs_ready = true;
   }
 
@@ -1995,6 +2053,22 @@ struct DFlashDrafter {
     run_selector_cpu(anchor_id, h_dr_cands_buf.data(), h_dr_unary_buf.data(), h_dr_gates_buf.data(), draft_out);
   }
 
+  void cache_tree_env() {
+    float temp = 1.5f;
+    if (const char* et = std::getenv("STRATA_HRX_DF_TREE_TEMP")) {
+      float v = std::strtof(et, nullptr);
+      if (v > 0.05f && v < 20.0f) temp = v;
+    }
+    int max_branch = 4;
+    if (const char* eb = std::getenv("STRATA_HRX_DF_TREE_MAX_BRANCH")) {
+      int v = std::atoi(eb);
+      if (v >= 1 && v <= 16) max_branch = v;
+    }
+    cached_tree_temp = temp;
+    cached_tree_max_branch = max_branch;
+    tree_env_ready = true;
+  }
+
   void draft_tree_block(int32_t anchor_id,
                         int32_t base_pos,
                         int max_nodes,
@@ -2003,22 +2077,13 @@ struct DFlashDrafter {
                         DFlashTree& tree_out,
                         double* out_gpu_us = nullptr) {
     draft_block_gpu(anchor_id, base_pos, target_eng, out_gpu_us);
-    float tree_temp = 1.5f;
-    if (const char* et = std::getenv("STRATA_HRX_DF_TREE_TEMP")) {
-      float v = std::strtof(et, nullptr);
-      if (v > 0.05f && v < 20.0f) tree_temp = v;
-    }
-    int max_branch = 4;
-    if (const char* eb = std::getenv("STRATA_HRX_DF_TREE_MAX_BRANCH")) {
-      int v = std::atoi(eb);
-      if (v >= 1 && v <= 16) max_branch = v;
-    }
+    if (!tree_env_ready) cache_tree_env();
     build_dflash2_tree_m16(
         anchor_id, h_dr_cands_buf.data(), h_dr_unary_buf.data(), h_dr_gates_buf.data(),
         sel_prev_bf16.data(), sel_next_bf16.data(),
         cfg.block_size, cfg.selector_top_k, cfg.selector_rank, cfg.vocab_size,
         cfg.softcap_post, cfg.final_softcap,
-        max_nodes, max_depth, tree_temp, max_branch, tree_out);
+        max_nodes, max_depth, cached_tree_temp, cached_tree_max_branch, tree_out);
   }
 
   void draft_block_gpu(int32_t anchor_id,
@@ -2055,6 +2120,7 @@ struct DFlashDrafter {
     }
     target_eng.read_embed_row_raw(anchor_id, h_dr_anchor_buf, false);
     std::memcpy(h_dr_emb_buf.data(), h_dr_anchor_buf.data(), (size_t)D * sizeof(float));
+    // Full upload is required because pd_residual_add_batch mutates dr_x in-place across all rows [0..B-1].
     if (hrx_hal_buffer_upload(rt, dr_x, h_dr_emb_buf.data(), h_dr_emb_buf.size() * sizeof(float), err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DFLASH] upload dr_x: %s\n", err);
       std::exit(1);

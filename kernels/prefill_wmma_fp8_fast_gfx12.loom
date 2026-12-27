@@ -28,7 +28,22 @@
 //        applying -dm * x_sum32 ONCE per M-row across all 4 N-tiles before WMMA
 //        (kills all 4 ndm VGPR before WMMA starts; sb=1 hits L1 cache line from sb=0).
 //      - Shares loaded wb0/wb1 (rhs) fragments across both M-subtiles (halves W LDS reads).
+//      - Eliminates 68 redundant scope(subgroup) fences per Q4_K block (156 -> 88):
+//        removed from Phase A staging, wff_apply_dm_xsum_4n_one, and all 3 inside MMA helper;
+//        keeps only the minimal VGPR-liveness fences between header/xsum/tile phases and the
+//        required workgroup barriers + epilogue LDS visibility fence.
+//      - M0/M1 X-sharing (@wff_mma_1m1n_share_x): preloads xa0/xa1 once per M-subtile across
+//        all 4 N-tiles, cutting ds_load_b64 from 24 -> 20 per sub-block (LDS ops 108 -> 104).
 //      - Uses zero extra LDS beyond 16 KiB.
+//      - NOTE on future optimization opportunities (requires C++ / caller layout changes):
+//        (a) x_sum32 layout: current [max_m, bpr32]xf32 issues 16x scalar global_load_b32 per
+//            sub-block (M-strided across lanes). Transposing to [bpr32, max_m]xf32 (or
+//            [bpr32/2, max_m, 2]xf32 for sbh=0,1 pairs -> global_load_b64) enables coalesced
+//            loads and halves load count without raising VGPR pressure.
+//        (b) f16out variant: add a @wff_store_tile16_f16_b128 epilogue converting scaled
+//            vector<8xf32> -> vector<8xf16> (or vector<4xf16> after 2x2 staging in the same
+//            1024 B wave-private LDS slice) and issuing global_store_b128 (8xf16/lane) to
+//            halve epilogue global write bandwidth.
 //   6. Coalesced global_store_b128 epilogue reusing 8 KiB (8 x 1 KiB) of LDS.
 //
 // Wave32 v_wmma_f32_16x16x16_fp8_fp8 fragment layout (verified on gfx1201):
@@ -79,7 +94,10 @@ func.def inline @wff_q4k_nib4_to_f8_i32(%raw: i32, %sh: i32) -> (i32) {
 
 // Load Q4_K header fields for row n_col, block bi, sub-block sb in 0..7.
 // Reads only the 4 bytes needed for sb (d+dm u32, plus 3 scale bytes from the same 16B header line).
-// This avoids vector<4xi32> slice hoisting across the sbh loop and eliminates ~10 live VGPRs.
+// This avoids vector<4xi32> slice hoisting across the sbh loop and keeps peak VGPR <= 120 (75% occ).
+// NOTE: A packed 16B global_load_b128 per-quarter variant (@wff_load_hdr_pair_pack) cut header
+// global loads 8x (128 -> 16 per Q4_K block) and SGPR 56 -> 36, but raised peak live VGPR
+// from 115 to 116 (+4 VGPR for psm across sbh=0,1), crossing the 120 -> 128 VGPR tier (75% -> 62% occ).
 func.def inline @wff_load_hdr_sc_one(%w_na: buffer, %rows: index, %bpr: index,
                                      %n_col: index, %bi: index, %sb: index) -> (f32, f32) {
   %c0 = index.constant 0 : index
@@ -188,87 +206,51 @@ func.def inline @wff_apply_dm_xsum_4n_one(
 
     scf.yield %u0, %u1, %u2, %u3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
   }
-  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
   func.return %o0, %o1, %o2, %o3 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
 }
 
-// Compute 2x1 M-subtile pair for one N-tile and one K=32 sub-block (chunks c_k0, c_k1),
-// sharing loaded W fragments wb0/wb1 across both M-subtiles with minimal live VGPR.
-// Uses constant +128/+256/+384 (8B units = 1024/2048/3072 B) offsets from wave bases
-// so the compiler folds them into ds_load_b64 immediate offsets instead of live VGPR shifts.
-func.def inline @wff_mma_2m1n_share_w(
-    %a0: vector<8xf32>, %a1: vector<8xf32>,
-    %x_r: view<1024x2xi32>, %w_r: view<1024x2xi32>,
-    %xm0_b: index, %wn0_b: index, %n_off: index, %kh: index, %swz: index,
-    %c_k0: index, %c_k1: index, %dsc: f32
-) -> (vector<8xf32>, vector<8xf32>) {
+// Compute 1x1 M-subtile for one N-tile and one K=32 sub-block (chunks ck0, ck1),
+// reusing preloaded X fragments (xa0, xa1) across all 4 N-tiles and streaming wb0/wb1
+// one at a time (cuts ds_load_b64 from 24 -> 20 per sub-block while staying at 120 VGPR / 75% occ).
+func.def inline @wff_mma_1m1n_share_x(
+    %a: vector<8xf32>,
+    %w_r: view<1024x2xi32>,
+    %wn0_b: index, %n_off: index, %ck0: index, %ck1: index,
+    %xa0_b: vector<8xf8E4M3>, %xa1_b: vector<8xf8E4M3>,
+    %dsc: f32
+) -> (vector<8xf32>) {
   %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
+  %c1_l = index.constant 1 : index
+  %c8_l = index.constant 8 : index
   %c16 = index.constant 16 : index
-  %c128 = index.constant 128 : index
-  %sw0 = index.xori %c_k0, %swz : index
-  %sw1 = index.xori %c_k1, %swz : index
-  %s0_2 = index.shli %sw0, %c1 : index
-  %s1_2 = index.shli %sw1, %c1 : index
-  %ck0 = index.ori %s0_2, %kh : index
-  %ck1 = index.ori %s1_2, %kh : index
+
   %w_b = index.add %wn0_b, %n_off : index
   %w_i0 = index.add %w_b, %ck0 : index
   %w_i1 = index.add %w_b, %ck1 : index
 
-  %wb0_w = vector.load %w_r[%w_i0, %c0] : view<1024x2xi32> -> vector<2xi32>
-  %wb1_w = vector.load %w_r[%w_i1, %c0] : view<1024x2xi32> -> vector<2xi32>
-  %wb0_b = vector.bitcast %wb0_w : vector<2xi32> to vector<8xf8E4M3>
-  %wb1_b = vector.bitcast %wb1_w : vector<2xi32> to vector<8xf8E4M3>
-  %wb0 = vector.fragment<rhs> %wb0_b shape [%c16, %c16] : vector<8xf8E4M3>
-  %wb1 = vector.fragment<rhs> %wb1_b shape [%c16, %c16] : vector<8xf8E4M3>
-
   %z8 = vector.splatf 0.0 : vector<8xf32>
   %iz = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
-  %c1_l = index.constant 1 : index
-  %c8_l = index.constant 8 : index
 
-  // M0 tile (load K-half 0 and 1 sequentially so xa/wb live count stays tiny)
-  %x00_i = index.add %xm0_b, %ck0 : index
-  %x01_i = index.add %xm0_b, %ck1 : index
-  %xa00_w = vector.load %x_r[%x00_i, %c0] : view<1024x2xi32> -> vector<2xi32>
-  %xa00_b = vector.bitcast %xa00_w : vector<2xi32> to vector<8xf8E4M3>
-  %xa00 = vector.fragment<lhs> %xa00_b shape [%c16, %c16] : vector<8xf8E4M3>
-  %t0_0 = vector.mma %xa00, %wb0, %iz : vector<8xf8E4M3>, vector<8xf8E4M3>, vector<8xf32>
-  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-  %xa01_w = vector.load %x_r[%x01_i, %c0] : view<1024x2xi32> -> vector<2xi32>
-  %xa01_b = vector.bitcast %xa01_w : vector<2xi32> to vector<8xf8E4M3>
-  %xa01 = vector.fragment<lhs> %xa01_b shape [%c16, %c16] : vector<8xf8E4M3>
-  %t0_1 = vector.mma %xa01, %wb1, %t0_0 : vector<8xf8E4M3>, vector<8xf8E4M3>, vector<8xf32>
-  %n0 = scf.for %j = [%c0 to %c8_l step %c1_l](%acc_j = %a0 : vector<8xf32>) -> (vector<8xf32>) unroll {
-    %tv = vector.extract %t0_1[%j] : vector<8xf32> -> f32
+  %xa0 = vector.fragment<lhs> %xa0_b shape [%c16, %c16] : vector<8xf8E4M3>
+  %wb0_w = vector.load %w_r[%w_i0, %c0] : view<1024x2xi32> -> vector<2xi32>
+  %wb0_b = vector.bitcast %wb0_w : vector<2xi32> to vector<8xf8E4M3>
+  %wb0 = vector.fragment<rhs> %wb0_b shape [%c16, %c16] : vector<8xf8E4M3>
+  %t0 = vector.mma %xa0, %wb0, %iz : vector<8xf8E4M3>, vector<8xf8E4M3>, vector<8xf32>
+
+  %xa1 = vector.fragment<lhs> %xa1_b shape [%c16, %c16] : vector<8xf8E4M3>
+  %wb1_w = vector.load %w_r[%w_i1, %c0] : view<1024x2xi32> -> vector<2xi32>
+  %wb1_b = vector.bitcast %wb1_w : vector<2xi32> to vector<8xf8E4M3>
+  %wb1 = vector.fragment<rhs> %wb1_b shape [%c16, %c16] : vector<8xf8E4M3>
+  %t1 = vector.mma %xa1, %wb1, %t0 : vector<8xf8E4M3>, vector<8xf8E4M3>, vector<8xf32>
+
+  %out = scf.for %j = [%c0 to %c8_l step %c1_l](%acc_j = %a : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %tv = vector.extract %t1[%j] : vector<8xf32> -> f32
     %av = vector.extract %acc_j[%j] : vector<8xf32> -> f32
     %nv = scalar.fmaf<reassoc|contract> %tv, %dsc, %av : f32
     %uv = vector.insert %nv into %acc_j[%j] : f32, vector<8xf32>
     scf.yield %uv : vector<8xf32>
   }
-  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-
-  // M1 tile (offset +128 in 8B units = +1024 B)
-  %x10_i = index.add %x00_i, %c128 : index
-  %x11_i = index.add %x01_i, %c128 : index
-  %xa10_w = vector.load %x_r[%x10_i, %c0] : view<1024x2xi32> -> vector<2xi32>
-  %xa10_b = vector.bitcast %xa10_w : vector<2xi32> to vector<8xf8E4M3>
-  %xa10 = vector.fragment<lhs> %xa10_b shape [%c16, %c16] : vector<8xf8E4M3>
-  %t1_0 = vector.mma %xa10, %wb0, %iz : vector<8xf8E4M3>, vector<8xf8E4M3>, vector<8xf32>
-  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-  %xa11_w = vector.load %x_r[%x11_i, %c0] : view<1024x2xi32> -> vector<2xi32>
-  %xa11_b = vector.bitcast %xa11_w : vector<2xi32> to vector<8xf8E4M3>
-  %xa11 = vector.fragment<lhs> %xa11_b shape [%c16, %c16] : vector<8xf8E4M3>
-  %t1_1 = vector.mma %xa11, %wb1, %t1_0 : vector<8xf8E4M3>, vector<8xf8E4M3>, vector<8xf32>
-  %n1 = scf.for %j = [%c0 to %c8_l step %c1_l](%acc_j = %a1 : vector<8xf32>) -> (vector<8xf32>) unroll {
-    %tv = vector.extract %t1_1[%j] : vector<8xf32> -> f32
-    %av = vector.extract %acc_j[%j] : vector<8xf32> -> f32
-    %nv = scalar.fmaf<reassoc|contract> %tv, %dsc, %av : f32
-    %uv = vector.insert %nv into %acc_j[%j] : f32, vector<8xf32>
-    scf.yield %uv : vector<8xf32>
-  }
-  func.return %n0, %n1 : vector<8xf32>, vector<8xf32>
+  func.return %out : vector<8xf32>
 }
 
 // Compute one K=32 sub-block across all 8 tiles (4 N-tiles x 2 M-subtiles).
@@ -286,6 +268,7 @@ func.def inline @wff_run_sb(
 ) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>,
       vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
   %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
   %c8 = index.constant 8 : index
   %c128 = index.constant 128 : index
   %c256 = index.constant 256 : index
@@ -311,6 +294,7 @@ func.def inline @wff_run_sb(
   ) : (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>,
        f32, f32, f32, f32, buffer, index, index, index, index, index)
     -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
   %s4, %s5, %s6, %s7 = func.call @wff_apply_dm_xsum_4n_one(
     %a4, %a5, %a6, %a7, %ndm0, %ndm1, %ndm2, %ndm3,
     %sm_na, %max_m, %bpr32, %max_m1, %gm1_8, %sb_g
@@ -325,17 +309,51 @@ func.def inline @wff_run_sb(
   %wn0_r = index.add %sg_n0, %ln_rc : index
   %wn0_b = index.mul %wn0_r, %c8 : index
 
-  %o0, %o4 = func.call @wff_mma_2m1n_share_w(%s0, %s4, %x_r, %w_r, %xm0_b, %wn0_b, %c0, %kh, %swz, %c_k0, %c_k1, %d0)
-    : (vector<8xf32>, vector<8xf32>, view<1024x2xi32>, view<1024x2xi32>, index, index, index, index, index, index, index, f32) -> (vector<8xf32>, vector<8xf32>)
+  %sw0 = index.xori %c_k0, %swz : index
+  %sw1 = index.xori %c_k1, %swz : index
+  %s0_2 = index.shli %sw0, %c1 : index
+  %s1_2 = index.shli %sw1, %c1 : index
+  %ck0 = index.ori %s0_2, %kh : index
+  %ck1 = index.ori %s1_2, %kh : index
+
+  // Phase M0: preload X0 (2 x ds_load_b64 = 4 VGPR) and reuse across all 4 N-tiles
+  %x00_i = index.add %xm0_b, %ck0 : index
+  %x01_i = index.add %xm0_b, %ck1 : index
+  %xa00_w = vector.load %x_r[%x00_i, %c0] : view<1024x2xi32> -> vector<2xi32>
+  %xa01_w = vector.load %x_r[%x01_i, %c0] : view<1024x2xi32> -> vector<2xi32>
+  %xa00_b = vector.bitcast %xa00_w : vector<2xi32> to vector<8xf8E4M3>
+  %xa01_b = vector.bitcast %xa01_w : vector<2xi32> to vector<8xf8E4M3>
+  %o0 = func.call @wff_mma_1m1n_share_x(%s0, %w_r, %wn0_b, %c0, %ck0, %ck1, %xa00_b, %xa01_b, %d0)
+    : (vector<8xf32>, view<1024x2xi32>, index, index, index, index, vector<8xf8E4M3>, vector<8xf8E4M3>, f32) -> (vector<8xf32>)
   kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-  %o1, %o5 = func.call @wff_mma_2m1n_share_w(%s1, %s5, %x_r, %w_r, %xm0_b, %wn0_b, %c128, %kh, %swz, %c_k0, %c_k1, %d1)
-    : (vector<8xf32>, vector<8xf32>, view<1024x2xi32>, view<1024x2xi32>, index, index, index, index, index, index, index, f32) -> (vector<8xf32>, vector<8xf32>)
+  %o1 = func.call @wff_mma_1m1n_share_x(%s1, %w_r, %wn0_b, %c128, %ck0, %ck1, %xa00_b, %xa01_b, %d1)
+    : (vector<8xf32>, view<1024x2xi32>, index, index, index, index, vector<8xf8E4M3>, vector<8xf8E4M3>, f32) -> (vector<8xf32>)
   kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-  %o2, %o6 = func.call @wff_mma_2m1n_share_w(%s2, %s6, %x_r, %w_r, %xm0_b, %wn0_b, %c256, %kh, %swz, %c_k0, %c_k1, %d2)
-    : (vector<8xf32>, vector<8xf32>, view<1024x2xi32>, view<1024x2xi32>, index, index, index, index, index, index, index, f32) -> (vector<8xf32>, vector<8xf32>)
+  %o2 = func.call @wff_mma_1m1n_share_x(%s2, %w_r, %wn0_b, %c256, %ck0, %ck1, %xa00_b, %xa01_b, %d2)
+    : (vector<8xf32>, view<1024x2xi32>, index, index, index, index, vector<8xf8E4M3>, vector<8xf8E4M3>, f32) -> (vector<8xf32>)
   kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-  %o3, %o7 = func.call @wff_mma_2m1n_share_w(%s3, %s7, %x_r, %w_r, %xm0_b, %wn0_b, %c384, %kh, %swz, %c_k0, %c_k1, %d3)
-    : (vector<8xf32>, vector<8xf32>, view<1024x2xi32>, view<1024x2xi32>, index, index, index, index, index, index, index, f32) -> (vector<8xf32>, vector<8xf32>)
+  %o3 = func.call @wff_mma_1m1n_share_x(%s3, %w_r, %wn0_b, %c384, %ck0, %ck1, %xa00_b, %xa01_b, %d3)
+    : (vector<8xf32>, view<1024x2xi32>, index, index, index, index, vector<8xf8E4M3>, vector<8xf8E4M3>, f32) -> (vector<8xf32>)
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
+
+  // Phase M1: preload X1 (2 x ds_load_b64 = 4 VGPR) and reuse across all 4 N-tiles
+  %x10_i = index.add %x00_i, %c128 : index
+  %x11_i = index.add %x01_i, %c128 : index
+  %xa10_w = vector.load %x_r[%x10_i, %c0] : view<1024x2xi32> -> vector<2xi32>
+  %xa11_w = vector.load %x_r[%x11_i, %c0] : view<1024x2xi32> -> vector<2xi32>
+  %xa10_b = vector.bitcast %xa10_w : vector<2xi32> to vector<8xf8E4M3>
+  %xa11_b = vector.bitcast %xa11_w : vector<2xi32> to vector<8xf8E4M3>
+  %o4 = func.call @wff_mma_1m1n_share_x(%s4, %w_r, %wn0_b, %c0, %ck0, %ck1, %xa10_b, %xa11_b, %d0)
+    : (vector<8xf32>, view<1024x2xi32>, index, index, index, index, vector<8xf8E4M3>, vector<8xf8E4M3>, f32) -> (vector<8xf32>)
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
+  %o5 = func.call @wff_mma_1m1n_share_x(%s5, %w_r, %wn0_b, %c128, %ck0, %ck1, %xa10_b, %xa11_b, %d1)
+    : (vector<8xf32>, view<1024x2xi32>, index, index, index, index, vector<8xf8E4M3>, vector<8xf8E4M3>, f32) -> (vector<8xf32>)
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
+  %o6 = func.call @wff_mma_1m1n_share_x(%s6, %w_r, %wn0_b, %c256, %ck0, %ck1, %xa10_b, %xa11_b, %d2)
+    : (vector<8xf32>, view<1024x2xi32>, index, index, index, index, vector<8xf8E4M3>, vector<8xf8E4M3>, f32) -> (vector<8xf32>)
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
+  %o7 = func.call @wff_mma_1m1n_share_x(%s7, %w_r, %wn0_b, %c384, %ck0, %ck1, %xa10_b, %xa11_b, %d3)
+    : (vector<8xf32>, view<1024x2xi32>, index, index, index, index, vector<8xf8E4M3>, vector<8xf8E4M3>, f32) -> (vector<8xf32>)
   func.return %o0, %o1, %o2, %o3, %o4, %o5, %o6, %o7
     : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>,
       vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
@@ -497,8 +515,56 @@ kernel.def target(@rdna4_w32) @wf_quant_f16_to_fp8_fast() {
       view.store %scale, %scv[%m] : f32, view<[%max_m]xf32>
     }
 
-    // Pass 2: quantize to f8E4M3FN per 32-element block (1 Wave32 == 1 block) + exact sum32
-    scf.for %sb = [%sg to %bpr32 step %c8] {
+    // Pass 2: vectorized FP16 -> f8E4M3FN (vector<8xf16> b128 load -> vector<8xf8E4M3> b64 store)
+    // Each Wave32 processes 8 x 32-element blocks (256 elems) per iteration; 4 adjacent lanes
+    // sum one 32-element block via 2x xor shuffle (xor 1, xor 2), cutting global memory ops
+    // and subgroup reductions by 8x. Tail blocks (when bpr32 % 8 != 0) fall back safely.
+    %c2 = index.constant 2 : index
+    %c3 = index.constant 3 : index
+    %c4 = index.constant 4 : index
+    %c1_i = scalar.constant 1 : i32
+    %c2_i = scalar.constant 2 : i32
+    %c32_i = scalar.constant 32 : i32
+    %bpr32_g8 = index.div %bpr32, %c8 : index
+    %bpr32_v8 = index.mul %bpr32_g8, %c8 : index
+    %sg_b8 = index.mul %sg, %c8 : index
+    %lane_8 = index.mul %lane, %c8 : index
+    %lane_mod4 = index.andi %lane, %c3 : index
+    %is_blk_l0 = index.cmp eq, %lane_mod4, %c0 : index
+    %lane_blk = index.shrui %lane, %c2 : index
+    %zf8 = vector.splatf 0.0 : vector<8xf8E4M3>
+    %c64 = index.constant 64 : index
+
+    scf.for %sb_base = [%sg_b8 to %bpr32_v8 step %c64] {
+      %k_base = index.mul %sb_base, %c32 : index
+      %k8 = index.add %k_base, %lane_8 : index
+      %hv = vector.load %iv[%m, %k8] : view<[%max_m]x[%cols]xf16> -> vector<8xf16>
+      %fv = vector.extf %hv : vector<8xf16> to vector<8xf32>
+      %qv, %s8 = scf.for %j = [%c0 to %c8 step %c1](%q_acc = %zf8 : vector<8xf8E4M3>, %sum_acc = %zero : f32) -> (vector<8xf8E4M3>, f32) unroll {
+        %e = vector.extract %fv[%j] : vector<8xf32> -> f32
+        %f = scalar.mulf %e, %inv_scale : f32
+        %cl_hi = scalar.minnumf %f, %c448 : f32
+        %cl = scalar.maxnumf %cl_hi, %cn448 : f32
+        %q8 = scalar.fptrunc %cl : f32 to f8E4M3
+        %q_next = vector.insert %q8 into %q_acc[%j] : f8E4M3, vector<8xf8E4M3>
+        %fq = scalar.extf %q8 : f8E4M3 to f32
+        %sum_next = scalar.addf %sum_acc, %fq : f32
+        scf.yield %q_next, %sum_next : vector<8xf8E4M3>, f32
+      }
+      vector.store %qv, %ov[%m, %k8] : vector<8xf8E4M3>, view<[%max_m]x[%cols]xf8E4M3>
+      %p1, %v1 = kernel.subgroup.shuffle<xor> %s8, %c1_i, %c32_i : f32, i32, i32
+      %s16 = scalar.addf %s8, %p1 : f32
+      %p2, %v2 = kernel.subgroup.shuffle<xor> %s16, %c2_i, %c32_i : f32, i32, i32
+      %s32 = scalar.addf %s16, %p2 : f32
+      scf.if %is_blk_l0 {
+        %sb_out = index.add %sb_base, %lane_blk : index
+        view.store %s32, %smv[%m, %sb_out] : f32, view<[%max_m]x[%bpr32]xf32>
+      }
+    }
+
+    // Scalar tail loop for remaining blocks when bpr32 % 8 != 0 (0 iterations for cols % 256 == 0)
+    %tail_start = index.add %bpr32_v8, %sg : index
+    scf.for %sb = [%tail_start to %bpr32 step %c8] {
       %sb32 = index.mul %sb, %c32 : index
       %k = index.add %sb32, %lane : index
       %h = view.load %iv[%m, %k] : view<[%max_m]x[%cols]xf16> -> f16
@@ -659,7 +725,6 @@ kernel.def target(@rdna4_w32) @wmma_fp8_gemm_q4_k_128x128_fast() {
         }
         vector.store %xv_lo, %x_w[%dst_lo, %c0] : vector<4xi32>, view<512x4xi32>
         vector.store %xv_hi, %x_w[%dst_hi, %c0] : vector<4xi32>, view<512x4xi32>
-        kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
 
         // Phase B: load 16B packed Q4_K qs once (0 when out-of-bounds; decodes identically to 0.0f8).
         // Decode & store 1 dword at a time with subgroup fences to crush v_perm_b32 live VGPRs.

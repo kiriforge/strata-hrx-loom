@@ -94,22 +94,37 @@ func.def inline @wd_store_tile16_w32(%y_na: buffer, %max_m: index, %n: index, %m
                                      %out_m: index, %out_n: index, %frag: vector<8xf32>) {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
   %c256 = index.constant 256 : index
   %tile_b = index.constant 1024 : offset
+  %t_off = index.scale %sg, %tile_b : index, offset -> offset
+  %tv = buffer.view %x_stage[%t_off] : buffer -> view<16x16xf32>
+  vector.fragment.store<result> %frag, %tv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
+
+  %yv = buffer.view %y_na[%base] : buffer -> view<[%max_m]x[%n]xf32>
   %m_end = index.add %out_m, %c16 : index
   %n_end = index.add %out_n, %c16 : index
   %m_full = index.cmp ule, %m_end, %m_actual : index
   %n_full = index.cmp ule, %n_end, %n : index
-  %is_full = scalar.andi %m_full, %n_full : i1
-  %yv = buffer.view %y_na[%base] : buffer -> view<[%max_m]x[%n]xf32>
-  scf.if %is_full {
-    vector.fragment.store<result> %frag, %yv[%out_m, %out_n] shape [%c16, %c16] : vector<8xf32>, view<[%max_m]x[%n]xf32>
+  %n_rem4 = index.rem %n, %c4 : index
+  %n_a4 = index.cmp eq, %n_rem4, %c0 : index
+  %mn_full = scalar.andi %m_full, %n_full : i1
+  %is_fast = scalar.andi %mn_full, %n_a4 : i1
+  scf.if %is_fast {
+    scf.for %e = [%lane to %c64 step %c32] {
+      %lr = index.div %e, %c4 : index
+      %lc4 = index.rem %e, %c4 : index
+      %lc = index.mul %lc4, %c4 : index
+      %gr = index.add %out_m, %lr : index
+      %gc = index.add %out_n, %lc : index
+      %vs = vector.load %tv[%lr, %lc] : view<16x16xf32> -> vector<4xf32>
+      vector.store %vs, %yv[%gr, %gc] : vector<4xf32>, view<[%max_m]x[%n]xf32>
+    }
   } else {
-    %t_off = index.scale %sg, %tile_b : index, offset -> offset
-    %tv = buffer.view %x_stage[%t_off] : buffer -> view<16x16xf32>
-    vector.fragment.store<result> %frag, %tv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
     scf.for %e = [%lane to %c256 step %c32] {
       %lr = index.div %e, %c16 : index
       %lc = index.rem %e, %c16 : index

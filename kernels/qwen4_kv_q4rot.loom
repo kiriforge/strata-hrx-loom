@@ -1105,3 +1105,564 @@ kernel.def @pq_qsa_prefill_causal_f16_q4rot() {
   }
   kernel.return
 }
+
+// ===========================================================================
+// 10. T=1 Decode Split-KV QSA Attention (Wave32, 4-token prefetch, Q4_0 block-shared d)
+// 11. T=1 Decode Split-KV Combine + Inverse FWHT-128 + Gate -> Q8_1
+//     Contract: qsa_hd == 256, Wave32 (gfx1201 / gfx1151 / gfx1100).
+//     Q must already be FWHT-128 rotated by @qsa_prep_rope_kv_q4rot.
+//     Existing kernels and @q4/@qf/@qt/@pq configs are untouched.
+// ===========================================================================
+config.def @qfs.qsa_hq = 16 : index
+config.def @qfs.qsa_hkv = 2 : index
+config.def @qfs.qsa_hd = 256 : index
+config.def @qfs.qsa_max_seq = 4096 : index
+config.def @qfs.kv_split = 8 : index
+
+// Load one Q4_0 block scale (f16) and 2 adjacent 16-bit words (4 bytes = 8 nibbles)
+// for a single lane in Wave32 (blk_in_h = lane / 4 in [0,7], g = lane % 4 in [0,3]).
+// All offsets (blk*18 and blk*18 + 2 + g*4) are strictly 2-byte aligned.
+func.def inline @q4r_load_q4_0_kv_raw3(%kv_na: buffer, %slot: index, %kh: index, %blk_in_h: index, %g4_off: offset, %hkv: index, %hd_b: index) -> (f16, i16, i16) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %blk_b = index.constant 18 : offset
+  %sk = index.madd %slot, %hkv, %kh : index
+  %blk = index.madd %sk, %hd_b, %blk_in_h : index
+  %bo = index.scale %blk, %blk_b : index, offset -> offset
+  %qa = index.add %bo, %g4_off : offset
+  %dv = buffer.view %kv_na[%bo] : buffer -> view<1xf16>
+  %qv = buffer.view %kv_na[%qa] : buffer -> view<2xi16>
+  %dh = view.load %dv[%c0] : view<1xf16> -> f16
+  %w0 = view.load %qv[%c0] : view<2xi16> -> i16
+  %w1 = view.load %qv[%c1] : view<2xi16> -> i16
+  func.return %dh, %w0, %w1 : f16, i16, i16
+}
+
+// Compute dot product of 8 Q elements with 8 packed Q4_0 nibbles, applying block scale d once.
+func.def inline @q4r_dot8_q4_0_w16x2(%dh: f16, %w0: i16, %w1: i16,
+                                      %ql0: f32, %qh0: f32, %ql1: f32, %qh1: f32,
+                                      %ql2: f32, %qh2: f32, %ql3: f32, %qh3: f32) -> (f32) {
+  %c4_i = scalar.constant 4 : i32
+  %c8_i = scalar.constant 8 : i32
+  %c12_i = scalar.constant 12 : i32
+  %c15_i = scalar.constant 15 : i32
+  %u0 = scalar.extui %w0 : i16 to i32
+  %u1 = scalar.extui %w1 : i16 to i32
+  %n_l0 = scalar.andi %u0, %c15_i : i32
+  %t_h0 = scalar.shrui %u0, %c4_i : i32
+  %n_h0 = scalar.andi %t_h0, %c15_i : i32
+  %t_l1 = scalar.shrui %u0, %c8_i : i32
+  %n_l1 = scalar.andi %t_l1, %c15_i : i32
+  %n_h1 = scalar.shrui %u0, %c12_i : i32
+  %n_l2 = scalar.andi %u1, %c15_i : i32
+  %t_h2 = scalar.shrui %u1, %c4_i : i32
+  %n_h2 = scalar.andi %t_h2, %c15_i : i32
+  %t_l3 = scalar.shrui %u1, %c8_i : i32
+  %n_l3 = scalar.andi %t_l3, %c15_i : i32
+  %n_h3 = scalar.shrui %u1, %c12_i : i32
+  %s_l0 = scalar.subi %n_l0, %c8_i : i32
+  %s_h0 = scalar.subi %n_h0, %c8_i : i32
+  %s_l1 = scalar.subi %n_l1, %c8_i : i32
+  %s_h1 = scalar.subi %n_h1, %c8_i : i32
+  %s_l2 = scalar.subi %n_l2, %c8_i : i32
+  %s_h2 = scalar.subi %n_h2, %c8_i : i32
+  %s_l3 = scalar.subi %n_l3, %c8_i : i32
+  %s_h3 = scalar.subi %n_h3, %c8_i : i32
+  %f_l0 = scalar.sitofp %s_l0 : i32 to f32
+  %f_h0 = scalar.sitofp %s_h0 : i32 to f32
+  %f_l1 = scalar.sitofp %s_l1 : i32 to f32
+  %f_h1 = scalar.sitofp %s_h1 : i32 to f32
+  %f_l2 = scalar.sitofp %s_l2 : i32 to f32
+  %f_h2 = scalar.sitofp %s_h2 : i32 to f32
+  %f_l3 = scalar.sitofp %s_l3 : i32 to f32
+  %f_h3 = scalar.sitofp %s_h3 : i32 to f32
+  %p0 = scalar.mulf %ql0, %f_l0 : f32
+  %p1 = scalar.mulf<contract> %qh0, %f_h0 : f32
+  %a1 = scalar.addf<reassoc|contract> %p0, %p1 : f32
+  %p2 = scalar.mulf<contract> %ql1, %f_l1 : f32
+  %a2 = scalar.addf<reassoc|contract> %a1, %p2 : f32
+  %p3 = scalar.mulf<contract> %qh1, %f_h1 : f32
+  %a3 = scalar.addf<reassoc|contract> %a2, %p3 : f32
+  %p4 = scalar.mulf<contract> %ql2, %f_l2 : f32
+  %a4 = scalar.addf<reassoc|contract> %a3, %p4 : f32
+  %p5 = scalar.mulf<contract> %qh2, %f_h2 : f32
+  %a5 = scalar.addf<reassoc|contract> %a4, %p5 : f32
+  %p6 = scalar.mulf<contract> %ql3, %f_l3 : f32
+  %a6 = scalar.addf<reassoc|contract> %a5, %p6 : f32
+  %p7 = scalar.mulf<contract> %qh3, %f_h3 : f32
+  %a7 = scalar.addf<reassoc|contract> %a6, %p7 : f32
+  %df = scalar.extf %dh : f16 to f32
+  %res = scalar.mulf %df, %a7 : f32
+  func.return %res : f32
+}
+
+// Accumulate 8 packed Q4_0 V elements into running online-softmax accumulators,
+// folding the block scale d into beta once.
+func.def inline @q4r_acc8_q4_0_w16x2(%al: f32, %be: f32, %dh: f16, %w0: i16, %w1: i16,
+                                      %cl0: f32, %ch0: f32, %cl1: f32, %ch1: f32,
+                                      %cl2: f32, %ch2: f32, %cl3: f32, %ch3: f32)
+    -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+  %c4_i = scalar.constant 4 : i32
+  %c8_i = scalar.constant 8 : i32
+  %c12_i = scalar.constant 12 : i32
+  %c15_i = scalar.constant 15 : i32
+  %df = scalar.extf %dh : f16 to f32
+  %bw = scalar.mulf %be, %df : f32
+  %u0 = scalar.extui %w0 : i16 to i32
+  %u1 = scalar.extui %w1 : i16 to i32
+  %n_l0 = scalar.andi %u0, %c15_i : i32
+  %t_h0 = scalar.shrui %u0, %c4_i : i32
+  %n_h0 = scalar.andi %t_h0, %c15_i : i32
+  %t_l1 = scalar.shrui %u0, %c8_i : i32
+  %n_l1 = scalar.andi %t_l1, %c15_i : i32
+  %n_h1 = scalar.shrui %u0, %c12_i : i32
+  %n_l2 = scalar.andi %u1, %c15_i : i32
+  %t_h2 = scalar.shrui %u1, %c4_i : i32
+  %n_h2 = scalar.andi %t_h2, %c15_i : i32
+  %t_l3 = scalar.shrui %u1, %c8_i : i32
+  %n_l3 = scalar.andi %t_l3, %c15_i : i32
+  %n_h3 = scalar.shrui %u1, %c12_i : i32
+  %s_l0 = scalar.subi %n_l0, %c8_i : i32
+  %s_h0 = scalar.subi %n_h0, %c8_i : i32
+  %s_l1 = scalar.subi %n_l1, %c8_i : i32
+  %s_h1 = scalar.subi %n_h1, %c8_i : i32
+  %s_l2 = scalar.subi %n_l2, %c8_i : i32
+  %s_h2 = scalar.subi %n_h2, %c8_i : i32
+  %s_l3 = scalar.subi %n_l3, %c8_i : i32
+  %s_h3 = scalar.subi %n_h3, %c8_i : i32
+  %f_l0 = scalar.sitofp %s_l0 : i32 to f32
+  %f_h0 = scalar.sitofp %s_h0 : i32 to f32
+  %f_l1 = scalar.sitofp %s_l1 : i32 to f32
+  %f_h1 = scalar.sitofp %s_h1 : i32 to f32
+  %f_l2 = scalar.sitofp %s_l2 : i32 to f32
+  %f_h2 = scalar.sitofp %s_h2 : i32 to f32
+  %f_l3 = scalar.sitofp %s_l3 : i32 to f32
+  %f_h3 = scalar.sitofp %s_h3 : i32 to f32
+  %al_l0 = scalar.mulf<contract> %cl0, %al : f32
+  %bv_l0 = scalar.mulf<contract> %bw, %f_l0 : f32
+  %o_l0 = scalar.addf<reassoc|contract> %al_l0, %bv_l0 : f32
+  %al_h0 = scalar.mulf<contract> %ch0, %al : f32
+  %bv_h0 = scalar.mulf<contract> %bw, %f_h0 : f32
+  %o_h0 = scalar.addf<reassoc|contract> %al_h0, %bv_h0 : f32
+  %al_l1 = scalar.mulf<contract> %cl1, %al : f32
+  %bv_l1 = scalar.mulf<contract> %bw, %f_l1 : f32
+  %o_l1 = scalar.addf<reassoc|contract> %al_l1, %bv_l1 : f32
+  %al_h1 = scalar.mulf<contract> %ch1, %al : f32
+  %bv_h1 = scalar.mulf<contract> %bw, %f_h1 : f32
+  %o_h1 = scalar.addf<reassoc|contract> %al_h1, %bv_h1 : f32
+  %al_l2 = scalar.mulf<contract> %cl2, %al : f32
+  %bv_l2 = scalar.mulf<contract> %bw, %f_l2 : f32
+  %o_l2 = scalar.addf<reassoc|contract> %al_l2, %bv_l2 : f32
+  %al_h2 = scalar.mulf<contract> %ch2, %al : f32
+  %bv_h2 = scalar.mulf<contract> %bw, %f_h2 : f32
+  %o_h2 = scalar.addf<reassoc|contract> %al_h2, %bv_h2 : f32
+  %al_l3 = scalar.mulf<contract> %cl3, %al : f32
+  %bv_l3 = scalar.mulf<contract> %bw, %f_l3 : f32
+  %o_l3 = scalar.addf<reassoc|contract> %al_l3, %bv_l3 : f32
+  %al_h3 = scalar.mulf<contract> %ch3, %al : f32
+  %bv_h3 = scalar.mulf<contract> %bw, %f_h3 : f32
+  %o_h3 = scalar.addf<reassoc|contract> %al_h3, %bv_h3 : f32
+  func.return %o_l0, %o_h0, %o_l1, %o_h1, %o_l2, %o_h2, %o_l3, %o_h3 : f32, f32, f32, f32, f32, f32, f32, f32
+}
+
+// ===========================================================================
+// 10. T=1 Decode Split-KV QSA Attention (q4rot, Wave32, 4-token prefetch)
+//     workgroups(n_head, kv_split, 1), workgroup_size(128, 1, 1) [4 waves x 32]
+//     part layout: [n_head, kv_split, head_dim + 2] f32 = (acc[hd], m, l)
+// ===========================================================================
+kernel.def @qsa_attn_q4rot_split() {
+  %u = index.constant 1 : index
+  %c128 = index.constant 128 : index
+  %hq = config.get @qfs.qsa_hq : index
+  %ns = config.get @qfs.kv_split : index
+  kernel.launch.config workgroups(%hq, %ns, %u) workgroup_size(%c128, %u, %u) : index
+} launch(%q_rot: buffer, %k_cache: buffer, %v_cache: buffer, %pos_buf: buffer, %part: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c12 = index.constant 12 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c128 = index.constant 128 : index
+  %c2_o = index.constant 2 : offset
+  %c4_o = index.constant 4 : offset
+  %c16_o = index.constant 16 : offset
+  %hq = config.get @qfs.qsa_hq : index
+  %hkv = config.get @qfs.qsa_hkv : index
+  %hd = config.get @qfs.qsa_hd : index
+  %hd_b = index.div %hd, %c32 : index
+  %gqa = index.div %hq, %hkv : index
+  %max_seq = config.get @qfs.qsa_max_seq : index
+  %ns = config.get @qfs.kv_split : index
+  %hd1 = index.add %hd, %c1 : index
+  %hd2 = index.add %hd, %c2 : index
+  %sg = target.subgroup.size : index
+  %is_w32 = index.cmp eq, %sg, %c32 : index
+  // Wave32-only fast path: compile-time true on Wave32 (gfx12/gfx11), no-op on Wave64 (gfx942).
+  scf.if %is_w32 {
+  %nw = index.constant 4 : index
+  %h = kernel.workgroup.id<x> : index
+  %sp = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %wid = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %kh = index.div %h, %gqa : index
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %neg_inf = scalar.constant -1e+30 : f32
+  %hd_i = index.cast %hd : index to i32
+  %hd_f = scalar.sitofp %hd_i : i32 to f32
+  %sqrt_hd = scalar.sqrtf %hd_f : f32
+  %scale = scalar.divf %one, %sqrt_hd : f32
+
+  %qr_na, %kc_na, %vc_na, %pb_na, %pt_na = buffer.assume.noalias %q_rot, %k_cache, %v_cache, %pos_buf, %part : buffer, buffer, buffer, buffer, buffer
+  %qrv = buffer.view %qr_na[%base] : buffer -> view<[%hq]x[%hd]xf32>
+  %pbv = buffer.view %pb_na[%base] : buffer -> view<1xi32>
+  %ptv = buffer.view %pt_na[%base] : buffer -> view<[%hq]x[%ns]x[%hd2]xf32>
+
+  %pos_i = view.load %pbv[%c0] : view<1xi32> -> i32
+  %pos_raw = index.cast %pos_i : i32 to index
+  %pos = index.assume %pos_raw [ge(%pos_raw, 0), lt(%pos_raw, %max_seq)] : index
+  %t_end = index.add %pos, %c1 : index
+
+  // Split sp owns contiguous KV range [s_lo, s_hi) of [0, t_end).
+  %ns_m1 = index.sub %ns, %c1 : index
+  %span_p = index.add %t_end, %ns_m1 : index
+  %chunk = index.div %span_p, %ns : index
+  %s_lo_r = index.mul %sp, %chunk : index
+  %lo_ok = index.cmp ult, %s_lo_r, %t_end : index
+  %s_lo_x = scf.select %lo_ok, %s_lo_r, %t_end : index
+  %s_lo = index.assume %s_lo_x [ge(%s_lo_x, 0), le(%s_lo_x, %max_seq)] : index
+  %s_hi_r = index.add %s_lo, %chunk : index
+  %hi_ok = index.cmp ult, %s_hi_r, %t_end : index
+  %s_hi_x = scf.select %hi_ok, %s_hi_r, %t_end : index
+  %s_hi = index.assume %s_hi_x [ge(%s_hi_x, 0), le(%s_hi_x, %max_seq)] : index
+
+  // Wave32 lane mapping for hd=256 (8 Q4_0 blocks x 4 i32-groups/block = 32 lanes):
+  //   blk_in_h = lane / 4  in [0, 7]
+  //   g        = lane % 4  in [0, 3]
+  //   g4_off   = 2 + g * 4 (qs byte offset inside 18B Q4_0 block, 2B-aligned)
+  //   d_lo0..3 = blk_in_h * 32 + g * 4 + {0,1,2,3}
+  //   d_hi0..3 = d_lo0..3 + 16
+  %blk_in_h = index.div %lane, %c4 : index
+  %g = index.rem %lane, %c4 : index
+  %g_b = index.scale %g, %c4_o : index, offset -> offset
+  %g4_off = index.add %c2_o, %g_b : offset
+  %blk_d0 = index.mul %blk_in_h, %c32 : index
+  %g_d0 = index.mul %g, %c4 : index
+  %dl0 = index.add %blk_d0, %g_d0 : index
+  %dl1 = index.add %dl0, %c1 : index
+  %dl2 = index.add %dl0, %c2 : index
+  %dl3 = index.add %dl0, %c3 : index
+  %dh0 = index.add %dl0, %c16 : index
+  %dh1 = index.add %dh0, %c1 : index
+  %dh2 = index.add %dh0, %c2 : index
+  %dh3 = index.add %dh0, %c3 : index
+
+  // Load pre-rotated Q (do NOT apply FWHT-128 again here).
+  %ql0 = view.load %qrv[%h, %dl0] : view<[%hq]x[%hd]xf32> -> f32
+  %qh0 = view.load %qrv[%h, %dh0] : view<[%hq]x[%hd]xf32> -> f32
+  %ql1 = view.load %qrv[%h, %dl1] : view<[%hq]x[%hd]xf32> -> f32
+  %qh1 = view.load %qrv[%h, %dh1] : view<[%hq]x[%hd]xf32> -> f32
+  %ql2 = view.load %qrv[%h, %dl2] : view<[%hq]x[%hd]xf32> -> f32
+  %qh2 = view.load %qrv[%h, %dh2] : view<[%hq]x[%hd]xf32> -> f32
+  %ql3 = view.load %qrv[%h, %dl3] : view<[%hq]x[%hd]xf32> -> f32
+  %qh3 = view.load %qrv[%h, %dh3] : view<[%hq]x[%hd]xf32> -> f32
+
+  %t_w0 = index.add %s_lo, %wid : index
+  %m_fin, %l_fin, %al0, %ah0, %al1, %ah1, %al2, %ah2, %al3, %ah3 = scf.for %t = [%t_w0 to %s_hi step %c16](
+      %m = %neg_inf : f32, %l = %zero : f32,
+      %cl0 = %zero : f32, %ch0 = %zero : f32, %cl1 = %zero : f32, %ch1 = %zero : f32,
+      %cl2 = %zero : f32, %ch2 = %zero : f32, %cl3 = %zero : f32, %ch3 = %zero : f32)
+      -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+    %s0 = index.assume %t [ge(%t, 0), lt(%t, %max_seq)] : index
+    %t1 = index.add %t, %c4 : index
+    %ok1 = index.cmp ult, %t1, %s_hi : index
+    %sq1 = scf.select %ok1, %t1, %s0 : index
+    %s1 = index.assume %sq1 [ge(%sq1, 0), lt(%sq1, %max_seq)] : index
+    %t2 = index.add %t, %c8 : index
+    %ok2 = index.cmp ult, %t2, %s_hi : index
+    %sq2 = scf.select %ok2, %t2, %s0 : index
+    %s2 = index.assume %sq2 [ge(%sq2, 0), lt(%sq2, %max_seq)] : index
+    %t3 = index.add %t, %c12 : index
+    %ok3 = index.cmp ult, %t3, %s_hi : index
+    %sq3 = scf.select %ok3, %t3, %s0 : index
+    %s3 = index.assume %sq3 [ge(%sq3, 0), lt(%sq3, %max_seq)] : index
+
+    // Issue K and V loads for all 4 tokens before waiting on any dot product.
+    %kd0, %kw0_0, %kw0_1 = func.call @q4r_load_q4_0_kv_raw3(%kc_na, %s0, %kh, %blk_in_h, %g4_off, %hkv, %hd_b) : (buffer, index, index, index, offset, index, index) -> (f16, i16, i16)
+    %kd1, %kw1_0, %kw1_1 = func.call @q4r_load_q4_0_kv_raw3(%kc_na, %s1, %kh, %blk_in_h, %g4_off, %hkv, %hd_b) : (buffer, index, index, index, offset, index, index) -> (f16, i16, i16)
+    %kd2, %kw2_0, %kw2_1 = func.call @q4r_load_q4_0_kv_raw3(%kc_na, %s2, %kh, %blk_in_h, %g4_off, %hkv, %hd_b) : (buffer, index, index, index, offset, index, index) -> (f16, i16, i16)
+    %kd3, %kw3_0, %kw3_1 = func.call @q4r_load_q4_0_kv_raw3(%kc_na, %s3, %kh, %blk_in_h, %g4_off, %hkv, %hd_b) : (buffer, index, index, index, offset, index, index) -> (f16, i16, i16)
+    %vd0, %vw0_0, %vw0_1 = func.call @q4r_load_q4_0_kv_raw3(%vc_na, %s0, %kh, %blk_in_h, %g4_off, %hkv, %hd_b) : (buffer, index, index, index, offset, index, index) -> (f16, i16, i16)
+    %vd1, %vw1_0, %vw1_1 = func.call @q4r_load_q4_0_kv_raw3(%vc_na, %s1, %kh, %blk_in_h, %g4_off, %hkv, %hd_b) : (buffer, index, index, index, offset, index, index) -> (f16, i16, i16)
+    %vd2, %vw2_0, %vw2_1 = func.call @q4r_load_q4_0_kv_raw3(%vc_na, %s2, %kh, %blk_in_h, %g4_off, %hkv, %hd_b) : (buffer, index, index, index, offset, index, index) -> (f16, i16, i16)
+    %vd3, %vw3_0, %vw3_1 = func.call @q4r_load_q4_0_kv_raw3(%vc_na, %s3, %kh, %blk_in_h, %g4_off, %hkv, %hd_b) : (buffer, index, index, index, offset, index, index) -> (f16, i16, i16)
+
+    %p0 = func.call @q4r_dot8_q4_0_w16x2(%kd0, %kw0_0, %kw0_1, %ql0, %qh0, %ql1, %qh1, %ql2, %qh2, %ql3, %qh3) : (f16, i16, i16, f32, f32, f32, f32, f32, f32, f32, f32) -> (f32)
+    %p1 = func.call @q4r_dot8_q4_0_w16x2(%kd1, %kw1_0, %kw1_1, %ql0, %qh0, %ql1, %qh1, %ql2, %qh2, %ql3, %qh3) : (f16, i16, i16, f32, f32, f32, f32, f32, f32, f32, f32) -> (f32)
+    %p2 = func.call @q4r_dot8_q4_0_w16x2(%kd2, %kw2_0, %kw2_1, %ql0, %qh0, %ql1, %qh1, %ql2, %qh2, %ql3, %qh3) : (f16, i16, i16, f32, f32, f32, f32, f32, f32, f32, f32) -> (f32)
+    %p3 = func.call @q4r_dot8_q4_0_w16x2(%kd3, %kw3_0, %kw3_1, %ql0, %qh0, %ql1, %qh1, %ql2, %qh2, %ql3, %qh3) : (f16, i16, i16, f32, f32, f32, f32, f32, f32, f32, f32) -> (f32)
+
+    %pv_ = vector.from_elements %p0, %p1, %p2, %p3 : vector<4xf32>
+    %dotv = kernel.subgroup.reduce<addf> %pv_ : vector<4xf32>
+    %dot0 = vector.extract %dotv[0] : vector<4xf32> -> f32
+    %sc0 = scalar.mulf %dot0, %scale : f32
+    %dot1 = vector.extract %dotv[1] : vector<4xf32> -> f32
+    %sc1 = scalar.mulf %dot1, %scale : f32
+    %dot2 = vector.extract %dotv[2] : vector<4xf32> -> f32
+    %sc2 = scalar.mulf %dot2, %scale : f32
+    %dot3 = vector.extract %dotv[3] : vector<4xf32> -> f32
+    %sc3 = scalar.mulf %dot3, %scale : f32
+
+    // Token 0 (always valid)
+    %mn0 = scalar.maxnumf %m, %sc0 : f32
+    %dm0 = scalar.subf %m, %mn0 : f32
+    %al0_s = scalar.expf<afn> %dm0 : f32
+    %ds0 = scalar.subf %sc0, %mn0 : f32
+    %be0_s = scalar.expf<afn> %ds0 : f32
+    %ls0 = scalar.mulf %l, %al0_s : f32
+    %ln0 = scalar.addf %ls0, %be0_s : f32
+    %n0_l0, %n0_h0, %n0_l1, %n0_h1, %n0_l2, %n0_h2, %n0_l3, %n0_h3 = func.call @q4r_acc8_q4_0_w16x2(
+        %al0_s, %be0_s, %vd0, %vw0_0, %vw0_1, %cl0, %ch0, %cl1, %ch1, %cl2, %ch2, %cl3, %ch3)
+        : (f32, f32, f16, i16, i16, f32, f32, f32, f32, f32, f32, f32, f32) -> (f32, f32, f32, f32, f32, f32, f32, f32)
+
+    // Token 1 (masked by ok1)
+    %mn1 = scalar.maxnumf %mn0, %sc1 : f32
+    %dm1 = scalar.subf %mn0, %mn1 : f32
+    %al1_s = scalar.expf<afn> %dm1 : f32
+    %ds1 = scalar.subf %sc1, %mn1 : f32
+    %be1_s = scalar.expf<afn> %ds1 : f32
+    %ls1 = scalar.mulf %ln0, %al1_s : f32
+    %ln1 = scalar.addf %ls1, %be1_s : f32
+    %n1_l0, %n1_h0, %n1_l1, %n1_h1, %n1_l2, %n1_h2, %n1_l3, %n1_h3 = func.call @q4r_acc8_q4_0_w16x2(
+        %al1_s, %be1_s, %vd1, %vw1_0, %vw1_1, %n0_l0, %n0_h0, %n0_l1, %n0_h1, %n0_l2, %n0_h2, %n0_l3, %n0_h3)
+        : (f32, f32, f16, i16, i16, f32, f32, f32, f32, f32, f32, f32, f32) -> (f32, f32, f32, f32, f32, f32, f32, f32)
+    %mq1 = scf.select %ok1, %mn1, %mn0 : f32
+    %lq1 = scf.select %ok1, %ln1, %ln0 : f32
+    %q1_l0 = scf.select %ok1, %n1_l0, %n0_l0 : f32
+    %q1_h0 = scf.select %ok1, %n1_h0, %n0_h0 : f32
+    %q1_l1 = scf.select %ok1, %n1_l1, %n0_l1 : f32
+    %q1_h1 = scf.select %ok1, %n1_h1, %n0_h1 : f32
+    %q1_l2 = scf.select %ok1, %n1_l2, %n0_l2 : f32
+    %q1_h2 = scf.select %ok1, %n1_h2, %n0_h2 : f32
+    %q1_l3 = scf.select %ok1, %n1_l3, %n0_l3 : f32
+    %q1_h3 = scf.select %ok1, %n1_h3, %n0_h3 : f32
+
+    // Token 2 (masked by ok2)
+    %mn2 = scalar.maxnumf %mq1, %sc2 : f32
+    %dm2 = scalar.subf %mq1, %mn2 : f32
+    %al2_s = scalar.expf<afn> %dm2 : f32
+    %ds2 = scalar.subf %sc2, %mn2 : f32
+    %be2_s = scalar.expf<afn> %ds2 : f32
+    %ls2 = scalar.mulf %lq1, %al2_s : f32
+    %ln2 = scalar.addf %ls2, %be2_s : f32
+    %n2_l0, %n2_h0, %n2_l1, %n2_h1, %n2_l2, %n2_h2, %n2_l3, %n2_h3 = func.call @q4r_acc8_q4_0_w16x2(
+        %al2_s, %be2_s, %vd2, %vw2_0, %vw2_1, %q1_l0, %q1_h0, %q1_l1, %q1_h1, %q1_l2, %q1_h2, %q1_l3, %q1_h3)
+        : (f32, f32, f16, i16, i16, f32, f32, f32, f32, f32, f32, f32, f32) -> (f32, f32, f32, f32, f32, f32, f32, f32)
+    %mq2 = scf.select %ok2, %mn2, %mq1 : f32
+    %lq2 = scf.select %ok2, %ln2, %lq1 : f32
+    %q2_l0 = scf.select %ok2, %n2_l0, %q1_l0 : f32
+    %q2_h0 = scf.select %ok2, %n2_h0, %q1_h0 : f32
+    %q2_l1 = scf.select %ok2, %n2_l1, %q1_l1 : f32
+    %q2_h1 = scf.select %ok2, %n2_h1, %q1_h1 : f32
+    %q2_l2 = scf.select %ok2, %n2_l2, %q1_l2 : f32
+    %q2_h2 = scf.select %ok2, %n2_h2, %q1_h2 : f32
+    %q2_l3 = scf.select %ok2, %n2_l3, %q1_l3 : f32
+    %q2_h3 = scf.select %ok2, %n2_h3, %q1_h3 : f32
+
+    // Token 3 (masked by ok3)
+    %mn3 = scalar.maxnumf %mq2, %sc3 : f32
+    %dm3 = scalar.subf %mq2, %mn3 : f32
+    %al3_s = scalar.expf<afn> %dm3 : f32
+    %ds3 = scalar.subf %sc3, %mn3 : f32
+    %be3_s = scalar.expf<afn> %ds3 : f32
+    %ls3 = scalar.mulf %lq2, %al3_s : f32
+    %ln3 = scalar.addf %ls3, %be3_s : f32
+    %n3_l0, %n3_h0, %n3_l1, %n3_h1, %n3_l2, %n3_h2, %n3_l3, %n3_h3 = func.call @q4r_acc8_q4_0_w16x2(
+        %al3_s, %be3_s, %vd3, %vw3_0, %vw3_1, %q2_l0, %q2_h0, %q2_l1, %q2_h1, %q2_l2, %q2_h2, %q2_l3, %q2_h3)
+        : (f32, f32, f16, i16, i16, f32, f32, f32, f32, f32, f32, f32, f32) -> (f32, f32, f32, f32, f32, f32, f32, f32)
+    %mq3 = scf.select %ok3, %mn3, %mq2 : f32
+    %lq3 = scf.select %ok3, %ln3, %lq2 : f32
+    %q3_l0 = scf.select %ok3, %n3_l0, %q2_l0 : f32
+    %q3_h0 = scf.select %ok3, %n3_h0, %q2_h0 : f32
+    %q3_l1 = scf.select %ok3, %n3_l1, %q2_l1 : f32
+    %q3_h1 = scf.select %ok3, %n3_h1, %q2_h1 : f32
+    %q3_l2 = scf.select %ok3, %n3_l2, %q2_l2 : f32
+    %q3_h2 = scf.select %ok3, %n3_h2, %q2_h2 : f32
+    %q3_l3 = scf.select %ok3, %n3_l3, %q2_l3 : f32
+    %q3_h3 = scf.select %ok3, %n3_h3, %q2_h3 : f32
+
+    scf.yield %mq3, %lq3, %q3_l0, %q3_h0, %q3_l1, %q3_h1, %q3_l2, %q3_h2, %q3_l3, %q3_h3
+        : f32, f32, f32, f32, f32, f32, f32, f32, f32, f32
+  }
+
+  // Intra-WG online-softmax merge across the 4 waves; emit unnormalized partial (acc[hd], m, l).
+  %lds_m = buffer.alloca<workgroup> align(16) %c16_o : buffer
+  %lds_l = buffer.alloca<workgroup> align(16) %c16_o : buffer
+  %nw_hd = index.mul %nw, %hd : index
+  %lds_acc_b = index.scale %nw_hd, %c4_o : index, offset -> offset
+  %lds_acc = buffer.alloca<workgroup> align(16) %lds_acc_b : buffer
+  %mv = buffer.view %lds_m[%base] : buffer -> view<4xf32>
+  %lv = buffer.view %lds_l[%base] : buffer -> view<4xf32>
+  %av = buffer.view %lds_acc[%base] : buffer -> view<4x[%hd]xf32>
+
+  %is_l0 = index.cmp eq, %lane, %c0 : index
+  scf.if %is_l0 {
+    view.store %m_fin, %mv[%wid] : f32, view<4xf32>
+    view.store %l_fin, %lv[%wid] : f32, view<4xf32>
+  }
+  view.store %al0, %av[%wid, %dl0] : f32, view<4x[%hd]xf32>
+  view.store %ah0, %av[%wid, %dh0] : f32, view<4x[%hd]xf32>
+  view.store %al1, %av[%wid, %dl1] : f32, view<4x[%hd]xf32>
+  view.store %ah1, %av[%wid, %dh1] : f32, view<4x[%hd]xf32>
+  view.store %al2, %av[%wid, %dl2] : f32, view<4x[%hd]xf32>
+  view.store %ah2, %av[%wid, %dh2] : f32, view<4x[%hd]xf32>
+  view.store %al3, %av[%wid, %dl3] : f32, view<4x[%hd]xf32>
+  view.store %ah3, %av[%wid, %dh3] : f32, view<4x[%hd]xf32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  %mw0 = view.load %mv[%c0] : view<4xf32> -> f32
+  %lw0 = view.load %lv[%c0] : view<4xf32> -> f32
+  %mw1 = view.load %mv[%c1] : view<4xf32> -> f32
+  %lw1 = view.load %lv[%c1] : view<4xf32> -> f32
+  %mw2 = view.load %mv[%c2] : view<4xf32> -> f32
+  %lw2 = view.load %lv[%c2] : view<4xf32> -> f32
+  %mw3 = view.load %mv[%c3] : view<4xf32> -> f32
+  %lw3 = view.load %lv[%c3] : view<4xf32> -> f32
+
+  %has0 = scalar.cmpf ogt, %lw0, %zero : f32
+  %mc0 = scf.select %has0, %mw0, %neg_inf : f32
+  %has1 = scalar.cmpf ogt, %lw1, %zero : f32
+  %mc1 = scf.select %has1, %mw1, %neg_inf : f32
+  %mg1 = scalar.maxnumf %mc0, %mc1 : f32
+  %has2 = scalar.cmpf ogt, %lw2, %zero : f32
+  %mc2 = scf.select %has2, %mw2, %neg_inf : f32
+  %mg2 = scalar.maxnumf %mg1, %mc2 : f32
+  %has3 = scalar.cmpf ogt, %lw3, %zero : f32
+  %mc3 = scf.select %has3, %mw3, %neg_inf : f32
+  %m_glob = scalar.maxnumf %mg2, %mc3 : f32
+
+  // Compute each wave's exp weight once and reuse for both l_glob and acc[d].
+  %dmw0 = scalar.subf %mw0, %m_glob : f32
+  %ew0 = scalar.expf<afn> %dmw0 : f32
+  %fac0 = scf.select %has0, %ew0, %zero : f32
+  %dmw1 = scalar.subf %mw1, %m_glob : f32
+  %ew1 = scalar.expf<afn> %dmw1 : f32
+  %fac1 = scf.select %has1, %ew1, %zero : f32
+  %dmw2 = scalar.subf %mw2, %m_glob : f32
+  %ew2 = scalar.expf<afn> %dmw2 : f32
+  %fac2 = scf.select %has2, %ew2, %zero : f32
+  %dmw3 = scalar.subf %mw3, %m_glob : f32
+  %ew3 = scalar.expf<afn> %dmw3 : f32
+  %fac3 = scf.select %has3, %ew3, %zero : f32
+
+  %lc0 = scalar.mulf<contract> %lw0, %fac0 : f32
+  %lc1 = scalar.mulf<contract> %lw1, %fac1 : f32
+  %lg1 = scalar.addf<reassoc|contract> %lc0, %lc1 : f32
+  %lc2 = scalar.mulf<contract> %lw2, %fac2 : f32
+  %lg2 = scalar.addf<reassoc|contract> %lg1, %lc2 : f32
+  %lc3 = scalar.mulf<contract> %lw3, %fac3 : f32
+  %l_glob = scalar.addf<reassoc|contract> %lg2, %lc3 : f32
+
+  scf.for %d = [%tid to %hd step %c128] {
+    %aw0 = view.load %av[%c0, %d] : view<4x[%hd]xf32> -> f32
+    %aw1 = view.load %av[%c1, %d] : view<4x[%hd]xf32> -> f32
+    %aw2 = view.load %av[%c2, %d] : view<4x[%hd]xf32> -> f32
+    %aw3 = view.load %av[%c3, %d] : view<4x[%hd]xf32> -> f32
+    %ac0 = scalar.mulf<contract> %aw0, %fac0 : f32
+    %ac1 = scalar.mulf<contract> %aw1, %fac1 : f32
+    %ot1 = scalar.addf<reassoc|contract> %ac0, %ac1 : f32
+    %ac2 = scalar.mulf<contract> %aw2, %fac2 : f32
+    %ot2 = scalar.addf<reassoc|contract> %ot1, %ac2 : f32
+    %ac3 = scalar.mulf<contract> %aw3, %fac3 : f32
+    %ot3 = scalar.addf<reassoc|contract> %ot2, %ac3 : f32
+    view.store %ot3, %ptv[%h, %sp, %d] : f32, view<[%hq]x[%ns]x[%hd2]xf32>
+  }
+  %is_t0 = index.cmp eq, %tid, %c0 : index
+  scf.if %is_t0 {
+    view.store %m_glob, %ptv[%h, %sp, %hd] : f32, view<[%hq]x[%ns]x[%hd2]xf32>
+    view.store %l_glob, %ptv[%h, %sp, %hd1] : f32, view<[%hq]x[%ns]x[%hd2]xf32>
+  }
+  }
+  kernel.return
+}
+
+// ===========================================================================
+// 11. T=1 Decode Split-KV Combine + Inverse FWHT-128 + Gate -> Q8_1
+//     workgroups(n_head, 1, 1), workgroup_size(head_dim, 1, 1)
+//     Omits redundant F32 output %y; computes expf<afn> once per split.
+// ===========================================================================
+kernel.def @qsa_split_combine_gate_q8_1_q4rot() {
+  %u = index.constant 1 : index
+  %hq = config.get @qfs.qsa_hq : index
+  %hd = config.get @qfs.qsa_hd : index
+  kernel.launch.config workgroups(%hq, %u, %u) workgroup_size(%hd, %u, %u) : index
+} launch(%part: buffer, %q_full: buffer, %q8_out: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %c4_o = index.constant 4 : offset
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %neg_inf = scalar.constant -1e+30 : f32
+  %hq = config.get @qfs.qsa_hq : index
+  %hd = config.get @qfs.qsa_hd : index
+  %ns = config.get @qfs.kv_split : index
+  %hd1 = index.add %hd, %c1 : index
+  %hd2 = index.add %hd, %c2 : index
+  %hd_full = index.mul %c2, %hd : index
+  %h = kernel.workgroup.id<x> : index
+  %d = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %lds_b = index.scale %hd, %c4_o : index, offset -> offset
+  %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %ldsv = buffer.view %lds[%base] : buffer -> view<[%hd]xf32>
+  %pt_na, %qf_na, %q_na = buffer.assume.noalias %part, %q_full, %q8_out : buffer, buffer, buffer
+  %ptv = buffer.view %pt_na[%base] : buffer -> view<[%hq]x[%ns]x[%hd2]xf32>
+  %qfv = buffer.view %qf_na[%base] : buffer -> view<[%hq]x[%hd_full]xf32>
+
+  %m_glob = scf.for %s = [%c0 to %ns step %c1](%mg = %neg_inf : f32) -> (f32) {
+    %ms = view.load %ptv[%h, %s, %hd] : view<[%hq]x[%ns]x[%hd2]xf32> -> f32
+    %ls = view.load %ptv[%h, %s, %hd1] : view<[%hq]x[%ns]x[%hd2]xf32> -> f32
+    %has = scalar.cmpf ogt, %ls, %zero : f32
+    %mc = scf.select %has, %ms, %neg_inf : f32
+    %mn = scalar.maxnumf %mg, %mc : f32
+    scf.yield %mn : f32
+  }
+  %l_tot, %o_tot = scf.for %s = [%c0 to %ns step %c1](%lt = %zero : f32, %ot = %zero : f32) -> (f32, f32) {
+    %ms = view.load %ptv[%h, %s, %hd] : view<[%hq]x[%ns]x[%hd2]xf32> -> f32
+    %ls = view.load %ptv[%h, %s, %hd1] : view<[%hq]x[%ns]x[%hd2]xf32> -> f32
+    %as = view.load %ptv[%h, %s, %d] : view<[%hq]x[%ns]x[%hd2]xf32> -> f32
+    %has = scalar.cmpf ogt, %ls, %zero : f32
+    %dm = scalar.subf %ms, %m_glob : f32
+    %ew = scalar.expf<afn> %dm : f32
+    %fac = scf.select %has, %ew, %zero : f32
+    %lc = scalar.mulf<contract> %ls, %fac : f32
+    %ac = scalar.mulf<contract> %as, %fac : f32
+    %l_n = scalar.addf<reassoc|contract> %lt, %lc : f32
+    %o_n = scalar.addf<reassoc|contract> %ot, %ac : f32
+    scf.yield %l_n, %o_n : f32, f32
+  }
+  %has_l = scalar.cmpf ogt, %l_tot, %zero : f32
+  %l_safe = scf.select %has_l, %l_tot, %one : f32
+  %o_r = scalar.divf %o_tot, %l_safe : f32
+  %o_rot = scf.select %has_l, %o_r, %zero : f32
+  %o = func.call @q4r_fwht128_wg_hd(%ldsv, %d, %hd, %o_rot) : (view<[%hd]xf32>, index, index, f32) -> (f32)
+  %gd_idx = index.add %hd, %d : index
+  %gate = view.load %qfv[%h, %gd_idx] : view<[%hq]x[%hd_full]xf32> -> f32
+  %sg = func.call @q4r_sigmoid(%gate) : (f32) -> (f32)
+  %out = scalar.mulf %o, %sg : f32
+  %nb_per_h = index.div %hd, %c32 : index
+  %qb0 = index.mul %h, %nb_per_h : index
+  %blk_in_h = index.div %d, %c32 : index
+  %qb = index.add %qb0, %blk_in_h : index
+  func.call @q4r_store_q8_1_blk(%q_na, %qb, %lane, %out) : (buffer, index, index, f32) -> ()
+  kernel.return
+}

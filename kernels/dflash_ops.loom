@@ -156,17 +156,24 @@ func.def inline @df_load_q8_0_kv_elem(%kv_na: buffer, %slot: index, %kh: index, 
 // ===========================================================================
 kernel.def @df_pack_target_feat() {
   %u = index.constant 1 : index
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
   %dim = config.get @df.dim : index
   %mm = config.get @df.max_m : index
   %wg = config.get @df.wg : index
-  %wgm1 = index.sub %wg, %u : index
-  %dp = index.add %dim, %wgm1 : index
-  %gx = index.div %dp, %wg : index
+  %dim_m4 = index.rem %dim, %c4 : index
+  %aligned = index.cmp eq, %dim_m4, %c0 : index
+  %wg4 = index.mul %wg, %c4 : index
+  %stride = scf.select %aligned, %wg4, %wg : index
+  %sm1 = index.sub %stride, %u : index
+  %dp = index.add %dim, %sm1 : index
+  %gx = index.div %dp, %stride : index
   kernel.launch.config workgroups(%gx, %mm, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%src_x: buffer, %dst_feats: buffer, %meta: buffer) {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
   %dim = config.get @df.dim : index
   %nt = config.get @df.n_taps : index
   %mm = config.get @df.max_m : index
@@ -184,13 +191,25 @@ kernel.def @df_pack_target_feat() {
   %tap_raw = index.cast %tap_i : i32 to index
   %tap = index.assume %tap_raw [ge(%tap_raw, 0), lt(%tap_raw, %nt)] : index
   %ok_t = index.cmp ult, %bi, %ma : index
-  %ok_d = index.cmp ult, %d, %dim : index
-  %ok = scalar.andi %ok_t, %ok_d : i1
-  scf.if %ok {
+  scf.if %ok_t {
     %sv = buffer.view %s_na[%base] : buffer -> view<[%mm]x[%dim]xf32>
     %dv = buffer.view %d_na[%base] : buffer -> view<[%mm]x[%nt]x[%dim]xf32>
-    %v = view.load %sv[%bi, %d] : view<[%mm]x[%dim]xf32> -> f32
-    view.store %v, %dv[%bi, %tap, %d] : f32, view<[%mm]x[%nt]x[%dim]xf32>
+    %dim_m4 = index.rem %dim, %c4 : index
+    %aligned = index.cmp eq, %dim_m4, %c0 : index
+    scf.if %aligned {
+      %d0 = index.mul %d, %c4 : index
+      %ok_d = index.cmp ult, %d0, %dim : index
+      scf.if %ok_d {
+        %v4 = vector.load %sv[%bi, %d0] : view<[%mm]x[%dim]xf32> -> vector<4xf32>
+        vector.store %v4, %dv[%bi, %tap, %d0] : vector<4xf32>, view<[%mm]x[%nt]x[%dim]xf32>
+      }
+    } else {
+      %ok_d = index.cmp ult, %d, %dim : index
+      scf.if %ok_d {
+        %v = view.load %sv[%bi, %d] : view<[%mm]x[%dim]xf32> -> f32
+        view.store %v, %dv[%bi, %tap, %d] : f32, view<[%mm]x[%nt]x[%dim]xf32>
+      }
+    }
   }
   kernel.return
 }
@@ -198,17 +217,24 @@ kernel.def @df_pack_target_feat() {
 // Direct F16 pack variant (feeds WMMA fc.weight directly without extra f32_to_f16!)
 kernel.def @df_pack_target_feat_f16() {
   %u = index.constant 1 : index
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
   %dim = config.get @df.dim : index
   %mm = config.get @df.max_m : index
   %wg = config.get @df.wg : index
-  %wgm1 = index.sub %wg, %u : index
-  %dp = index.add %dim, %wgm1 : index
-  %gx = index.div %dp, %wg : index
+  %dim_m4 = index.rem %dim, %c4 : index
+  %aligned = index.cmp eq, %dim_m4, %c0 : index
+  %wg4 = index.mul %wg, %c4 : index
+  %stride = scf.select %aligned, %wg4, %wg : index
+  %sm1 = index.sub %stride, %u : index
+  %dp = index.add %dim, %sm1 : index
+  %gx = index.div %dp, %stride : index
   kernel.launch.config workgroups(%gx, %mm, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%src_x: buffer, %dst_feats_f16: buffer, %meta: buffer) {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
   %dim = config.get @df.dim : index
   %nt = config.get @df.n_taps : index
   %mm = config.get @df.max_m : index
@@ -226,14 +252,27 @@ kernel.def @df_pack_target_feat_f16() {
   %tap_raw = index.cast %tap_i : i32 to index
   %tap = index.assume %tap_raw [ge(%tap_raw, 0), lt(%tap_raw, %nt)] : index
   %ok_t = index.cmp ult, %bi, %ma : index
-  %ok_d = index.cmp ult, %d, %dim : index
-  %ok = scalar.andi %ok_t, %ok_d : i1
-  scf.if %ok {
+  scf.if %ok_t {
     %sv = buffer.view %s_na[%base] : buffer -> view<[%mm]x[%dim]xf32>
     %dv = buffer.view %d_na[%base] : buffer -> view<[%mm]x[%nt]x[%dim]xf16>
-    %v = view.load %sv[%bi, %d] : view<[%mm]x[%dim]xf32> -> f32
-    %vh = scalar.fptrunc %v : f32 to f16
-    view.store %vh, %dv[%bi, %tap, %d] : f16, view<[%mm]x[%nt]x[%dim]xf16>
+    %dim_m4 = index.rem %dim, %c4 : index
+    %aligned = index.cmp eq, %dim_m4, %c0 : index
+    scf.if %aligned {
+      %d0 = index.mul %d, %c4 : index
+      %ok_d = index.cmp ult, %d0, %dim : index
+      scf.if %ok_d {
+        %v4 = vector.load %sv[%bi, %d0] : view<[%mm]x[%dim]xf32> -> vector<4xf32>
+        %vh4 = vector.fptrunc %v4 : vector<4xf32> to vector<4xf16>
+        vector.store %vh4, %dv[%bi, %tap, %d0] : vector<4xf16>, view<[%mm]x[%nt]x[%dim]xf16>
+      }
+    } else {
+      %ok_d = index.cmp ult, %d, %dim : index
+      scf.if %ok_d {
+        %v = view.load %sv[%bi, %d] : view<[%mm]x[%dim]xf32> -> f32
+        %vh = scalar.fptrunc %v : f32 to f16
+        view.store %vh, %dv[%bi, %tap, %d] : f16, view<[%mm]x[%nt]x[%dim]xf16>
+      }
+    }
   }
   kernel.return
 }
@@ -247,19 +286,31 @@ kernel.def @df_pack_target_feat_f16() {
 // ===========================================================================
 kernel.def @df_grouped_dyn_conv_f32() {
   %u = index.constant 1 : index
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
   %dim = config.get @df.dim : index
   %bs = config.get @df.block_size : index
+  %cg = config.get @df.conv_group : index
   %wg = config.get @df.wg : index
-  %wgm1 = index.sub %wg, %u : index
-  %dp = index.add %dim, %wgm1 : index
-  %gx = index.div %dp, %wg : index
+  %dim_m4 = index.rem %dim, %c4 : index
+  %cg_m4 = index.rem %cg, %c4 : index
+  %d_ok = index.cmp eq, %dim_m4, %c0 : index
+  %c_ok = index.cmp eq, %cg_m4, %c0 : index
+  %aligned = scalar.andi %d_ok, %c_ok : i1
+  %wg4 = index.mul %wg, %c4 : index
+  %stride = scf.select %aligned, %wg4, %wg : index
+  %sm1 = index.sub %stride, %u : index
+  %dp = index.add %dim, %sm1 : index
+  %gx = index.div %dp, %stride : index
   kernel.launch.config workgroups(%gx, %bs, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%hidden: buffer, %dynamic: buffer, %base_w: buffer, %out: buffer, %meta: buffer) {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
   %zero = scalar.constant 0.0 : f32
+  %z4 = vector.splatf 0.0 : vector<4xf32>
   %dim = config.get @df.dim : index
   %bs = config.get @df.block_size : index
   %ck = config.get @df.conv_kernel : index
@@ -279,31 +330,63 @@ kernel.def @df_grouped_dyn_conv_f32() {
   %side_raw = index.cast %side_i : i32 to index
   %side = index.assume %side_raw [ge(%side_raw, 0), lt(%side_raw, %c2)] : index
   %ok_t = index.cmp ult, %t, %ma : index
-  %ok_d = index.cmp ult, %d, %dim : index
-  %ok = scalar.andi %ok_t, %ok_d : i1
-  scf.if %ok {
+  scf.if %ok_t {
     %hv = buffer.view %h_na[%base] : buffer -> view<[%bs]x[%dim]xf32>
     %dyv = buffer.view %dy_na[%base] : buffer -> view<[%bs]x2x[%ck]x[%ng]xf32>
     %bv = buffer.view %b_na[%base] : buffer -> view<2x[%ck]x[%dim]xf32>
     %ov = buffer.view %o_na[%base] : buffer -> view<[%bs]x[%dim]xf32>
-    %grp = index.div %d, %cg : index
-    %sum = scf.for %tap = [%c0 to %ck step %c1](%acc = %zero : f32) -> (f32) {
-      %valid = index.cmp uge, %t, %tap : index
-      %na = scf.if %valid -> (f32) {
-        %t_src = index.sub %t, %tap : index
-        %x = view.load %hv[%t_src, %d] : view<[%bs]x[%dim]xf32> -> f32
-        %c_dyn = view.load %dyv[%t, %side, %tap, %grp] : view<[%bs]x2x[%ck]x[%ng]xf32> -> f32
-        %c_base = view.load %bv[%side, %tap, %d] : view<2x[%ck]x[%dim]xf32> -> f32
-        %w = scalar.addf %c_dyn, %c_base : f32
-        %pr = scalar.mulf<contract> %w, %x : f32
-        %s = scalar.addf<reassoc|contract> %acc, %pr : f32
-        scf.yield %s : f32
-      } else {
-        scf.yield %acc : f32
+    %dim_m4 = index.rem %dim, %c4 : index
+    %cg_m4 = index.rem %cg, %c4 : index
+    %d_ok = index.cmp eq, %dim_m4, %c0 : index
+    %c_ok = index.cmp eq, %cg_m4, %c0 : index
+    %aligned = scalar.andi %d_ok, %c_ok : i1
+    scf.if %aligned {
+      %d0 = index.mul %d, %c4 : index
+      %ok_d = index.cmp ult, %d0, %dim : index
+      scf.if %ok_d {
+        %grp = index.div %d0, %cg : index
+        %sum4 = scf.for %tap = [%c0 to %ck step %c1](%acc = %z4 : vector<4xf32>) -> (vector<4xf32>) {
+          %valid = index.cmp uge, %t, %tap : index
+          %na = scf.if %valid -> (vector<4xf32>) {
+            %t_src = index.sub %t, %tap : index
+            %x4 = vector.load %hv[%t_src, %d0] : view<[%bs]x[%dim]xf32> -> vector<4xf32>
+            %c_dyn = view.load %dyv[%t, %side, %tap, %grp] : view<[%bs]x2x[%ck]x[%ng]xf32> -> f32
+            %cd4 = vector.splat %c_dyn : vector<4xf32>
+            %cb4 = vector.load %bv[%side, %tap, %d0] : view<2x[%ck]x[%dim]xf32> -> vector<4xf32>
+            %w4 = vector.addf %cd4, %cb4 : vector<4xf32>
+            %pr4 = vector.mulf<contract> %w4, %x4 : vector<4xf32>
+            %s4 = vector.addf<reassoc|contract> %acc, %pr4 : vector<4xf32>
+            scf.yield %s4 : vector<4xf32>
+          } else {
+            scf.yield %acc : vector<4xf32>
+          }
+          scf.yield %na : vector<4xf32>
+        }
+        vector.store %sum4, %ov[%t, %d0] : vector<4xf32>, view<[%bs]x[%dim]xf32>
       }
-      scf.yield %na : f32
+    } else {
+      %ok_d = index.cmp ult, %d, %dim : index
+      scf.if %ok_d {
+        %grp = index.div %d, %cg : index
+        %sum = scf.for %tap = [%c0 to %ck step %c1](%acc = %zero : f32) -> (f32) {
+          %valid = index.cmp uge, %t, %tap : index
+          %na = scf.if %valid -> (f32) {
+            %t_src = index.sub %t, %tap : index
+            %x = view.load %hv[%t_src, %d] : view<[%bs]x[%dim]xf32> -> f32
+            %c_dyn = view.load %dyv[%t, %side, %tap, %grp] : view<[%bs]x2x[%ck]x[%ng]xf32> -> f32
+            %c_base = view.load %bv[%side, %tap, %d] : view<2x[%ck]x[%dim]xf32> -> f32
+            %w = scalar.addf %c_dyn, %c_base : f32
+            %pr = scalar.mulf<contract> %w, %x : f32
+            %s = scalar.addf<reassoc|contract> %acc, %pr : f32
+            scf.yield %s : f32
+          } else {
+            scf.yield %acc : f32
+          }
+          scf.yield %na : f32
+        }
+        view.store %sum, %ov[%t, %d] : f32, view<[%bs]x[%dim]xf32>
+      }
     }
-    view.store %sum, %ov[%t, %d] : f32, view<[%bs]x[%dim]xf32>
   }
   kernel.return
 }
@@ -311,19 +394,31 @@ kernel.def @df_grouped_dyn_conv_f32() {
 // Direct F16 output variant (feeds WMMA QKV / FFN gate+up directly!)
 kernel.def @df_grouped_dyn_conv_f16() {
   %u = index.constant 1 : index
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
   %dim = config.get @df.dim : index
   %bs = config.get @df.block_size : index
+  %cg = config.get @df.conv_group : index
   %wg = config.get @df.wg : index
-  %wgm1 = index.sub %wg, %u : index
-  %dp = index.add %dim, %wgm1 : index
-  %gx = index.div %dp, %wg : index
+  %dim_m4 = index.rem %dim, %c4 : index
+  %cg_m4 = index.rem %cg, %c4 : index
+  %d_ok = index.cmp eq, %dim_m4, %c0 : index
+  %c_ok = index.cmp eq, %cg_m4, %c0 : index
+  %aligned = scalar.andi %d_ok, %c_ok : i1
+  %wg4 = index.mul %wg, %c4 : index
+  %stride = scf.select %aligned, %wg4, %wg : index
+  %sm1 = index.sub %stride, %u : index
+  %dp = index.add %dim, %sm1 : index
+  %gx = index.div %dp, %stride : index
   kernel.launch.config workgroups(%gx, %bs, %u) workgroup_size(%wg, %u, %u) : index
 } launch(%hidden: buffer, %dynamic: buffer, %base_w: buffer, %out_f16: buffer, %meta: buffer) {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
   %zero = scalar.constant 0.0 : f32
+  %z4 = vector.splatf 0.0 : vector<4xf32>
   %dim = config.get @df.dim : index
   %bs = config.get @df.block_size : index
   %ck = config.get @df.conv_kernel : index
@@ -343,32 +438,65 @@ kernel.def @df_grouped_dyn_conv_f16() {
   %side_raw = index.cast %side_i : i32 to index
   %side = index.assume %side_raw [ge(%side_raw, 0), lt(%side_raw, %c2)] : index
   %ok_t = index.cmp ult, %t, %ma : index
-  %ok_d = index.cmp ult, %d, %dim : index
-  %ok = scalar.andi %ok_t, %ok_d : i1
-  scf.if %ok {
+  scf.if %ok_t {
     %hv = buffer.view %h_na[%base] : buffer -> view<[%bs]x[%dim]xf32>
     %dyv = buffer.view %dy_na[%base] : buffer -> view<[%bs]x2x[%ck]x[%ng]xf32>
     %bv = buffer.view %b_na[%base] : buffer -> view<2x[%ck]x[%dim]xf32>
     %ov = buffer.view %o_na[%base] : buffer -> view<[%bs]x[%dim]xf16>
-    %grp = index.div %d, %cg : index
-    %sum = scf.for %tap = [%c0 to %ck step %c1](%acc = %zero : f32) -> (f32) {
-      %valid = index.cmp uge, %t, %tap : index
-      %na = scf.if %valid -> (f32) {
-        %t_src = index.sub %t, %tap : index
-        %x = view.load %hv[%t_src, %d] : view<[%bs]x[%dim]xf32> -> f32
-        %c_dyn = view.load %dyv[%t, %side, %tap, %grp] : view<[%bs]x2x[%ck]x[%ng]xf32> -> f32
-        %c_base = view.load %bv[%side, %tap, %d] : view<2x[%ck]x[%dim]xf32> -> f32
-        %w = scalar.addf %c_dyn, %c_base : f32
-        %pr = scalar.mulf<contract> %w, %x : f32
-        %s = scalar.addf<reassoc|contract> %acc, %pr : f32
-        scf.yield %s : f32
-      } else {
-        scf.yield %acc : f32
+    %dim_m4 = index.rem %dim, %c4 : index
+    %cg_m4 = index.rem %cg, %c4 : index
+    %d_ok = index.cmp eq, %dim_m4, %c0 : index
+    %c_ok = index.cmp eq, %cg_m4, %c0 : index
+    %aligned = scalar.andi %d_ok, %c_ok : i1
+    scf.if %aligned {
+      %d0 = index.mul %d, %c4 : index
+      %ok_d = index.cmp ult, %d0, %dim : index
+      scf.if %ok_d {
+        %grp = index.div %d0, %cg : index
+        %sum4 = scf.for %tap = [%c0 to %ck step %c1](%acc = %z4 : vector<4xf32>) -> (vector<4xf32>) {
+          %valid = index.cmp uge, %t, %tap : index
+          %na = scf.if %valid -> (vector<4xf32>) {
+            %t_src = index.sub %t, %tap : index
+            %x4 = vector.load %hv[%t_src, %d0] : view<[%bs]x[%dim]xf32> -> vector<4xf32>
+            %c_dyn = view.load %dyv[%t, %side, %tap, %grp] : view<[%bs]x2x[%ck]x[%ng]xf32> -> f32
+            %cd4 = vector.splat %c_dyn : vector<4xf32>
+            %cb4 = vector.load %bv[%side, %tap, %d0] : view<2x[%ck]x[%dim]xf32> -> vector<4xf32>
+            %w4 = vector.addf %cd4, %cb4 : vector<4xf32>
+            %pr4 = vector.mulf<contract> %w4, %x4 : vector<4xf32>
+            %s4 = vector.addf<reassoc|contract> %acc, %pr4 : vector<4xf32>
+            scf.yield %s4 : vector<4xf32>
+          } else {
+            scf.yield %acc : vector<4xf32>
+          }
+          scf.yield %na : vector<4xf32>
+        }
+        %oh4 = vector.fptrunc %sum4 : vector<4xf32> to vector<4xf16>
+        vector.store %oh4, %ov[%t, %d0] : vector<4xf16>, view<[%bs]x[%dim]xf16>
       }
-      scf.yield %na : f32
+    } else {
+      %ok_d = index.cmp ult, %d, %dim : index
+      scf.if %ok_d {
+        %grp = index.div %d, %cg : index
+        %sum = scf.for %tap = [%c0 to %ck step %c1](%acc = %zero : f32) -> (f32) {
+          %valid = index.cmp uge, %t, %tap : index
+          %na = scf.if %valid -> (f32) {
+            %t_src = index.sub %t, %tap : index
+            %x = view.load %hv[%t_src, %d] : view<[%bs]x[%dim]xf32> -> f32
+            %c_dyn = view.load %dyv[%t, %side, %tap, %grp] : view<[%bs]x2x[%ck]x[%ng]xf32> -> f32
+            %c_base = view.load %bv[%side, %tap, %d] : view<2x[%ck]x[%dim]xf32> -> f32
+            %w = scalar.addf %c_dyn, %c_base : f32
+            %pr = scalar.mulf<contract> %w, %x : f32
+            %s = scalar.addf<reassoc|contract> %acc, %pr : f32
+            scf.yield %s : f32
+          } else {
+            scf.yield %acc : f32
+          }
+          scf.yield %na : f32
+        }
+        %oh = scalar.fptrunc %sum : f32 to f16
+        view.store %oh, %ov[%t, %d] : f16, view<[%bs]x[%dim]xf16>
+      }
     }
-    %oh = scalar.fptrunc %sum : f32 to f16
-    view.store %oh, %ov[%t, %d] : f16, view<[%bs]x[%dim]xf16>
   }
   kernel.return
 }
@@ -1214,9 +1342,51 @@ kernel.def @df_noncausal_gqa_f16_q8kv() {
   kernel.return
 }
 
+// Strict total order: (val desc, id asc). Assumes non-NaN sorted invariant (NaN never beats any element).
+func.def inline @df_topk_better(%av: f32, %ai: i32, %bv: f32, %bi: i32) -> (i1) {
+  %gt = scalar.cmpf ogt, %av, %bv : f32
+  %eq = scalar.cmpf oeq, %av, %bv : f32
+  %lt_id = scalar.cmpi slt, %ai, %bi : i32
+  %tie = scalar.andi %eq, %lt_id : i1
+  %res = scalar.ori %gt, %tie : i1
+  func.return %res : i1
+}
+
+// Maintain sorted per-thread top-4 in registers under strict (val desc, id asc) order.
+func.def inline @df_topk4_insert(
+    %v0: f32, %i0: i32, %v1: f32, %i1: i32,
+    %v2: f32, %i2: i32, %v3: f32, %i3: i32,
+    %x: f32, %ii: i32) -> (f32, i32, f32, i32, f32, i32, f32, i32) {
+  %b3 = func.call @df_topk_better(%x, %ii, %v3, %i3) : (f32, i32, f32, i32) -> (i1)
+  %rv0, %ri0, %rv1, %ri1, %rv2, %ri2, %rv3, %ri3 = scf.if %b3 -> (f32, i32, f32, i32, f32, i32, f32, i32) {
+    %b2 = func.call @df_topk_better(%x, %ii, %v2, %i2) : (f32, i32, f32, i32) -> (i1)
+    %b1 = func.call @df_topk_better(%x, %ii, %v1, %i1) : (f32, i32, f32, i32) -> (i1)
+    %b0 = func.call @df_topk_better(%x, %ii, %v0, %i0) : (f32, i32, f32, i32) -> (i1)
+    %nv0 = scf.select %b0, %x, %v0 : f32
+    %ni0 = scf.select %b0, %ii, %i0 : i32
+    %t1v = scf.select %b1, %x, %v1 : f32
+    %t1i = scf.select %b1, %ii, %i1 : i32
+    %nv1 = scf.select %b0, %v0, %t1v : f32
+    %ni1 = scf.select %b0, %i0, %t1i : i32
+    %t2v = scf.select %b2, %x, %v2 : f32
+    %t2i = scf.select %b2, %ii, %i2 : i32
+    %nv2 = scf.select %b1, %v1, %t2v : f32
+    %ni2 = scf.select %b1, %i1, %t2i : i32
+    %nv3 = scf.select %b2, %v2, %x : f32
+    %ni3 = scf.select %b2, %i2, %ii : i32
+    scf.yield %nv0, %ni0, %nv1, %ni1, %nv2, %ni2, %nv3, %ni3 : f32, i32, f32, i32, f32, i32, f32, i32
+  } else {
+    scf.yield %v0, %i0, %v1, %i1, %v2, %i2, %v3, %i3 : f32, i32, f32, i32, f32, i32, f32, i32
+  }
+  func.return %rv0, %ri0, %rv1, %ri1, %rv2, %ri2, %rv3, %ri3 : f32, i32, f32, i32, f32, i32, f32, i32
+}
+
 // ===========================================================================
-// 6. Exact Deterministic Top-K (K=@df.topk=16) per Row (1.06-pass, 2 KB LDS!)
+// 6. Exact Deterministic Top-K (K=@df.topk=16) per Row (vec4 + per-thread top-4!)
 //    Strict total order: (val desc, id asc). Zero atomics, spills=0, Wave32/64 safe!
+//    Packs (id << 1) | need_refill into win_key (valid for vocab < 2^30) so Pass 2
+//    issues only 2 workgroup.reduce ops per step and skips refill unless a stripe
+//    is actually exhausted (>4 winners from the same stripe).
 //    logits:   view<[block_size] x [vocab] xf32>
 //    out_ids:  view<[block_size] x [topk] xi32>
 //    out_vals: view<[block_size] x [topk] xf32>
@@ -1231,11 +1401,15 @@ kernel.def @df_topk16_rows() {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
   %c256 = index.constant 256 : index
   %c65536 = index.constant 65536 : index
-  %lds_1k = index.constant 1024 : offset
   %neg_inf = scalar.constant -1e+30 : f32
   %c0_i = scalar.constant 0 : i32
+  %c1_i = scalar.constant 1 : i32
+  %c2_i = scalar.constant 2 : i32
+  %c3_i = scalar.constant 3 : i32
+  %c4_i = scalar.constant 4 : i32
   %max_i = scalar.constant 2147483647 : i32
   %bs = config.get @df.block_size : index
   %vocab = config.get @df.vocab : index
@@ -1247,79 +1421,211 @@ kernel.def @df_topk16_rows() {
   %ma_i = view.load %mtv[%c0] : view<4xi32> -> i32
   %ma = index.cast %ma_i : i32 to index
   %ok = index.cmp ult, %row, %ma : index
-  %val_lds = buffer.alloca<workgroup> align(16) %lds_1k : buffer
-  %idx_lds = buffer.alloca<workgroup> align(16) %lds_1k : buffer
-  %vlv = buffer.view %val_lds[%base] : buffer -> view<256xf32>
-  %ilv = buffer.view %idx_lds[%base] : buffer -> view<256xi32>
   scf.if %ok {
     %lv = buffer.view %l_na[%base] : buffer -> view<[%bs]x[%vocab]xf32>
     %oiv = buffer.view %oi_na[%base] : buffer -> view<[%bs]x[%topk]xi32>
     %ovv = buffer.view %ov_na[%base] : buffer -> view<[%bs]x[%topk]xf32>
+    %vocab_m4 = index.rem %vocab, %c4 : index
+    %v_aligned = index.cmp eq, %vocab_m4, %c0 : index
+    %n_vec4 = index.div %vocab, %c4 : index
 
-    // Pass 1: Single full scan of vocab (each thread owns stripe S_tid = {tid + 256*s})
-    %bm0, %bi0 = scf.for %idx = [%tid to %vocab step %c256](%cm = %neg_inf : f32, %ci = %max_i : i32) -> (f32, i32) {
-      %x = view.load %lv[%row, %idx] : view<[%bs]x[%vocab]xf32> -> f32
-      %gt = scalar.cmpf ogt, %x, %cm : f32
-      %ii = index.cast %idx : index to i32
-      %nm = scf.select %gt, %x, %cm : f32
-      %ni = scf.select %gt, %ii, %ci : i32
-      scf.yield %nm, %ni : f32, i32
+    // Pass 1: Single full scan of vocab, collecting per-thread sorted top-4 in registers.
+    // When vocab % 4 == 0, each thread loads contiguous vector<4xf32> (16B coalesced) and
+    // skips entire 4-element vectors whose maxnumf < current 4th-best value.
+    %v0, %i0, %v1, %i1, %v2, %i2, %v3, %i3 = scf.if %v_aligned -> (f32, i32, f32, i32, f32, i32, f32, i32) {
+      %rv0, %ri0, %rv1, %ri1, %rv2, %ri2, %rv3, %ri3 = scf.for %vi = [%tid to %n_vec4 step %c256](
+          %av0 = %neg_inf : f32, %ai0 = %max_i : i32,
+          %av1 = %neg_inf : f32, %ai1 = %max_i : i32,
+          %av2 = %neg_inf : f32, %ai2 = %max_i : i32,
+          %av3 = %neg_inf : f32, %ai3 = %max_i : i32) -> (f32, i32, f32, i32, f32, i32, f32, i32) {
+        %d0 = index.mul %vi, %c4 : index
+        %xv = vector.load %lv[%row, %d0] : view<[%bs]x[%vocab]xf32> -> vector<4xf32>
+        %x0 = vector.extract %xv[0] : vector<4xf32> -> f32
+        %x1 = vector.extract %xv[1] : vector<4xf32> -> f32
+        %x2 = vector.extract %xv[2] : vector<4xf32> -> f32
+        %x3 = vector.extract %xv[3] : vector<4xf32> -> f32
+        %m01 = scalar.maxnumf %x0, %x1 : f32
+        %m23 = scalar.maxnumf %x2, %x3 : f32
+        %m03 = scalar.maxnumf %m01, %m23 : f32
+        %maybe = scalar.cmpf oge, %m03, %av3 : f32
+        %bv0, %bi0, %bv1, %bi1, %bv2, %bi2, %bv3, %bi3 = scf.if %maybe -> (f32, i32, f32, i32, f32, i32, f32, i32) {
+          %id0 = index.cast %d0 : index to i32
+          %id1 = scalar.addi %id0, %c1_i : i32
+          %id2 = scalar.addi %id0, %c2_i : i32
+          %id3 = scalar.addi %id0, %c3_i : i32
+          %p0v, %p0i, %p1v, %p1i, %p2v, %p2i, %p3v, %p3i = func.call @df_topk4_insert(%av0, %ai0, %av1, %ai1, %av2, %ai2, %av3, %ai3, %x0, %id0) : (f32, i32, f32, i32, f32, i32, f32, i32, f32, i32) -> (f32, i32, f32, i32, f32, i32, f32, i32)
+          %q0v, %q0i, %q1v, %q1i, %q2v, %q2i, %q3v, %q3i = func.call @df_topk4_insert(%p0v, %p0i, %p1v, %p1i, %p2v, %p2i, %p3v, %p3i, %x1, %id1) : (f32, i32, f32, i32, f32, i32, f32, i32, f32, i32) -> (f32, i32, f32, i32, f32, i32, f32, i32)
+          %r0v, %r0i, %r1v, %r1i, %r2v, %r2i, %r3v, %r3i = func.call @df_topk4_insert(%q0v, %q0i, %q1v, %q1i, %q2v, %q2i, %q3v, %q3i, %x2, %id2) : (f32, i32, f32, i32, f32, i32, f32, i32, f32, i32) -> (f32, i32, f32, i32, f32, i32, f32, i32)
+          %s0v, %s0i, %s1v, %s1i, %s2v, %s2i, %s3v, %s3i = func.call @df_topk4_insert(%r0v, %r0i, %r1v, %r1i, %r2v, %r2i, %r3v, %r3i, %x3, %id3) : (f32, i32, f32, i32, f32, i32, f32, i32, f32, i32) -> (f32, i32, f32, i32, f32, i32, f32, i32)
+          scf.yield %s0v, %s0i, %s1v, %s1i, %s2v, %s2i, %s3v, %s3i : f32, i32, f32, i32, f32, i32, f32, i32
+        } else {
+          scf.yield %av0, %ai0, %av1, %ai1, %av2, %ai2, %av3, %ai3 : f32, i32, f32, i32, f32, i32, f32, i32
+        }
+        scf.yield %bv0, %bi0, %bv1, %bi1, %bv2, %bi2, %bv3, %bi3 : f32, i32, f32, i32, f32, i32, f32, i32
+      }
+      scf.yield %rv0, %ri0, %rv1, %ri1, %rv2, %ri2, %rv3, %ri3 : f32, i32, f32, i32, f32, i32, f32, i32
+    } else {
+      %rv0, %ri0, %rv1, %ri1, %rv2, %ri2, %rv3, %ri3 = scf.for %idx = [%tid to %vocab step %c256](
+          %av0 = %neg_inf : f32, %ai0 = %max_i : i32,
+          %av1 = %neg_inf : f32, %ai1 = %max_i : i32,
+          %av2 = %neg_inf : f32, %ai2 = %max_i : i32,
+          %av3 = %neg_inf : f32, %ai3 = %max_i : i32) -> (f32, i32, f32, i32, f32, i32, f32, i32) {
+        %x = view.load %lv[%row, %idx] : view<[%bs]x[%vocab]xf32> -> f32
+        %ii = index.cast %idx : index to i32
+        %bv0, %bi0, %bv1, %bi1, %bv2, %bi2, %bv3, %bi3 = func.call @df_topk4_insert(%av0, %ai0, %av1, %ai1, %av2, %ai2, %av3, %ai3, %x, %ii) : (f32, i32, f32, i32, f32, i32, f32, i32, f32, i32) -> (f32, i32, f32, i32, f32, i32, f32, i32)
+        scf.yield %bv0, %bi0, %bv1, %bi1, %bv2, %bi2, %bv3, %bi3 : f32, i32, f32, i32, f32, i32, f32, i32
+      }
+      scf.yield %rv0, %ri0, %rv1, %ri1, %rv2, %ri2, %rv3, %ri3 : f32, i32, f32, i32, f32, i32, f32, i32
     }
-    view.store %bm0, %vlv[%tid] : f32, view<256xf32>
-    view.store %bi0, %ilv[%tid] : i32, view<256xi32>
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
-    // Pass 2: Extract topk strictly ordered elements; refill ONLY winner's stripe in parallel (~3 loads/thread!)
+    // Pass 2: Extract topk strictly ordered elements directly from per-thread registers.
+    // Zero explicit LDS/barriers in the common path; parallel stripe refill triggers ONLY
+    // when a single thread's stripe contributes >4 elements to the global top-k.
     %is_t0 = index.cmp eq, %tid, %c0 : index
     %tk_m1 = index.sub %topk, %c1 : index
-    scf.for %k = [%c0 to %topk step %c1] {
-      %mv = view.load %vlv[%tid] : view<256xf32> -> f32
-      %mi = view.load %ilv[%tid] : view<256xi32> -> i32
-      %gmax = kernel.workgroup.reduce<maxnumf> %mv : f32
-      %is_best = scalar.cmpf oeq, %mv, %gmax : f32
-      %cand_i = scf.select %is_best, %mi, %max_i : i32
-      %win_id = kernel.workgroup.reduce<minsi> %cand_i : i32
+    %cv_fin, %ci_fin, %pt_fin = scf.for %k = [%c0 to %topk step %c1](
+        %cv = %v0 : f32, %ci = %i0 : i32, %ptr = %c0_i : i32) -> (f32, i32, i32) {
+      %gmax = kernel.workgroup.reduce<maxnumf> %cv : f32
+      %is_val_best = scalar.cmpf oeq, %cv, %gmax : f32
+      %is_valid = scalar.cmpi slt, %ci, %max_i : i32
+      %is_cand = scalar.andi %is_val_best, %is_valid : i1
+      %is_last = scalar.cmpi sge, %ptr, %c3_i : i32
+      %last_b = scf.select %is_last, %c1_i, %c0_i : i32
+      %id_sh = scalar.shli %ci, %c1_i : i32
+      %key_c = scalar.ori %id_sh, %last_b : i32
+      %cand_key = scf.select %is_cand, %key_c, %max_i : i32
+      %win_key = kernel.workgroup.reduce<minsi> %cand_key : i32
+      %win_exh = scalar.cmpi eq, %win_key, %max_i : i32
+      %win_id_raw = scalar.shrui %win_key, %c1_i : i32
+      %win_id = scf.select %win_exh, %max_i, %win_id_raw : i32
+      %rf_bit = scalar.andi %win_key, %c1_i : i32
+      %rf_nz = scalar.cmpi ne, %rf_bit, %c0_i : i32
+      %not_exh = scalar.cmpi ne, %win_key, %max_i : i32
+      %win_rf = scalar.andi %rf_nz, %not_exh : i1
       scf.if %is_t0 {
         view.store %win_id, %oiv[%row, %k] : i32, view<[%bs]x[%topk]xi32>
         view.store %gmax, %ovv[%row, %k] : f32, view<[%bs]x[%topk]xf32>
       }
-      %need_refill = index.cmp ult, %k, %tk_m1 : index
-      scf.if %need_refill {
-        %win_idx_raw = index.cast %win_id : i32 to index
-        %win_idx = index.assume %win_idx_raw [ge(%win_idx_raw, 0), lt(%win_idx_raw, %vocab)] : index
-        %win_stripe_raw = index.rem %win_idx, %c256 : index
-        %win_stripe = index.assume %win_stripe_raw [ge(%win_stripe_raw, 0), lt(%win_stripe_raw, %c256)] : index
-        %t_off = index.mul %tid, %c256 : index
-        %start = index.add %win_stripe, %t_off : index
-        // All 256 threads scan winner's stripe S_{win_stripe} in parallel for next strictly smaller element!
-        %rm, %ri = scf.for %idx = [%start to %vocab step %c65536](%cm = %neg_inf : f32, %ci = %max_i : i32) -> (f32, i32) {
-          %x = view.load %lv[%row, %idx] : view<[%bs]x[%vocab]xf32> -> f32
-          %ii = index.cast %idx : index to i32
-          %lt_v = scalar.cmpf olt, %x, %gmax : f32
-          %eq_v = scalar.cmpf oeq, %x, %gmax : f32
-          %gt_id = scalar.cmpi sgt, %ii, %win_id : i32
-          %tie_ok = scalar.andi %eq_v, %gt_id : i1
-          %elig = scalar.ori %lt_v, %tie_ok : i1
-          %better_v = scalar.cmpf ogt, %x, %cm : f32
-          %eq_cm = scalar.cmpf oeq, %x, %cm : f32
-          %lt_ci = scalar.cmpi slt, %ii, %ci : i32
-          %better_tie = scalar.andi %eq_cm, %lt_ci : i1
-          %better = scalar.ori %better_v, %better_tie : i1
-          %take = scalar.andi %elig, %better : i1
-          %nm = scf.select %take, %x, %cm : f32
-          %ni = scf.select %take, %ii, %ci : i32
-          scf.yield %nm, %ni : f32, i32
+      %more_k = index.cmp ult, %k, %tk_m1 : index
+      %ncv, %nci, %nptr = scf.if %more_k -> (f32, i32, i32) {
+        %id_eq = scalar.cmpi eq, %ci, %win_id : i32
+        %i_won = scalar.andi %id_eq, %not_exh : i1
+        %acv, %aci, %aptr = scf.if %i_won -> (f32, i32, i32) {
+          %p0 = scalar.cmpi eq, %ptr, %c0_i : i32
+          %p1 = scalar.cmpi eq, %ptr, %c1_i : i32
+          %p2 = scalar.cmpi eq, %ptr, %c2_i : i32
+          %tv2 = scf.select %p2, %v3, %cv : f32
+          %ti2 = scf.select %p2, %i3, %ci : i32
+          %tv1 = scf.select %p1, %v2, %tv2 : f32
+          %ti1 = scf.select %p1, %i2, %ti2 : i32
+          %tv0 = scf.select %p0, %v1, %tv1 : f32
+          %ti0 = scf.select %p0, %i1, %ti1 : i32
+          %np_t = scalar.addi %ptr, %c1_i : i32
+          %np_c = scf.select %is_last, %c4_i, %np_t : i32
+          scf.yield %tv0, %ti0, %np_c : f32, i32, i32
+        } else {
+          scf.yield %cv, %ci, %ptr : f32, i32, i32
         }
-        %nmax = kernel.workgroup.reduce<maxnumf> %rm : f32
-        %is_nb = scalar.cmpf oeq, %rm, %nmax : f32
-        %ncand = scf.select %is_nb, %ri, %max_i : i32
-        %nid = kernel.workgroup.reduce<minsi> %ncand : i32
-        scf.if %is_t0 {
-          view.store %nmax, %vlv[%win_stripe] : f32, view<256xf32>
-          view.store %nid, %ilv[%win_stripe] : i32, view<256xi32>
+        %rcv, %rci = scf.if %win_rf -> (f32, i32) {
+          %win_idx_raw = index.cast %win_id : i32 to index
+          %win_idx = index.assume %win_idx_raw [ge(%win_idx_raw, 0), lt(%win_idx_raw, %vocab)] : index
+          %win_stripe, %rm, %ri = scf.if %v_aligned -> (index, f32, i32) {
+            %win_v = index.div %win_idx, %c4 : index
+            %ws_raw = index.rem %win_v, %c256 : index
+            %ws = index.assume %ws_raw [ge(%ws_raw, 0), lt(%ws_raw, %c256)] : index
+            %t_off = index.mul %tid, %c256 : index
+            %v_start = index.add %ws, %t_off : index
+            %bm, %bi = scf.for %vi = [%v_start to %n_vec4 step %c65536](%cm = %neg_inf : f32, %ci_l = %max_i : i32) -> (f32, i32) {
+              %d0 = index.mul %vi, %c4 : index
+              %xv = vector.load %lv[%row, %d0] : view<[%bs]x[%vocab]xf32> -> vector<4xf32>
+              %x0 = vector.extract %xv[0] : vector<4xf32> -> f32
+              %x1 = vector.extract %xv[1] : vector<4xf32> -> f32
+              %x2 = vector.extract %xv[2] : vector<4xf32> -> f32
+              %x3 = vector.extract %xv[3] : vector<4xf32> -> f32
+              %id0 = index.cast %d0 : index to i32
+              %id1 = scalar.addi %id0, %c1_i : i32
+              %id2 = scalar.addi %id0, %c2_i : i32
+              %id3 = scalar.addi %id0, %c3_i : i32
+              // Elem 0
+              %lt0 = scalar.cmpf olt, %x0, %gmax : f32
+              %eq0 = scalar.cmpf oeq, %x0, %gmax : f32
+              %gt0 = scalar.cmpi sgt, %id0, %win_id : i32
+              %to0 = scalar.andi %eq0, %gt0 : i1
+              %el0 = scalar.ori %lt0, %to0 : i1
+              %bt0 = func.call @df_topk_better(%x0, %id0, %cm, %ci_l) : (f32, i32, f32, i32) -> (i1)
+              %tk0 = scalar.andi %el0, %bt0 : i1
+              %m0 = scf.select %tk0, %x0, %cm : f32
+              %j0 = scf.select %tk0, %id0, %ci_l : i32
+              // Elem 1
+              %lt1 = scalar.cmpf olt, %x1, %gmax : f32
+              %eq1 = scalar.cmpf oeq, %x1, %gmax : f32
+              %gt1 = scalar.cmpi sgt, %id1, %win_id : i32
+              %to1 = scalar.andi %eq1, %gt1 : i1
+              %el1 = scalar.ori %lt1, %to1 : i1
+              %bt1 = func.call @df_topk_better(%x1, %id1, %m0, %j0) : (f32, i32, f32, i32) -> (i1)
+              %tk1 = scalar.andi %el1, %bt1 : i1
+              %m1 = scf.select %tk1, %x1, %m0 : f32
+              %j1 = scf.select %tk1, %id1, %j0 : i32
+              // Elem 2
+              %lt2 = scalar.cmpf olt, %x2, %gmax : f32
+              %eq2 = scalar.cmpf oeq, %x2, %gmax : f32
+              %gt2 = scalar.cmpi sgt, %id2, %win_id : i32
+              %to2 = scalar.andi %eq2, %gt2 : i1
+              %el2 = scalar.ori %lt2, %to2 : i1
+              %bt2 = func.call @df_topk_better(%x2, %id2, %m1, %j1) : (f32, i32, f32, i32) -> (i1)
+              %tk2 = scalar.andi %el2, %bt2 : i1
+              %m2 = scf.select %tk2, %x2, %m1 : f32
+              %j2 = scf.select %tk2, %id2, %j1 : i32
+              // Elem 3
+              %lt3 = scalar.cmpf olt, %x3, %gmax : f32
+              %eq3 = scalar.cmpf oeq, %x3, %gmax : f32
+              %gt3 = scalar.cmpi sgt, %id3, %win_id : i32
+              %to3 = scalar.andi %eq3, %gt3 : i1
+              %el3 = scalar.ori %lt3, %to3 : i1
+              %bt3 = func.call @df_topk_better(%x3, %id3, %m2, %j2) : (f32, i32, f32, i32) -> (i1)
+              %tk3 = scalar.andi %el3, %bt3 : i1
+              %m3 = scf.select %tk3, %x3, %m2 : f32
+              %j3 = scf.select %tk3, %id3, %j2 : i32
+              scf.yield %m3, %j3 : f32, i32
+            }
+            scf.yield %ws, %bm, %bi : index, f32, i32
+          } else {
+            %ws_raw = index.rem %win_idx, %c256 : index
+            %ws = index.assume %ws_raw [ge(%ws_raw, 0), lt(%ws_raw, %c256)] : index
+            %t_off = index.mul %tid, %c256 : index
+            %start = index.add %ws, %t_off : index
+            %bm, %bi = scf.for %idx = [%start to %vocab step %c65536](%cm = %neg_inf : f32, %ci_l = %max_i : i32) -> (f32, i32) {
+              %x = view.load %lv[%row, %idx] : view<[%bs]x[%vocab]xf32> -> f32
+              %ii = index.cast %idx : index to i32
+              %lt_v = scalar.cmpf olt, %x, %gmax : f32
+              %eq_v = scalar.cmpf oeq, %x, %gmax : f32
+              %gt_id = scalar.cmpi sgt, %ii, %win_id : i32
+              %tie_ok = scalar.andi %eq_v, %gt_id : i1
+              %elig = scalar.ori %lt_v, %tie_ok : i1
+              %better = func.call @df_topk_better(%x, %ii, %cm, %ci_l) : (f32, i32, f32, i32) -> (i1)
+              %take = scalar.andi %elig, %better : i1
+              %nm = scf.select %take, %x, %cm : f32
+              %ni = scf.select %take, %ii, %ci_l : i32
+              scf.yield %nm, %ni : f32, i32
+            }
+            scf.yield %ws, %bm, %bi : index, f32, i32
+          }
+          %nmax = kernel.workgroup.reduce<maxnumf> %rm : f32
+          %is_nb = scalar.cmpf oeq, %rm, %nmax : f32
+          %ncand = scf.select %is_nb, %ri, %max_i : i32
+          %nid = kernel.workgroup.reduce<minsi> %ncand : i32
+          %is_owner = index.cmp eq, %tid, %win_stripe : index
+          %uv = scf.select %is_owner, %nmax, %acv : f32
+          %ui = scf.select %is_owner, %nid, %aci : i32
+          scf.yield %uv, %ui : f32, i32
+        } else {
+          scf.yield %acv, %aci : f32, i32
         }
-        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        scf.yield %rcv, %rci, %aptr : f32, i32, i32
+      } else {
+        scf.yield %cv, %ci, %ptr : f32, i32, i32
       }
+      scf.yield %ncv, %nci, %nptr : f32, i32, i32
     }
   }
   kernel.return

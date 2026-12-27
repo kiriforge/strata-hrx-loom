@@ -49,6 +49,15 @@
 #include <unistd.h>
 #endif
 
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+#define HRX_PREFETCH_T0(ptr) _mm_prefetch(reinterpret_cast<const char*>(ptr), _MM_HINT_T0)
+#elif defined(__GNUC__) || defined(__clang__)
+#define HRX_PREFETCH_T0(ptr) __builtin_prefetch((ptr), 0, 3)
+#else
+#define HRX_PREFETCH_T0(ptr) ((void)(ptr))
+#endif
+
 #ifndef STRATA_HRX_VERSION
 #define STRATA_HRX_VERSION "0.3.0"
 #endif
@@ -1229,6 +1238,7 @@ struct Engine {
   hrx_hal_cmdbuf_t* step_cmd = nullptr;
   hrx_hal_cmdbuf_t* verify_t4_cmd = nullptr;
   hrx_hal_cmdbuf_t* commit_t4_cmd = nullptr;
+  hrx_hal_cmdbuf_t* commit_t4_full_cmd = nullptr;
   hrx_hal_cmdbuf_t* draft_cmd = nullptr;
   hrx_hal_cmdbuf_t* copy_r_to_h_cmd = nullptr;
   hrx_hal_cmdbuf_t* copy_r_slice_to_h_cmd = nullptr;
@@ -1248,9 +1258,16 @@ struct Engine {
   std::vector<hrx_hal_dispatch_desc_t> draft_descs_t1;
   int max_seq = 4096;  // Dynamic KV cache / RoPE capacity (--max-seq / STRATA_HRX_MAX_SEQ)
   hrx_hal_buffer_t* b_n_acc = nullptr;        // [1] i32 (1..4)
+  hrx_hal_buffer_t* b_const_3 = nullptr;      // [1] i32 (=3)
   hrx_hal_buffer_t* b_pred4 = nullptr;        // [4] i32
   hrx_hal_buffer_t* b_draft_id = nullptr;     // [1] i32
   hrx_hal_buffer_t* b_emb_1 = nullptr;        // [2048] f32
+  struct EmbCacheSlot {
+    int32_t tok = -1;
+    alignas(32) float emb[2048];
+  };
+  std::array<EmbCacheSlot, 8> emb_cache{};
+  size_t emb_cache_next = 0;
   hrx_hal_buffer_t* b_R_mtp_h = nullptr;      // [4*2048] f32
   hrx_hal_buffer_t* b_qsa_kcache_40 = nullptr;
   hrx_hal_buffer_t* b_qsa_vcache_40 = nullptr;
@@ -1334,8 +1351,13 @@ struct Engine {
   hrx_hal_buffer_t* b_hyb_up_v[41] = {};
   hrx_hal_buffer_t* b_hyb_down_v[41] = {};
   hrx_hal_buffer_t* b_hyb_slot_map[41] = {};
+  hrx_hal_buffer_t* b_hyb_hit_cnt[41] = {};
+  int32_t hyb_slot_map_h[41][256] = {};
   int32_t hyb_cap[41] = {};
   bool use_gtt_hyb = false;
+  uint64_t hyb_step_count = 0;
+  uint64_t hyb_promoted_total = 0;
+  std::vector<int> hyb_promote_steps;
   strata::moe::SlruMoeCache moe_slru_cache;
   bool use_moe_slru = false;
   int stg_layer_to_pool[41] = {};
@@ -1402,6 +1424,8 @@ struct Engine {
   hrx_hal_buffer_t* b_v_raw = nullptr;       // [512] f32
   hrx_hal_buffer_t* b_q_rot = nullptr;       // [4096] f32
   hrx_hal_buffer_t* b_qsa_y = nullptr;       // [4096] f32
+  hrx_hal_buffer_t* b_qsa_part = nullptr;    // [16, kv_split, 258] f32
+  int qsa_q4rot_split = 0;                   // STRATA_HRX_QSA_Q4ROT_SPLIT
   hrx_hal_buffer_t* b_cos_sin = nullptr;     // [2048, 32, 2] f32
   hrx_hal_buffer_t* b_pos = nullptr;         // [1] i32
   // MoE scratch
@@ -1451,8 +1475,8 @@ struct Engine {
   std::unordered_map<hrx_hal_kernel_t*, std::string> kernel_sym;
   // Dispatch list storage (buffers arrays must stay alive)
   std::vector<DispatchItem> step_items;
-  std::vector<DispatchItem> verify_items, commit_items, draft_items, copy_r_items, copy_rs_items;
-  std::vector<hrx_hal_dispatch_desc_t> verify_descs, commit_descs, draft_descs, copy_r_descs, copy_rs_descs;
+  std::vector<DispatchItem> verify_items, commit_items, commit_full_items, draft_items, copy_r_items, copy_rs_items;
+  std::vector<hrx_hal_dispatch_desc_t> verify_descs, commit_descs, commit_full_descs, draft_descs, copy_r_descs, copy_rs_descs;
   std::vector<hrx_hal_dispatch_desc_t> step_descs;
 
   // v1.2 Qwen4 Batch Prefill lazy buffers & command buffers
@@ -1527,6 +1551,7 @@ struct Engine {
     if (moe_tail_cmd) hrx_hal_cmdbuf_destroy(moe_tail_cmd);
     if (verify_t4_cmd) hrx_hal_cmdbuf_destroy(verify_t4_cmd);
     if (commit_t4_cmd) hrx_hal_cmdbuf_destroy(commit_t4_cmd);
+    if (commit_t4_full_cmd) hrx_hal_cmdbuf_destroy(commit_t4_full_cmd);
     if (draft_cmd) hrx_hal_cmdbuf_destroy(draft_cmd);
     if (draft_cmd_t1) hrx_hal_cmdbuf_destroy(draft_cmd_t1);
     if (copy_r_to_h_cmd) hrx_hal_cmdbuf_destroy(copy_r_to_h_cmd);
@@ -1896,13 +1921,17 @@ struct Engine {
                        hrx_hal_buffer_t* wg_gtt, hrx_hal_buffer_t* wu_gtt,
                        hrx_hal_buffer_t* wg_v, hrx_hal_buffer_t* wu_v,
                        hrx_hal_buffer_t* slot_map, hrx_hal_buffer_t* topk_ids,
-                       hrx_hal_buffer_t* q8_in, hrx_hal_buffer_t* out_inter) {
-    std::string sym = "fused_moe_gu_swiglu_" + iq_suffix(gu_type) + "_dp4a_hyb";
+                       hrx_hal_buffer_t* q8_in, hrx_hal_buffer_t* out_inter,
+                       hrx_hal_buffer_t* hit_cnt = nullptr, bool t4 = false) {
+    std::string sym = "fused_moe_gu_swiglu_" + iq_suffix(gu_type) +
+                      (t4 ? "_dp4a_t4_hyb_cnt" : (hit_cnt ? "_dp4a_hyb_cnt" : "_dp4a_hyb"));
     auto* k = get_kernel("moe_experts_kquant.loom", "", sym);
     if (gu_type == GGML_IQ4_XS) {
-      push(list, k, {wg_gtt, wu_gtt, wg_v, wu_v, b_iq4xs_pair, slot_map, topk_ids, q8_in, out_inter});
+      if (hit_cnt) push(list, k, {wg_gtt, wu_gtt, wg_v, wu_v, b_iq4xs_pair, slot_map, hit_cnt, topk_ids, q8_in, out_inter});
+      else         push(list, k, {wg_gtt, wu_gtt, wg_v, wu_v, b_iq4xs_pair, slot_map, topk_ids, q8_in, out_inter});
     } else {
-      push(list, k, {wg_gtt, wu_gtt, wg_v, wu_v, slot_map, topk_ids, q8_in, out_inter});
+      if (hit_cnt) push(list, k, {wg_gtt, wu_gtt, wg_v, wu_v, slot_map, hit_cnt, topk_ids, q8_in, out_inter});
+      else         push(list, k, {wg_gtt, wu_gtt, wg_v, wu_v, slot_map, topk_ids, q8_in, out_inter});
     }
   }
 
@@ -1910,8 +1939,10 @@ struct Engine {
                              hrx_hal_buffer_t* wd_gtt, hrx_hal_buffer_t* wd_v,
                              hrx_hal_buffer_t* slot_map, hrx_hal_buffer_t* topk_ids,
                              hrx_hal_buffer_t* topk_w, hrx_hal_buffer_t* q8_inter,
-                             hrx_hal_buffer_t* sh_out, hrx_hal_buffer_t* out_y) {
-    std::string sym = "fused_moe_down_combine_addsh_" + iq_suffix(dn_type) + "_dp4a_hyb";
+                             hrx_hal_buffer_t* sh_out, hrx_hal_buffer_t* out_y,
+                             bool t4 = false) {
+    std::string sym = "fused_moe_down_combine_addsh_" + iq_suffix(dn_type) +
+                      (t4 ? "_dp4a_t4_hyb" : "_dp4a_hyb");
     auto* k = get_kernel("moe_experts_kquant.loom", "", sym);
     if (dn_type == GGML_IQ4_XS) {
       push(list, k, {wd_gtt, wd_v, b_iq4xs_pair, slot_map, topk_ids, topk_w, q8_inter, sh_out, out_y});
@@ -1970,6 +2001,16 @@ struct Engine {
     b_v_raw = alloc_buf(512 * 4, false);
     b_q_rot = alloc_buf(4096 * 4, false);
     b_qsa_y = alloc_buf(4096 * 4, false);
+    if (const char* es = std::getenv("STRATA_HRX_QSA_Q4ROT_SPLIT")) {
+      int sp = std::atoi(es);
+      if (sp > 0) qsa_q4rot_split = sp;
+    } else if (kv_type == strata::dt::KV_Q4ROT && hrx_hal_runtime_is_gfx12(rt) != 0) {
+      qsa_q4rot_split = (max_seq >= 16384) ? 16 : 8;
+    }
+    if (kv_type == strata::dt::KV_Q4ROT && qsa_q4rot_split > 0) {
+      const size_t part_bytes = (size_t)16 * (size_t)qsa_q4rot_split * (size_t)(256 + 2) * sizeof(float);
+      b_qsa_part = alloc_buf(part_bytes, false);
+    }
 
     // Precompute exact float64 NEOX partial RoPE cos/sin table [max_seq][32][2], freq_base = 1e7, n_rot = 64
     std::vector<float> cs((size_t)max_seq * 32 * 2);
@@ -2202,6 +2243,66 @@ struct Engine {
     // Note: blk.40 MTP KV is already allocated (VRAM or GTT) in Pass 1.5, so no double-reserve needed.
     uint64_t mtp_kv_reserve = 0ULL;
     uint64_t max_stg_gu = 0, max_stg_dn = 0;
+    // Auto-select optimal full-VRAM MoE layer count V* when GTT-HYB is enabled and STRATA_HRX_VRAM_MOE_CAP is unset.
+    int auto_vram_moe_cap = -1;
+    {
+      const char* ec_env = std::getenv("STRATA_HRX_VRAM_MOE_CAP");
+      const char* eh_env = std::getenv("STRATA_HRX_GTT_HYB_SLOTS");
+      const bool hyb_auto_on = (!eh_env || std::string(eh_env) != "0");
+      if ((!ec_env || !*ec_env) && hyb_auto_on && offload_policy != "none" && vram_budget_bytes > 0) {
+        std::vector<uint64_t> lb;
+        std::vector<bool> kq_ok;
+        for (int l = 0; l < std::min(max_l, 40); ++l) {
+          std::string pfx = "blk." + std::to_string(l) + ".";
+          auto ig = wmeta.find(pfx + "ffn_gate_exps.weight");
+          auto iu = wmeta.find(pfx + "ffn_up_exps.weight");
+          auto id = wmeta.find(pfx + "ffn_down_exps.weight");
+          if (ig == wmeta.end() || iu == wmeta.end() || id == wmeta.end()) continue;
+          lb.push_back(ig->second.nbytes + iu->second.nbytes + id->second.nbytes);
+          kq_ok.push_back(is_kquant_moe(ig->second.type) && is_kquant_moe(id->second.type));
+        }
+        const int n_tot = (int)lb.size();
+        const uint64_t b_moe = (vram_budget_bytes > (uint64_t)total_vram_bytes + mtp_kv_reserve)
+                                   ? (vram_budget_bytes - (uint64_t)total_vram_bytes - mtp_kv_reserve)
+                                   : 0ULL;
+        std::vector<uint64_t> pref((size_t)n_tot + 1, 0ULL);
+        for (int i = 0; i < n_tot; ++i) pref[(size_t)i + 1] = pref[(size_t)i] + lb[(size_t)i];
+        if (n_tot > 0 && pref[(size_t)n_tot] > b_moe) {
+          int v_max = 0;
+          while (v_max < n_tot && pref[(size_t)v_max + 1] <= b_moe) v_max++;
+          bool all_tail_kq = true;
+          for (int i = v_max; i < n_tot; ++i) if (!kq_ok[(size_t)i]) all_tail_kq = false;
+          if (all_tail_kq && v_max > 0) {
+            int best_v = v_max;
+            double best_cost = 1e30;
+            int best_s = 0;
+            double best_h = 0.0;
+            const double alpha = 0.08;
+            const double c_hyb = 0.015;
+            for (int v = std::max(0, v_max - 8); v <= v_max; ++v) {
+              const int n_gtt = n_tot - v;
+              const uint64_t tail_bytes = pref[(size_t)n_tot] - pref[(size_t)v];
+              const double avg_eb = (double)tail_bytes / ((double)n_gtt * 256.0);
+              const double rem = (double)(b_moe - pref[(size_t)v]) * 0.9;
+              int s = (avg_eb > 0.0) ? (int)std::min(255.0, std::floor(rem / ((double)n_gtt * avg_eb))) : 0;
+              double h = (s > 0) ? std::pow((double)s / 256.0, 0.28) : 0.0;
+              double cost = (double)n_gtt * ((1.0 - h) + alpha * h + (s > 0 ? c_hyb : 0.0)) + (double)v * alpha;
+              if (cost < best_cost) {
+                best_cost = cost;
+                best_v = v;
+                best_s = s;
+                best_h = h;
+              }
+            }
+            if (best_v < v_max && best_s >= 16) {
+              auto_vram_moe_cap = best_v;
+              std::printf("[GTT-HYB] auto-cap V*=%d/%d (max_fit=%d) -> %d hyb layers, ~%d slots/layer (est hit=%.1f%%)\n",
+                          best_v, n_tot, v_max, n_tot - best_v, best_s, best_h * 100.0);
+            }
+          }
+        }
+      }
+    }
     for (int l = 0; l < max_l; ++l) {
       std::string pfx = "blk." + std::to_string(l) + ".";
       auto ig = wmeta.find(pfx + "ffn_gate_exps.weight");
@@ -2212,7 +2313,7 @@ struct Engine {
       const auto& tu = iu->second;
       const auto& td = id->second;
       uint64_t layer_bytes = tg.nbytes + tu.nbytes + td.nbytes;
-      int vram_moe_cap = -1;
+      int vram_moe_cap = auto_vram_moe_cap;
       if (const char* ec = std::getenv("STRATA_HRX_VRAM_MOE_CAP")) {
         if (*ec) vram_moe_cap = std::max(0, std::atoi(ec));
       }
@@ -2386,7 +2487,7 @@ struct Engine {
         if (hyb_spec == "auto") {
           if (vram_budget_bytes > (uint64_t)total_vram_bytes && avg_eb > 0) {
             uint64_t avail = vram_budget_bytes - (uint64_t)total_vram_bytes;
-            uint64_t cap_b = std::min<uint64_t>(avail * 9ULL / 10ULL, 2ULL * 1024ULL * 1024ULL * 1024ULL);
+            uint64_t cap_b = avail * 9ULL / 10ULL;
             total_slots = (int)std::min<uint64_t>(cap_b / avg_eb, (uint64_t)hyb_layers.size() * 255ULL);
           }
         } else {
@@ -2437,14 +2538,31 @@ struct Engine {
             b_hyb_up_v[l] = buv;
             b_hyb_down_v[l] = bdv;
             b_hyb_slot_map[l] = upload_new(smap, sizeof(smap));
+            std::memcpy(hyb_slot_map_h[l], smap, sizeof(smap));
+            int32_t hzero[256] = {};
+            b_hyb_hit_cnt[l] = upload_new(hzero, sizeof(hzero));
             hyb_cap[l] = slots;
             hyb_bytes += (uint64_t)slots * (egu * 2ULL + edn);
             n_hyb++;
           }
           if (n_hyb > 0) {
             use_gtt_hyb = true;
-            std::printf("[GTT-HYB] enabled layers=%d total_slots=%d fill=%d%% (%.1f MiB VRAM)\n",
-                        n_hyb, total_slots, fill_pct, hyb_bytes / (1024.0 * 1024.0));
+            hyb_promote_steps.clear();
+            const char* epa = std::getenv("STRATA_HRX_GTT_HYB_PROMOTE_AT");
+            std::string ps = (epa && *epa) ? std::string(epa) : std::string("16,48");
+            if (ps != "0" && ps != "off") {
+              size_t pos = 0;
+              while (pos < ps.size()) {
+                size_t comma = ps.find(',', pos);
+                std::string tok = ps.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                int v = std::atoi(tok.c_str());
+                if (v > 0) hyb_promote_steps.push_back(v);
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+              }
+            }
+            std::printf("[GTT-HYB] enabled layers=%d total_slots=%d fill=%d%% (%.1f MiB VRAM, promote_at=%s)\n",
+                        n_hyb, total_slots, fill_pct, hyb_bytes / (1024.0 * 1024.0), ps.c_str());
           }
         }
       }
@@ -2559,9 +2677,20 @@ struct Engine {
                                 b_cos_sin, b_pos, b_q_rot, b_qsa_kcache[l], b_qsa_vcache[l]});
         auto is_q_t = [](uint32_t t) { return t != GGML_F32 && t != GGML_F16 && t != GGML_BF16; };
         if (use_fuse_v2 && is_q_t(wmeta.at(pfx + "attn_output.weight").type)) {
-          auto* k_qsa_attn_q8 = get_kernel(qsa_kv_mod("qwen4_layer_ops_fast.loom"), "", std::string("qsa_decode_attn_gate_q8_1") + qsa_kv_suf_f32());
-          push(list, k_qsa_attn_q8, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y, b_q8_4096});
-          emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, true);
+          if (kv_type == strata::dt::KV_Q4ROT && qsa_q4rot_split > 0 && b_qsa_part && hrx_hal_runtime_is_gfx12(rt) != 0) {
+            std::ostringstream scfg;
+            scfg << "config.def @qfs.qsa_max_seq = " << max_seq << " : index\n"
+                 << "config.def @qfs.kv_split = " << qsa_q4rot_split << " : index\n";
+            auto* k_qsa_sp = get_kernel("qwen4_kv_q4rot.loom", scfg.str(), "qsa_attn_q4rot_split");
+            auto* k_qsa_cb = get_kernel("qwen4_kv_q4rot.loom", scfg.str(), "qsa_split_combine_gate_q8_1_q4rot");
+            push(list, k_qsa_sp, {b_q_rot, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_part});
+            push(list, k_qsa_cb, {b_qsa_part, b_q_full, b_q8_4096});
+            emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, true);
+          } else {
+            auto* k_qsa_attn_q8 = get_kernel(qsa_kv_mod("qwen4_layer_ops_fast.loom"), "", std::string("qsa_decode_attn_gate_q8_1") + qsa_kv_suf_f32());
+            push(list, k_qsa_attn_q8, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y, b_q8_4096});
+            emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, true);
+          }
         } else {
           auto* k_qsa_attn = get_kernel(qsa_kv_mod("qwen4_layer_ops.loom"), "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32());
           push(list, k_qsa_attn, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y});
@@ -2570,20 +2699,40 @@ struct Engine {
       } else {
         emit_dense_gemv(list, pfx + "attn_qkv_gate.weight", b_mixed, b_qkv_gate, b_q8_mixed, true);
         emit_dense_gemv(list, pfx + "ssm_beta_alpha.weight", b_mixed, b_ba, b_q8_mixed, true);
-        auto* k_gdn_cl2 = get_kernel("qwen4_layer_ops_fast.loom", "", "fused_gdn_conv_l2norm_f32");
-        push(list, k_gdn_cl2, {b_qkv_gate, weights.at(pfx + "ssm_conv1d.weight"), b_gdn_conv_st[l], b_qkv_conv});
-        auto* k_gdn_d = get_kernel("qwen4_layer_ops_fast.loom", "", use_fuse_v2 ? "gdn_delta_tile8_reg_f32" : "gdn_delta_tile4_f32");
-        push(list, k_gdn_d, {b_gdn_state[l], b_qkv_conv, b_ba,
-                             weights.at(pfx + "ssm_dt.bias"), weights.at(pfx + "ssm_a"), b_gdn_y});
         auto is_q_t = [](uint32_t t) { return t != GGML_F32 && t != GGML_F16 && t != GGML_BF16; };
-        if (use_fuse_v2 && is_q_t(wmeta.at(pfx + "ssm_out.weight").type)) {
-          auto* k_gdn_on_q8 = get_kernel("qwen4_layer_ops_fast.loom", "", "gdn_out_norm_gate_q8_1_f32");
-          push(list, k_gdn_on_q8, {b_qkv_gate, weights.at(pfx + "ssm_norm.weight"), b_gdn_y, b_q8_4096});
+        const bool gdn_q8_ok = use_fuse_v2 && hrx_hal_runtime_is_gfx12(rt) != 0 &&
+                               is_q_t(wmeta.at(pfx + "ssm_out.weight").type);
+        const char* gdn_f_env = std::getenv("STRATA_HRX_GDN_FUSED");
+        const int gdn_f_mode = !gdn_q8_ok ? 0 : ((gdn_f_env && *gdn_f_env) ? std::atoi(gdn_f_env) : 2);
+        if (gdn_f_mode == 2) {
+          auto* k_gdn_3 = get_kernel("qwen4_gdn_fused_gfx12.loom", "", "fused_gdn_conv_delta_norm_gate_q8_1_f32");
+          push(list, k_gdn_3, {b_gdn_state[l], b_qkv_gate, weights.at(pfx + "ssm_conv1d.weight"),
+                               b_gdn_conv_st[l], b_ba, weights.at(pfx + "ssm_dt.bias"),
+                               weights.at(pfx + "ssm_a"), weights.at(pfx + "ssm_norm.weight"), b_q8_4096});
+          emit_dense_gemv(list, pfx + "ssm_out.weight", b_gdn_y, b_block_out, b_q8_4096, true);
+        } else if (gdn_f_mode == 1) {
+          auto* k_gdn_cl2 = get_kernel("qwen4_layer_ops_fast.loom", "", "fused_gdn_conv_l2norm_f32");
+          push(list, k_gdn_cl2, {b_qkv_gate, weights.at(pfx + "ssm_conv1d.weight"), b_gdn_conv_st[l], b_qkv_conv});
+          auto* k_gdn_2 = get_kernel("qwen4_gdn_fused_gfx12.loom", "", "fused_gdn_delta_out_norm_gate_q8_1_f32");
+          push(list, k_gdn_2, {b_gdn_state[l], b_qkv_conv, b_qkv_gate, b_ba,
+                               weights.at(pfx + "ssm_dt.bias"), weights.at(pfx + "ssm_a"),
+                               weights.at(pfx + "ssm_norm.weight"), b_q8_4096});
           emit_dense_gemv(list, pfx + "ssm_out.weight", b_gdn_y, b_block_out, b_q8_4096, true);
         } else {
-          auto* k_gdn_on = get_kernel("qwen4_layer_ops_fast.loom", "", "gdn_out_norm_gate_f32");
-          push(list, k_gdn_on, {b_qkv_gate, weights.at(pfx + "ssm_norm.weight"), b_gdn_y});
-          emit_dense_gemv(list, pfx + "ssm_out.weight", b_gdn_y, b_block_out, b_q8_4096, false);
+          auto* k_gdn_cl2 = get_kernel("qwen4_layer_ops_fast.loom", "", "fused_gdn_conv_l2norm_f32");
+          push(list, k_gdn_cl2, {b_qkv_gate, weights.at(pfx + "ssm_conv1d.weight"), b_gdn_conv_st[l], b_qkv_conv});
+          auto* k_gdn_d = get_kernel("qwen4_layer_ops_fast.loom", "", use_fuse_v2 ? "gdn_delta_tile8_reg_f32" : "gdn_delta_tile4_f32");
+          push(list, k_gdn_d, {b_gdn_state[l], b_qkv_conv, b_ba,
+                               weights.at(pfx + "ssm_dt.bias"), weights.at(pfx + "ssm_a"), b_gdn_y});
+          if (use_fuse_v2 && is_q_t(wmeta.at(pfx + "ssm_out.weight").type)) {
+            auto* k_gdn_on_q8 = get_kernel("qwen4_layer_ops_fast.loom", "", "gdn_out_norm_gate_q8_1_f32");
+            push(list, k_gdn_on_q8, {b_qkv_gate, weights.at(pfx + "ssm_norm.weight"), b_gdn_y, b_q8_4096});
+            emit_dense_gemv(list, pfx + "ssm_out.weight", b_gdn_y, b_block_out, b_q8_4096, true);
+          } else {
+            auto* k_gdn_on = get_kernel("qwen4_layer_ops_fast.loom", "", "gdn_out_norm_gate_f32");
+            push(list, k_gdn_on, {b_qkv_gate, weights.at(pfx + "ssm_norm.weight"), b_gdn_y});
+            emit_dense_gemv(list, pfx + "ssm_out.weight", b_gdn_y, b_block_out, b_q8_4096, false);
+          }
         }
       }
 
@@ -2697,7 +2846,7 @@ struct Engine {
       const bool use_hyb_dn = !stg && (moe_loc[l] == MOE_GTT) && b_hyb_slot_map[l] && is_kquant_moe(dn_type);
       if (use_hyb_gu) {
         push_moe_gu_hyb(ml, gu_type, wg, wu, b_hyb_gate_v[l], b_hyb_up_v[l],
-                        b_hyb_slot_map[l], kids, b_q8_mixed, b_moe_inter);
+                        b_hyb_slot_map[l], kids, b_q8_mixed, b_moe_inter, b_hyb_hit_cnt[l]);
       } else if (use_moe_gu_q8) {
         std::string sym = "fused_moe_gu_swiglu_" + iq_suffix(gu_type) + "_dp4a_q8_1";
         push(ml, get_kernel("moe_experts_q8_gfx12.loom", "", sym),
@@ -2882,13 +3031,18 @@ struct Engine {
         }
       }
       if (use_dp4a_all) {
-        auto* k_hc_wr_norm = get_kernel("qwen4_layer_ops_fast.loom", "", "fused_hc_write_rmsnorm_f32");
+        auto* k_hc_wr_norm = get_kernel("qwen4_layer_ops_fast.loom", "",
+            use_fuse_v2 ? "fused_hc_write_rmsnorm_q8_1_f32" : "fused_hc_write_rmsnorm_f32");
         auto* k_hc_down_only = get_kernel("qwen4_layer_ops.loom", "", "hc_down_silu_only_f32");
         auto* k_hc_mix_q8 = get_kernel("qwen4_layer_ops_fast.loom", "", "fused_hc_mix_q8_1_f32");
-        push(cur, k_hc_wr_norm, {b_R, b_block_out, b_hc_inj, weights.at("output_hc_norm.weight"), b_xn});
-        emit_dense_gemv(cur, "output_hc_down.weight", b_xn, b_hc_v);
+        if (use_fuse_v2) {
+          push(cur, k_hc_wr_norm, {b_R, b_block_out, b_hc_inj, weights.at("output_hc_norm.weight"), b_xn, b_q8_xn});
+        } else {
+          push(cur, k_hc_wr_norm, {b_R, b_block_out, b_hc_inj, weights.at("output_hc_norm.weight"), b_xn});
+        }
+        emit_dense_gemv(cur, "output_hc_down.weight", b_xn, b_hc_v, b_q8_xn, use_fuse_v2);
         push(cur, k_hc_down_only, {b_hc_v, b_hc_lo});
-        emit_dense_gemv(cur, "output_hc_up.weight", b_hc_lo, b_hc_up);
+        emit_dense_gemv(cur, "output_hc_up.weight", b_hc_lo, b_hc_up, b_q8_hclo, false);
         push(cur, k_hc_mix_q8, {b_xn, b_hc_up, b_mixed, b_q8_mixed});
         emit_dense_gemv(cur, "output.weight", b_mixed, b_logits, b_q8_mixed, true);
       } else {
@@ -2920,12 +3074,17 @@ struct Engine {
     auto* k_hc_down_only = get_kernel("qwen4_layer_ops.loom", "", "hc_down_silu_only_f32");
     auto* k_hc_mix = get_kernel("qwen4_layer_ops.loom", "", "hc_mix_f32");
     if (use_dp4a_all) {
-      auto* k_hc_wr_norm = get_kernel("qwen4_layer_ops_fast.loom", "", "fused_hc_write_rmsnorm_f32");
+      auto* k_hc_wr_norm = get_kernel("qwen4_layer_ops_fast.loom", "",
+          use_fuse_v2 ? "fused_hc_write_rmsnorm_q8_1_f32" : "fused_hc_write_rmsnorm_f32");
       auto* k_hc_mix_q8 = get_kernel("qwen4_layer_ops_fast.loom", "", "fused_hc_mix_q8_1_f32");
-      push(step_items, k_hc_wr_norm, {b_R, b_block_out, b_hc_inj, weights.at("output_hc_norm.weight"), b_xn});
-      emit_dense_gemv(step_items, "output_hc_down.weight", b_xn, b_hc_v);
+      if (use_fuse_v2) {
+        push(step_items, k_hc_wr_norm, {b_R, b_block_out, b_hc_inj, weights.at("output_hc_norm.weight"), b_xn, b_q8_xn});
+      } else {
+        push(step_items, k_hc_wr_norm, {b_R, b_block_out, b_hc_inj, weights.at("output_hc_norm.weight"), b_xn});
+      }
+      emit_dense_gemv(step_items, "output_hc_down.weight", b_xn, b_hc_v, b_q8_xn, use_fuse_v2);
       push(step_items, k_hc_down_only, {b_hc_v, b_hc_lo});
-      emit_dense_gemv(step_items, "output_hc_up.weight", b_hc_lo, b_hc_up);
+      emit_dense_gemv(step_items, "output_hc_up.weight", b_hc_lo, b_hc_up, b_q8_hclo, false);
       push(step_items, k_hc_mix_q8, {b_xn, b_hc_up, b_mixed, b_q8_mixed});
       emit_dense_gemv(step_items, "output.weight", b_mixed, b_logits, b_q8_mixed, true);
     } else {
@@ -2949,7 +3108,7 @@ struct Engine {
           b == b_mixed || b == b_q8_mixed || b == b_q8_4096 || b == b_q8_xn || b == b_q8_hclo || b == b_q8_sh || b == b_block_out ||
           b == b_ple_key || b == b_ple_val || b == b_ple_gated || b == b_ple_norm || b == b_ple_hist ||
           b == b_qkv_gate || b == b_qkv_conv || b == b_ba || b == b_gdn_y ||
-          b == b_q_full || b == b_k_raw || b == b_v_raw || b == b_q_rot || b == b_qsa_y ||
+          b == b_q_full || b == b_k_raw || b == b_v_raw || b == b_q_rot || b == b_qsa_y || b == b_qsa_part ||
           b == b_router_logits || b == b_router_cta_ctr || b == b_topk_ids || b == b_topk_w || b == b_shexp_gate ||
           b == b_moe_inter || b == b_moe_out || b == b_sh_inter ||
           b == b_logits || b == b_arg_val || b == b_arg_idx || b == b_out_id) return true;
@@ -2971,6 +3130,8 @@ struct Engine {
       if (sym == "gdn_conv_silu_f32" || sym == "fused_gdn_conv_l2norm_f32") return {it.bufs[2], it.bufs[3]};
       if (sym == "gdn_qk_l2norm_f32") return {it.bufs[0]};
       if (sym == "gdn_step_out_norm_f32") return {it.bufs[0], it.bufs[7]};
+      if (sym == "fused_gdn_delta_out_norm_gate_q8_1_f32") return {it.bufs[0], it.bufs[7]};
+      if (sym == "fused_gdn_conv_delta_norm_gate_q8_1_f32") return {it.bufs[0], it.bufs[3], it.bufs[8]};
       if (sym == "gdn_delta_tile4_f32" || sym == "gdn_delta_tile8_reg_f32") return {it.bufs[0], it.bufs[5]};
       if (sym == "gdn_out_norm_gate_f32") return {it.bufs[2]};
       if (sym == "gdn_out_norm_gate_q8_1_f32") return {it.bufs[2], it.bufs[3]};
@@ -3047,6 +3208,15 @@ struct Engine {
 
   void init_mtp_buffers() {
     b_n_acc = alloc_buf(4, true);
+    b_const_3 = alloc_buf(4, false);
+    {
+      char err[512] = {};
+      int32_t three = 3;
+      if (hrx_hal_buffer_upload(rt, b_const_3, &three, sizeof(three), err, sizeof(err)) != 0) {
+        std::fprintf(stderr, "FATAL upload b_const_3: %s\n", err);
+        std::exit(1);
+      }
+    }
     b_pred4 = alloc_buf(16, false);
     b_draft_id = alloc_buf(4, false);
     b_emb_1 = alloc_buf(2048 * 4, false);
@@ -3171,7 +3341,7 @@ struct Engine {
     auto is_ro = [&](hrx_hal_buffer_t* b) -> bool {
       if (b == b_iq3s_grid || b == b_iq2s_grid || b == b_iq2xs_grid || b == b_iq2xxs_grid ||
           b == b_iq3xxs_grid || b == b_iq1s_grid || b == b_iq4nl_lut || b == b_iq4xs_pair ||
-          b == b_cos_sin || b == b_pos || b == b_n_acc || b == b_ple_emb || b == b_ple_emb_t4 || b == b_emb_1) return true;
+          b == b_cos_sin || b == b_pos || b == b_n_acc || b == b_const_3 || b == b_ple_emb || b == b_ple_emb_t4 || b == b_emb_1) return true;
       for (const auto& kv : weights) if (kv.second == b) return true;
       for (int l = 0; l < 40; ++l) {
         if (b == b_hyb_gate_v[l] || b == b_hyb_up_v[l] || b == b_hyb_down_v[l] || b == b_hyb_slot_map[l]) return true;
@@ -3196,8 +3366,14 @@ struct Engine {
       if (sym == "fused_router_gemv_topk8_shexp_mwg_f32") return {it.bufs[3], it.bufs[4], it.bufs[5], it.bufs[6], it.bufs[7]};
       if (sym.find("router_topk8_shexp") != std::string::npos || sym == "fused_router_gemv_topk8_shexp_f32") return {it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym.find("argmax_stage1") != std::string::npos) return {it.bufs[1], it.bufs[2]};
+      if (sym == "gemv_q6_k_dp4a_argmax_s1_t4" || sym == "gemv_q5_k_dp4a_argmax_s1_t4") return {it.bufs[2], it.bufs[3]};
       if (sym == "hc_write_f32") return {it.bufs[0]};
       if (sym == "mtp_eh_norm_per_hc_f32" || sym == "mtp_eh_norm_pooled_f32") return {it.bufs[4], it.bufs[5]};
+      if (sym == "moe_hyb_count_topk") return {it.bufs[1]};
+      if (sym == "fused_moe_gu_swiglu_iq4_xs_dp4a_hyb_cnt" ||
+          sym == "fused_moe_gu_swiglu_iq4_xs_dp4a_t4_hyb_cnt") return {it.bufs[6], it.bufs.back()};
+      if (sym == "fused_moe_gu_swiglu_q4_k_dp4a_hyb_cnt" || sym == "fused_moe_gu_swiglu_q5_k_dp4a_hyb_cnt" ||
+          sym == "fused_moe_gu_swiglu_q4_k_dp4a_t4_hyb_cnt" || sym == "fused_moe_gu_swiglu_q5_k_dp4a_t4_hyb_cnt") return {it.bufs[5], it.bufs.back()};
       if (!it.bufs.empty()) return {it.bufs.back()};
       return {};
     };
@@ -3384,13 +3560,22 @@ struct Engine {
       push(verify_items, k_router_t4, {b_router_logits_t4, weights.at(pfx + "ffn_gate_inp_shexp.weight"), b_mixed_t4, b_topk_ids_t4, b_topk_w_t4, b_shexp_gate_t4});
       uint32_t gu_type = wmeta.at(pfx + "ffn_gate_exps.weight").type;
       uint32_t dn_type = wmeta.at(pfx + "ffn_down_exps.weight").type;
+      const bool use_hyb_gu_t4 =
+          (moe_loc[l] == MOE_GTT) && b_hyb_slot_map[l] && b_hyb_hit_cnt[l] && is_kquant_moe(gu_type);
+      const bool use_hyb_dn_t4 =
+          (moe_loc[l] == MOE_GTT) && b_hyb_slot_map[l] && is_kquant_moe(dn_type);
       const bool allow_moe_gu_q8_t4 =
           (!std::getenv("STRATA_HRX_MOE_GU_Q8") || std::string(std::getenv("STRATA_HRX_MOE_GU_Q8")) != "0") &&
           (!std::getenv("STRATA_HRX_MOE_GU_Q8_T4") || std::string(std::getenv("STRATA_HRX_MOE_GU_Q8_T4")) != "0");
       const bool use_moe_gu_q8_t4 =
-          allow_moe_gu_q8_t4 &&
+          !use_hyb_gu_t4 && allow_moe_gu_q8_t4 &&
           (gu_type == GGML_IQ2_XS || gu_type == GGML_IQ2_S || gu_type == GGML_Q4_K);
-      if (use_moe_gu_q8_t4) {
+      if (use_hyb_gu_t4) {
+        push_moe_gu_hyb(verify_items, gu_type,
+                        weights.at(pfx + "ffn_gate_exps.weight"), weights.at(pfx + "ffn_up_exps.weight"),
+                        b_hyb_gate_v[l], b_hyb_up_v[l], b_hyb_slot_map[l],
+                        b_topk_ids_t4, b_q8_mixed_t4, b_moe_inter_t4, b_hyb_hit_cnt[l], /*t4=*/true);
+      } else if (use_moe_gu_q8_t4) {
         std::string sym = "fused_moe_gu_swiglu_" + iq_suffix(gu_type) + "_dp4a_q8_1_t4";
         auto* k = get_kernel("moe_experts_t4.loom", "", sym);
         if (gu_type == GGML_Q4_K) {
@@ -3425,29 +3610,68 @@ struct Engine {
       if (!use_moe_gu_q8_t4) {
         push(verify_items, k_q4k_t4, {b_moe_inter_t4, b_q8_4096_t4});
       }
-      push_moe_dn_addsh(verify_items, dn_type, true,
-                        weights.at(pfx + "ffn_down_exps.weight"),
-                        b_topk_ids_t4, b_topk_w_t4, b_q8_4096_t4, b_sh_out_t4, b_block_out_t4);
+      if (use_hyb_dn_t4) {
+        push_moe_dn_addsh_hyb(verify_items, dn_type,
+                              weights.at(pfx + "ffn_down_exps.weight"), b_hyb_down_v[l],
+                              b_hyb_slot_map[l], b_topk_ids_t4, b_topk_w_t4,
+                              b_q8_4096_t4, b_sh_out_t4, b_block_out_t4, /*t4=*/true);
+      } else {
+        push_moe_dn_addsh(verify_items, dn_type, true,
+                          weights.at(pfx + "ffn_down_exps.weight"),
+                          b_topk_ids_t4, b_topk_w_t4, b_q8_4096_t4, b_sh_out_t4, b_block_out_t4);
+      }
     }
     // Output HC + LM Head T=4 (output.weight 417 MB read ONCE for all 4 tokens)
+    const char* eof = std::getenv("STRATA_HRX_OUTPUT_FUSE");
+    const bool allow_output_fuse = (!eof || std::string(eof) != "0") && (hrx_hal_runtime_is_gfx12(rt) != 0);
+    const bool out_hc_up_q6k = k_hc_up_mix_q6k_t4 && wmeta.at("output_hc_up.weight").type == GGML_Q6_K &&
+                               wmeta.at("output_hc_up.weight").dims[0] == 256;
+    const bool out_hc_up_q8 = !out_hc_up_q6k && k_hc_up_mix_q8_t4 && wmeta.at("output_hc_up.weight").type == GGML_Q8_0 &&
+                              wmeta.at("output_hc_up.weight").dims[0] == 256;
+    const bool out_hc_up_f32_in = out_hc_up_q6k || out_hc_up_q8 ||
+                                  wmeta.at("output_hc_up.weight").type == GGML_BF16 ||
+                                  wmeta.at("output_hc_up.weight").type == GGML_F32 ||
+                                  wmeta.at("output_hc_up.weight").type == GGML_F16;
     push(verify_items, k_wr_norm_t4, {b_R_t4, b_block_out_t4, b_hc_inj_t4, weights.at("output_hc_norm.weight"), b_xn_t4, b_q8_xn_t4});
-    emit_dense_t4(verify_items, "output_hc_down.weight", b_xn_t4, b_hc_v_t4, b_q8_xn_t4, true);
-    push(verify_items, get_kernel("qwen4_layer_ops_t4.loom", "", "hc_down_silu_only_t4"), {b_hc_v_t4, b_hc_lo_t4});
-    if (k_hc_up_mix_q6k_t4 && wmeta.at("output_hc_up.weight").type == GGML_Q6_K &&
-        wmeta.at("output_hc_up.weight").dims[0] == 256) {
+    const auto& out_hcd_ti = wmeta.at("output_hc_down.weight");
+    if (allow_output_fuse && out_hc_up_f32_in && out_hcd_ti.type == GGML_Q8_0 &&
+        out_hcd_ti.dims[0] == 8192 && out_hcd_ti.dims[1] == 256) {
+      auto* k_out_hc_dn_t4 = get_kernel("qwen4_output_fused.loom",
+                                        "config.def @of.bpr = 256 : index\n",
+                                        "fused_hc_down_silu_only_q8_dp4a_t4");
+      push(verify_items, k_out_hc_dn_t4,
+           {weights.at("output_hc_down.weight"), b_q8_xn_t4, b_hc_lo_t4});
+    } else {
+      emit_dense_t4(verify_items, "output_hc_down.weight", b_xn_t4, b_hc_v_t4, b_q8_xn_t4, true);
+      push(verify_items, get_kernel("qwen4_layer_ops_t4.loom", "", "hc_down_silu_only_t4"), {b_hc_v_t4, b_hc_lo_t4});
+    }
+    if (out_hc_up_q6k) {
       push(verify_items, k_hc_up_mix_q6k_t4,
            {weights.at("output_hc_up.weight"), b_hc_lo_t4, b_xn_t4, b_mixed_t4, b_q8_mixed_t4});
-    } else if (k_hc_up_mix_q8_t4 && wmeta.at("output_hc_up.weight").type == GGML_Q8_0 &&
-               wmeta.at("output_hc_up.weight").dims[0] == 256) {
+    } else if (out_hc_up_q8) {
       push(verify_items, k_hc_up_mix_q8_t4,
            {weights.at("output_hc_up.weight"), b_hc_lo_t4, b_xn_t4, b_mixed_t4, b_q8_mixed_t4});
     } else {
-      push(verify_items, k_qlo_t4, {b_hc_lo_t4, b_q8_hclo_t4});
+      if (!out_hc_up_f32_in) {
+        push(verify_items, k_qlo_t4, {b_hc_lo_t4, b_q8_hclo_t4});
+      }
       emit_dense_t4(verify_items, "output_hc_up.weight", b_hc_lo_t4, b_hc_up_t4, b_q8_hclo_t4, true);
       push(verify_items, k_mix_q8_t4, {b_xn_t4, b_hc_up_t4, b_mixed_t4, b_q8_mixed_t4});
     }
-    emit_dense_t4(verify_items, "output.weight", b_mixed_t4, b_logits_t4, b_q8_mixed_t4, true);
-    push(verify_items, get_kernel("qwen4_layer_ops_t4.loom", "", "argmax_stage1_t4"), {b_logits_t4, b_arg_val_t4, b_arg_idx_t4});
+    const auto& out_ti = wmeta.at("output.weight");
+    if (allow_output_fuse && (out_ti.type == GGML_Q6_K || out_ti.type == GGML_Q5_K) &&
+        (out_ti.dims[0] % 256) == 0) {
+      std::ostringstream ocfg;
+      ocfg << "config.def @of.rows = " << out_ti.dims[1] << " : index\n"
+           << "config.def @of.bpr = " << (out_ti.dims[0] / 256) << " : index\n";
+      const char* asym = (out_ti.type == GGML_Q6_K) ? "gemv_q6_k_dp4a_argmax_s1_t4"
+                                                    : "gemv_q5_k_dp4a_argmax_s1_t4";
+      push(verify_items, get_kernel("qwen4_output_fused.loom", ocfg.str(), asym),
+           {weights.at("output.weight"), b_q8_mixed_t4, b_arg_val_t4, b_arg_idx_t4});
+    } else {
+      emit_dense_t4(verify_items, "output.weight", b_mixed_t4, b_logits_t4, b_q8_mixed_t4, true);
+      push(verify_items, get_kernel("qwen4_layer_ops_t4.loom", "", "argmax_stage1_t4"), {b_logits_t4, b_arg_val_t4, b_arg_idx_t4});
+    }
     push(verify_items, get_kernel("qwen4_layer_ops_t4.loom", "", "argmax_stage2_t4"), {b_arg_val_t4, b_arg_idx_t4, b_pred4});
     double rv = 0, rc = 0, rd = 0, rcr = 0, rcrs = 0;
     verify_t4_cmd = compile_graph_minbar(verify_items, verify_descs, "VERIFY-T4", rv);
@@ -3465,6 +3689,7 @@ struct Engine {
                                   weights.at("blk." + std::to_string(l) + ".ssm_a"), b_n_acc});
       }
     }
+    commit_full_items = commit_items;
     push(commit_items, k_copy_rs, {b_R_t4, b_n_acc, b_R_mtp_h});
     commit_t4_cmd = compile_graph_minbar(commit_items, commit_descs, "COMMIT-T4", rc);
 
@@ -3508,6 +3733,16 @@ struct Engine {
     push(draft_items, get_kernel(qsa_kv_mod("qwen4_layer_ops.loom"), "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32()),
          {b_q_full, b_k_raw, b_v_raw, weights.at(p40 + "attn_q_norm.weight"), weights.at(p40 + "attn_k_norm.weight"),
           b_cos_sin, b_pos, b_q_rot, b_qsa_kcache_40, b_qsa_vcache_40});
+    {
+      const char* emff = std::getenv("STRATA_HRX_MTP_FULL_FUSE");
+      if (!emff || std::string(emff) != "0") {
+        push(commit_full_items, k_copy_rs, {b_R_t4, b_const_3, b_R_mtp_h});
+        for (const auto& it : draft_items) commit_full_items.push_back(it);
+        push(commit_full_items, k_copy_rs, {b_R_t4, b_n_acc, b_R_mtp_h});
+        double rcf = 0.0;
+        commit_t4_full_cmd = compile_graph_minbar(commit_full_items, commit_full_descs, "COMMIT-T4-FULL", rcf);
+      }
+    }
     push(draft_items, get_kernel(qsa_kv_mod("qwen4_layer_ops.loom"), "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32()),
          {b_q_rot, b_q_full, b_qsa_kcache_40, b_qsa_vcache_40, b_pos, b_qsa_y});
     emit_dense_gemv(draft_items, p40 + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, false);
@@ -4496,14 +4731,106 @@ struct Engine {
   void copy_r_slice_to_mtp_h(int32_t one_based_idx) {
     char err[512] = {};
     double gpu_us = 0.0;
-    if (hrx_hal_buffer_upload(rt, b_n_acc, &one_based_idx, sizeof(one_based_idx), err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL copy_r_slice_to_h upload b_n_acc: %s\n", err);
+    hrx_hal_host_write_t w = {b_n_acc, &one_based_idx, sizeof(one_based_idx)};
+    if (hrx_hal_cmdbuf_execute_io(rt, copy_r_slice_to_h_cmd, &w, 1,
+                                  nullptr, nullptr, 0, &gpu_us, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL copy_r_slice_to_h execute_io: %s\n", err);
       std::exit(1);
     }
-    if (hrx_hal_cmdbuf_execute(rt, copy_r_slice_to_h_cmd, &gpu_us, err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL copy_r_slice_to_h: %s\n", err);
-      std::exit(1);
+  }
+
+  void promote_hot_gtt_experts() {
+    char herr[512] = {};
+    int32_t cnt[256];
+    std::vector<hrx_hal_copy_slice_t> batch_copies;
+    std::vector<int> changed_layers;
+    for (int l = 0; l < 40; ++l) {
+      if (!b_hyb_slot_map[l] || !b_hyb_hit_cnt[l] || hyb_cap[l] <= 0) continue;
+      if (hrx_hal_buffer_download(rt, b_hyb_hit_cnt[l], cnt, sizeof(cnt), herr, sizeof(herr)) != 0) continue;
+      const int cap = hyb_cap[l];
+      std::array<int, 256> order{};
+      for (int i = 0; i < 256; ++i) order[(size_t)i] = i;
+      std::partial_sort(order.begin(), order.begin() + cap, order.end(),
+                        [&](int a, int b) {
+                          if (cnt[a] != cnt[b]) return cnt[a] > cnt[b];
+                          return a < b;
+                        });
+      uint8_t want[256] = {};
+      for (int i = 0; i < cap; ++i) {
+        if (cnt[order[(size_t)i]] > 0) want[order[(size_t)i]] = 1;
+      }
+      std::vector<int> free_slots;
+      std::vector<uint8_t> slot_used((size_t)cap, 0);
+      for (int e = 0; e < 256; ++e) {
+        int s = hyb_slot_map_h[l][e];
+        if (s >= 0 && s < cap) {
+          if (want[e]) {
+            slot_used[(size_t)s] = 1;
+          } else {
+            free_slots.push_back(s);
+            hyb_slot_map_h[l][e] = -1;
+          }
+        }
+      }
+      for (int s = 0; s < cap; ++s) {
+        if (!slot_used[(size_t)s] && std::find(free_slots.begin(), free_slots.end(), s) == free_slots.end()) {
+          free_slots.push_back(s);
+        }
+      }
+      std::string pfx = "blk." + std::to_string(l) + ".";
+      const auto& tg = wmeta.at(pfx + "ffn_gate_exps.weight");
+      const auto& td = wmeta.at(pfx + "ffn_down_exps.weight");
+      const size_t egu = (size_t)(tg.nbytes / 256ULL);
+      const size_t edn = (size_t)(td.nbytes / 256ULL);
+      hrx_hal_buffer_t* wg = weights.at(tg.name);
+      hrx_hal_buffer_t* wu = weights.at(pfx + "ffn_up_exps.weight");
+      hrx_hal_buffer_t* wd = weights.at(td.name);
+      bool changed = false;
+      for (int i = 0; i < cap; ++i) {
+        int e = order[(size_t)i];
+        if (!want[e] || hyb_slot_map_h[l][e] >= 0 || free_slots.empty()) continue;
+        int dst_s = free_slots.back();
+        free_slots.pop_back();
+        batch_copies.push_back({b_hyb_gate_v[l], (size_t)dst_s * egu, wg, (size_t)e * egu, egu});
+        batch_copies.push_back({b_hyb_up_v[l],   (size_t)dst_s * egu, wu, (size_t)e * egu, egu});
+        batch_copies.push_back({b_hyb_down_v[l], (size_t)dst_s * edn, wd, (size_t)e * edn, edn});
+        hyb_slot_map_h[l][e] = dst_s;
+        hyb_promoted_total++;
+        changed = true;
+      }
+      if (changed) changed_layers.push_back(l);
     }
+    if (!batch_copies.empty()) {
+      if (hrx_hal_buffer_copy_slices_batch(rt, batch_copies.data(), batch_copies.size(), herr, sizeof(herr)) != 0) {
+        std::fprintf(stderr, "FATAL [GTT-HYB] promote batch copy: %s\n", herr);
+        std::exit(1);
+      }
+    }
+    for (int l : changed_layers) {
+      if (hrx_hal_buffer_upload(rt, b_hyb_slot_map[l], hyb_slot_map_h[l], sizeof(hyb_slot_map_h[l]), herr, sizeof(herr)) != 0) {
+        std::fprintf(stderr, "FATAL [GTT-HYB] upload slot_map layer %d: %s\n", l, herr);
+        std::exit(1);
+      }
+    }
+  }
+
+  void report_gtt_hyb_stats() const {
+    if (!use_gtt_hyb) return;
+    char herr[512] = {};
+    uint64_t total_hits = 0, total_refs = 0;
+    int32_t cnt[256];
+    for (int l = 0; l < 40; ++l) {
+      if (!b_hyb_slot_map[l] || !b_hyb_hit_cnt[l]) continue;
+      if (hrx_hal_buffer_download(rt, b_hyb_hit_cnt[l], cnt, sizeof(cnt), herr, sizeof(herr)) != 0) continue;
+      for (int e = 0; e < 256; ++e) {
+        total_refs += (uint64_t)std::max(0, cnt[e]);
+        if (hyb_slot_map_h[l][e] >= 0) total_hits += (uint64_t)std::max(0, cnt[e]);
+      }
+    }
+    std::printf("[GTT-HYB] final_hot_hit=%.1f%% (%llu/%llu) | promoted=%llu\n",
+                total_refs ? (100.0 * total_hits / total_refs) : 0.0,
+                (unsigned long long)total_hits, (unsigned long long)total_refs,
+                (unsigned long long)hyb_promoted_total);
   }
 
   void init_draft_vocab_map(const std::vector<std::string>& vocab, FILE* log_fp) {
@@ -4613,12 +4940,97 @@ struct Engine {
     }
   }
 
+  const float* get_embed_row_cached(GgufFile& model, int32_t tok) {
+    for (const auto& s : emb_cache) {
+      if (s.tok == tok) return s.emb;
+    }
+    EmbCacheSlot& dst = emb_cache[emb_cache_next & (emb_cache.size() - 1)];
+    emb_cache_next++;
+    dst.tok = -1;
+    read_embed_row(model, tok, dst.emb);
+    dst.tok = tok;
+    return dst.emb;
+  }
+
+  void compute_ple_rows_t4(GgufFile& model, GgufFile& ngram, uint64_t ngram_data_off,
+                           const int32_t tokens[4], const int32_t prev_base[2], float ple_out[4 * 2048]) {
+    if (!ngram_mmap) {
+      int32_t tmp_prev[2] = {prev_base[0], prev_base[1]};
+      for (int t = 0; t < 4; ++t) {
+        compute_ple_row(model, ngram, ngram_data_off, tokens[t], tmp_prev, ple_out + (size_t)t * 2048);
+      }
+      return;
+    }
+    const uint64_t row_bytes = (ngram_type == GGML_IQ4_NL) ? 72ULL : 136ULL;
+    const uint8_t* ptrs[64];
+    int32_t tmp_prev[2] = {prev_base[0], prev_base[1]};
+    for (int t = 0; t < 4; ++t) {
+      int32_t hist3[3] = {tmp_prev[0], tmp_prev[1], tokens[t]};
+      int64_t sh[3];
+      for (int s = 0; s < 3; ++s) {
+        bool ok = true;
+        for (int q = 2 - s; q < 2; ++q) {
+          if (hist3[q] == model.ple_eos) { ok = false; break; }
+        }
+        sh[s] = ok ? (int64_t)hist3[2 - s] : (int64_t)model.ple_eos;
+      }
+      for (int g = 2; g <= 3; ++g) {
+        uint64_t mixed = (uint64_t)sh[0] * model.ple_mult[0];
+        for (int k = 1; k < g; ++k) mixed ^= (uint64_t)sh[k] * model.ple_mult[k];
+        for (int hh = 0; hh < 8; ++hh) {
+          int head = (g - 2) * 8 + hh;
+          if (model.ple_vocab[head] == 0) {
+            std::fprintf(stderr, "FATAL PLE head %d has zero vocab size\n", head);
+            std::exit(1);
+          }
+          uint32_t row = (uint32_t)(mixed % model.ple_vocab[head] + model.ple_offsets[head]);
+          uint64_t fpos = ngram_data_off + (uint64_t)row * row_bytes;
+          uint64_t fend = 0;
+          if (add_u64_overflow(fpos, row_bytes, fend) || fend > ngram.file_size) {
+            std::fprintf(stderr, "FATAL PLE row out of ngram bounds (head=%d row=%u)\n", head, row);
+            std::exit(1);
+          }
+          const uint8_t* p = ngram_mmap + fpos;
+          ptrs[t * 16 + head] = p;
+          HRX_PREFETCH_T0(p);
+          if (row_bytes > 64) HRX_PREFETCH_T0(p + 64);
+          if (row_bytes > 128) HRX_PREFETCH_T0(p + 128);
+          HRX_PREFETCH_T0(p + row_bytes - 1);
+        }
+      }
+      tmp_prev[0] = tmp_prev[1];
+      tmp_prev[1] = tokens[t];
+    }
+    for (int i = 0; i < 64; ++i) {
+      const uint8_t* src = ptrs[i];
+      float* dst = ple_out + (size_t)i * 128;
+      if (ngram_type == GGML_IQ4_NL) {
+        for (int b = 0; b < 4; ++b) {
+          uint16_t dh = 0; std::memcpy(&dh, src + b * 18, 2);
+          float d = fp16_to_f32(dh);
+          const uint8_t* qs = src + b * 18 + 2;
+          for (int j = 0; j < 16; ++j) {
+            uint8_t q = qs[j];
+            dst[b * 32 + j] = d * (float)kValuesIq4nlI8[q & 15];
+            dst[b * 32 + j + 16] = d * (float)kValuesIq4nlI8[q >> 4];
+          }
+        }
+      } else {
+        for (int b = 0; b < 4; ++b) {
+          uint16_t dh = 0; std::memcpy(&dh, src + b * 34, 2);
+          float d = fp16_to_f32(dh);
+          const int8_t* qs = (const int8_t*)(src + b * 34 + 2);
+          for (int j = 0; j < 32; ++j) dst[b * 32 + j] = d * (float)qs[j];
+        }
+      }
+    }
+  }
+
   int32_t draft_mtp_one(GgufFile& model, int32_t tok, int32_t pos, double* out_gpu_us = nullptr) {
     char err[512] = {};
-    static float emb_f32[2048];
-    read_embed_row(model, tok, emb_f32);
+    const float* emb_ptr = get_embed_row_cached(model, tok);
     hrx_hal_host_write_t writes[2] = {
-        {b_emb_1, emb_f32, sizeof(emb_f32)},
+        {b_emb_1, emb_ptr, 2048 * sizeof(float)},
         {b_pos, &pos, sizeof(pos)},
     };
     int32_t did = -1;
@@ -4643,14 +5055,12 @@ struct Engine {
     char err[512] = {};
     static std::vector<float> r_t4(4 * 8192);
     static std::vector<float> ple_t4(4 * 2048);
-    int32_t tmp_prev[2] = {prev_base[0], prev_base[1]};
     for (int t = 0; t < 4; ++t) {
-      float emb[2048];
-      read_embed_row(model, tokens[t], emb);
+      const float* emb_ptr = get_embed_row_cached(model, tokens[t]);
       float* rdst = r_t4.data() + (size_t)t * 8192;
-      for (int c = 0; c < 4; ++c) std::memcpy(rdst + c * 2048, emb, 2048 * sizeof(float));
-      compute_ple_row(model, ngram, ngram_data_off, tokens[t], tmp_prev, ple_t4.data() + (size_t)t * 2048);
+      for (int c = 0; c < 4; ++c) std::memcpy(rdst + c * 2048, emb_ptr, 2048 * sizeof(float));
     }
+    compute_ple_rows_t4(model, ngram, ngram_data_off, tokens.data(), prev_base, ple_t4.data());
     hrx_hal_host_write_t writes[3] = {
         {b_R_t4, r_t4.data(), r_t4.size() * sizeof(float)},
         {b_ple_emb_t4, ple_t4.data(), ple_t4.size() * sizeof(float)},
@@ -4663,16 +5073,39 @@ struct Engine {
       std::fprintf(stderr, "FATAL verify_t4_batch execute_io: %s\n", err);
       std::exit(1);
     }
+    if (use_gtt_hyb && !hyb_promote_steps.empty()) {
+      hyb_step_count += 4;
+      for (int ps : hyb_promote_steps) {
+        if ((uint64_t)ps <= hyb_step_count && (uint64_t)ps > hyb_step_count - 4) {
+          promote_hot_gtt_experts();
+          break;
+        }
+      }
+    }
+  }
+
+  void commit_t4_full(GgufFile& model, int32_t last_draft_tok, int32_t pos_after_last_draft, double& out_gpu_us) {
+    char err[512] = {};
+    int32_t n_acc = 4;
+    const float* emb_ptr = get_embed_row_cached(model, last_draft_tok);
+    hrx_hal_host_write_t writes[3] = {
+        {b_n_acc, &n_acc, sizeof(n_acc)},
+        {b_emb_1, emb_ptr, 2048 * sizeof(float)},
+        {b_pos, &pos_after_last_draft, sizeof(pos_after_last_draft)},
+    };
+    if (hrx_hal_cmdbuf_execute_io(rt, commit_t4_full_cmd, writes, 3,
+                                  nullptr, nullptr, 0, &out_gpu_us, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL commit_t4_full execute_io: %s\n", err);
+      std::exit(1);
+    }
   }
 
   void commit_t4_exact(int32_t n_acc, double& out_gpu_us) {
     char err[512] = {};
-    if (hrx_hal_buffer_upload(rt, b_n_acc, &n_acc, sizeof(n_acc), err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL commit_t4_exact upload b_n_acc: %s\n", err);
-      std::exit(1);
-    }
-    if (hrx_hal_cmdbuf_execute(rt, commit_t4_cmd, &out_gpu_us, err, sizeof(err)) != 0) {
-      std::fprintf(stderr, "FATAL commit_t4_cmd: %s\n", err);
+    hrx_hal_host_write_t w = {b_n_acc, &n_acc, sizeof(n_acc)};
+    if (hrx_hal_cmdbuf_execute_io(rt, commit_t4_cmd, &w, 1,
+                                  nullptr, nullptr, 0, &out_gpu_us, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL commit_t4_exact execute_io: %s\n", err);
       std::exit(1);
     }
   }
@@ -4909,6 +5342,15 @@ struct Engine {
         std::fprintf(stderr, "FATAL forward_token execute_io: %s\n", err);
         std::exit(1);
       }
+      if (use_gtt_hyb && !hyb_promote_steps.empty()) {
+        hyb_step_count++;
+        for (int ps : hyb_promote_steps) {
+          if ((uint64_t)ps == hyb_step_count) {
+            promote_hot_gtt_experts();
+            break;
+          }
+        }
+      }
       double th1 = now_ms();
       double cpu_us = (th1 - th0) * 1000.0 - io_us;
       if (out_host_us) *out_host_us = (cpu_us > 0.0) ? cpu_us : 0.0;
@@ -5089,6 +5531,16 @@ struct Engine {
       }
     }
     if (out_gpu_us) *out_gpu_us = gpu_us;
+
+    if (use_gtt_hyb && !hyb_promote_steps.empty()) {
+      hyb_step_count++;
+      for (int ps : hyb_promote_steps) {
+        if ((uint64_t)ps == hyb_step_count) {
+          promote_hot_gtt_experts();
+          break;
+        }
+      }
+    }
 
     int32_t out_id = -1;
     if (hrx_hal_buffer_download(rt, b_out_id, &out_id, sizeof(out_id), err, sizeof(err)) != 0) {
@@ -7904,7 +8356,7 @@ int main(int argc, char** argv) {
           eng.verify_t4_batch(model, ngram, ngram_data_off, tokens, pos, rprev, preds_out, gus);
           ms = gus / 1000.0;
         };
-        hooks.commit_accepted = [&](int n_acc, int32_t, double& ms) {
+        hooks.commit_accepted = [&](int n_acc, int32_t pos, double& ms) {
           for (int i = 0; i < n_acc; ++i) {
             int32_t ctok = cur_batch[i];
             rprev[0] = rprev[1];
@@ -7914,9 +8366,16 @@ int main(int argc, char** argv) {
               cache_text += decode_gpt2_token(model.vocab[(size_t)ctok]);
             }
           }
-          double gus = 0.0; eng.commit_t4_exact((int32_t)n_acc, gus); ms = gus / 1000.0;
+          double gus = 0.0;
+          if (eng.commit_t4_full_cmd && n_acc == 4 && mtp_exact_kv && mtp_k == 3 && cur_batch.size() == 4) {
+            eng.commit_t4_full(model, cur_batch[3], pos + 3, gus);
+          } else {
+            eng.commit_t4_exact((int32_t)n_acc, gus);
+          }
+          ms = gus / 1000.0;
         };
         hooks.on_full_accept = [&](int32_t last_draft_tok, int32_t pos_after_last_draft) {
+          if (eng.commit_t4_full_cmd && mtp_k == 3 && cur_batch.size() == 4) return;
           eng.copy_r_slice_to_mtp_h(3);
           eng.draft_mtp_one(model, last_draft_tok, pos_after_last_draft, nullptr);
           eng.copy_r_slice_to_mtp_h(4);
@@ -8204,17 +8663,22 @@ int main(int argc, char** argv) {
       eng.verify_t4_batch(model, ngram, ngram_data_off, tokens, pos, prev, preds_out, gus);
       out_verify_gpu_ms = gus / 1000.0;
     };
-    hooks.commit_accepted = [&](int n_acc, int32_t /*pos*/, double& out_commit_gpu_ms) {
+    hooks.commit_accepted = [&](int n_acc, int32_t pos, double& out_commit_gpu_ms) {
       // Advance PLE history prev[2] strictly by accepted tokens only!
       for (int i = 0; i < n_acc; ++i) {
         prev[0] = prev[1];
         prev[1] = cur_batch[i];
       }
       double gus = 0.0;
-      eng.commit_t4_exact((int32_t)n_acc, gus);
+      if (eng.commit_t4_full_cmd && n_acc == 4 && mtp_exact_kv && mtp_k == 3 && cur_batch.size() == 4) {
+        eng.commit_t4_full(model, cur_batch[3], pos + 3, gus);
+      } else {
+        eng.commit_t4_exact((int32_t)n_acc, gus);
+      }
       out_commit_gpu_ms = gus / 1000.0;
     };
     hooks.on_full_accept = [&](int32_t last_draft_tok, int32_t pos_after_last_draft) {
+      if (eng.commit_t4_full_cmd && mtp_k == 3 && cur_batch.size() == 4) return;
       // Keep blk.40 KV cache 100% continuous after full 4-token accept
       eng.copy_r_slice_to_mtp_h(3);
       eng.draft_mtp_one(model, last_draft_tok, pos_after_last_draft, nullptr);
@@ -8350,11 +8814,18 @@ int main(int argc, char** argv) {
       eng.verify_t4_batch(model, ngram, ngram_data_off, tokens, pos, sprev, preds_out, gus);
       ms = gus / 1000.0;
     };
-    shooks.commit_accepted = [&](int n_acc, int32_t, double& ms) {
+    shooks.commit_accepted = [&](int n_acc, int32_t pos, double& ms) {
       for (int i = 0; i < n_acc; ++i) { sprev[0] = sprev[1]; sprev[1] = sbatch[i]; }
-      double gus = 0; eng.commit_t4_exact((int32_t)n_acc, gus); ms = gus / 1000.0;
+      double gus = 0;
+      if (eng.commit_t4_full_cmd && n_acc == 4 && mtp_exact_kv && mtp_k == 3 && sbatch.size() == 4) {
+        eng.commit_t4_full(model, sbatch[3], pos + 3, gus);
+      } else {
+        eng.commit_t4_exact((int32_t)n_acc, gus);
+      }
+      ms = gus / 1000.0;
     };
     shooks.on_full_accept = [&](int32_t last_d, int32_t pos_after) {
+      if (eng.commit_t4_full_cmd && mtp_k == 3 && sbatch.size() == 4) return;
       eng.copy_r_slice_to_mtp_h(3);
       eng.draft_mtp_one(model, last_d, pos_after, nullptr);
       eng.copy_r_slice_to_mtp_h(4);
@@ -8451,6 +8922,7 @@ int main(int argc, char** argv) {
                 (unsigned long long)st.evictions, (unsigned long long)eng.moe_slru_dma_skips,
                 (unsigned long long)tot, tot ? (100.0 * eng.moe_slru_dma_skips / tot) : 0.0);
   }
+  eng.report_gtt_hyb_stats();
 
   return 0;
 }

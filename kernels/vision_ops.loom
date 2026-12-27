@@ -25,16 +25,9 @@ kernel.def @vis_layernorm_f32() {
 } launch(%x_buf: buffer, %w_buf: buffer, %b_buf: buffer, %out_buf: buffer, %meta_buf: buffer) {
   %dim = config.get @vis.dim : index
   %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
-  %c4 = index.constant 4 : index
-  %c8 = index.constant 8 : index
-  %c16 = index.constant 16 : index
-  %c32 = index.constant 32 : index
   %wg = index.constant 64 : index
   %zero_off = index.constant 0 : offset
   %b4 = index.constant 4 : offset
-  %lds_b = index.constant 256 : offset
 
   %x_na, %w_na, %b_na, %out_na, %meta_na = buffer.assume.noalias %x_buf, %w_buf, %b_buf, %out_buf, %meta_buf : buffer, buffer, buffer, buffer, buffer
 
@@ -49,9 +42,6 @@ kernel.def @vis_layernorm_f32() {
   %inv_dim = scalar.divf %one, %dim_f : f32
   %row_base = index.mul %t, %dim : index
 
-  %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
-  %rv = buffer.view %lds[%zero_off] : buffer -> view<64xf32>
-
   // Pass 1: mean
   %psum = scf.for %i = [%tid to %dim step %wg](%acc = %zf : f32) -> (f32) {
     %xi = index.add %row_base, %i : index
@@ -61,62 +51,7 @@ kernel.def @vis_layernorm_f32() {
     %na = scalar.addf %acc, %v : f32
     scf.yield %na : f32
   }
-  view.store %psum, %rv[%tid] : f32, view<64xf32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %lt32 = index.cmp ult, %tid, %c32 : index
-  scf.if %lt32 {
-    %p32 = index.add %tid, %c32 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p32] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %lt16 = index.cmp ult, %tid, %c16 : index
-  scf.if %lt16 {
-    %p16 = index.add %tid, %c16 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p16] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %lt8 = index.cmp ult, %tid, %c8 : index
-  scf.if %lt8 {
-    %p8 = index.add %tid, %c8 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p8] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %lt4 = index.cmp ult, %tid, %c4 : index
-  scf.if %lt4 {
-    %p4 = index.add %tid, %c4 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p4] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %lt2 = index.cmp ult, %tid, %c2 : index
-  scf.if %lt2 {
-    %p2 = index.add %tid, %c2 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p2] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %is0 = index.cmp eq, %tid, %c0 : index
-  scf.if %is0 {
-    %a = view.load %rv[%c0] : view<64xf32> -> f32
-    %b = view.load %rv[%c1] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%c0] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %tot_sum = view.load %rv[%c0] : view<64xf32> -> f32
+  %tot_sum = kernel.workgroup.reduce<addf> %psum : f32
   %mean = scalar.mulf %tot_sum, %inv_dim : f32
 
   // Pass 2: variance
@@ -130,56 +65,7 @@ kernel.def @vis_layernorm_f32() {
     %na = scalar.addf %acc, %sq : f32
     scf.yield %na : f32
   }
-  view.store %pvar, %rv[%tid] : f32, view<64xf32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  scf.if %lt32 {
-    %p32 = index.add %tid, %c32 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p32] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  scf.if %lt16 {
-    %p16 = index.add %tid, %c16 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p16] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  scf.if %lt8 {
-    %p8 = index.add %tid, %c8 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p8] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  scf.if %lt4 {
-    %p4 = index.add %tid, %c4 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p4] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  scf.if %lt2 {
-    %p2 = index.add %tid, %c2 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p2] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  scf.if %is0 {
-    %a = view.load %rv[%c0] : view<64xf32> -> f32
-    %b = view.load %rv[%c1] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%c0] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %tot_var = view.load %rv[%c0] : view<64xf32> -> f32
+  %tot_var = kernel.workgroup.reduce<addf> %pvar : f32
   %var = scalar.mulf %tot_var, %inv_dim : f32
   %ve = scalar.addf %var, %eps : f32
   // 1 / sqrt(ve) via Newton-Raphson on bitcast initial guess (strictly verified ops!)
@@ -610,6 +496,7 @@ kernel.def @vis_gemm_q8_0() {
 // 8. Bidirectional Multi-Head Self-Attention (ViT):
 //    q, k, v, out: [n_tok, n_head * head_dim] f32
 //    meta[0] = f32 attention scale (1 / sqrt(head_dim))
+//    Supports head_dim <= 256 (matching original 1024 B LDS accumulator limit).
 // ===========================================================================
 kernel.def @vis_mha_bidir_f32() {
   %n_head = config.get @vis.n_head : index
@@ -623,16 +510,11 @@ kernel.def @vis_mha_bidir_f32() {
   %hd = config.get @vis.head_dim : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
-  %c4 = index.constant 4 : index
-  %c8 = index.constant 8 : index
-  %c16 = index.constant 16 : index
-  %c32 = index.constant 32 : index
-  %wg = index.constant 64 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %c192 = index.constant 192 : index
   %zero_off = index.constant 0 : offset
   %b4 = index.constant 4 : offset
-  %lds_red_b = index.constant 256 : offset
-  %lds_acc_b = index.constant 1024 : offset
 
   %q_na, %k_na, %v_na, %out_na, %meta_na = buffer.assume.noalias %q_buf, %k_buf, %v_buf, %out_buf, %meta_buf : buffer, buffer, buffer, buffer, buffer
   %h = kernel.workgroup.id<x> : index
@@ -650,90 +532,107 @@ kernel.def @vis_mha_bidir_f32() {
   %h_off = index.mul %h, %hd : index
   %q_base = index.add %q_tok_b, %h_off : index
 
-  %lds_r = buffer.alloca<workgroup> align(16) %lds_red_b : buffer
-  %rv = buffer.view %lds_r[%zero_off] : buffer -> view<64xf32>
-  %lds_a = buffer.alloca<workgroup> align(16) %lds_acc_b : buffer
-  %av = buffer.view %lds_a[%zero_off] : buffer -> view<256xf32>
+  // Per-lane element slots (stride 64, up to head_dim <= 256).
+  // Both Q and the online softmax accumulator O live purely in registers,
+  // eliminating per-token Q reloads, LDS O read/write traffic, and init/acc barriers.
+  %d0 = index.add %tid, %c0 : index
+  %d1 = index.add %tid, %c64 : index
+  %d2 = index.add %tid, %c128 : index
+  %d3 = index.add %tid, %c192 : index
+  %has0 = index.cmp ult, %d0, %hd : index
+  %has1 = index.cmp ult, %d1, %hd : index
+  %has2 = index.cmp ult, %d2, %hd : index
+  %has3 = index.cmp ult, %d3, %hd : index
 
-  scf.for %d = [%tid to %hd step %wg] {
-    view.store %zf, %av[%d] : f32, view<256xf32>
+  %qi0 = index.add %q_base, %d0 : index
+  %qi1 = index.add %q_base, %d1 : index
+  %qi2 = index.add %q_base, %d2 : index
+  %qi3 = index.add %q_base, %d3 : index
+
+  %q0 = scf.if %has0 -> (f32) {
+    %qo = index.scale %qi0, %b4 : index, offset -> offset
+    %qv = buffer.view %q_na[%qo] : buffer -> view<1xf32>
+    %val = view.load %qv[%c0] : view<1xf32> -> f32
+    scf.yield %val : f32
+  } else {
+    scf.yield %zf : f32
   }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %q1 = scf.if %has1 -> (f32) {
+    %qo = index.scale %qi1, %b4 : index, offset -> offset
+    %qv = buffer.view %q_na[%qo] : buffer -> view<1xf32>
+    %val = view.load %qv[%c0] : view<1xf32> -> f32
+    scf.yield %val : f32
+  } else {
+    scf.yield %zf : f32
+  }
+  %q2 = scf.if %has2 -> (f32) {
+    %qo = index.scale %qi2, %b4 : index, offset -> offset
+    %qv = buffer.view %q_na[%qo] : buffer -> view<1xf32>
+    %val = view.load %qv[%c0] : view<1xf32> -> f32
+    scf.yield %val : f32
+  } else {
+    scf.yield %zf : f32
+  }
+  %q3 = scf.if %has3 -> (f32) {
+    %qo = index.scale %qi3, %b4 : index, offset -> offset
+    %qv = buffer.view %q_na[%qo] : buffer -> view<1xf32>
+    %val = view.load %qv[%c0] : view<1xf32> -> f32
+    scf.yield %val : f32
+  } else {
+    scf.yield %zf : f32
+  }
 
-  %lt32 = index.cmp ult, %tid, %c32 : index
-  %lt16 = index.cmp ult, %tid, %c16 : index
-  %lt8 = index.cmp ult, %tid, %c8 : index
-  %lt4 = index.cmp ult, %tid, %c4 : index
-  %lt2 = index.cmp ult, %tid, %c2 : index
-  %is0 = index.cmp eq, %tid, %c0 : index
-
-  %m_fin, %l_fin = scf.for %kt = [%c0 to %n_tok step %c1](%m_cur = %ninf : f32, %l_cur = %zf : f32) -> (f32, f32) {
+  %m_fin, %l_fin, %o0_fin, %o1_fin, %o2_fin, %o3_fin = scf.for %kt = [%c0 to %n_tok step %c1](%m_cur = %ninf : f32, %l_cur = %zf : f32, %o0 = %zf : f32, %o1 = %zf : f32, %o2 = %zf : f32, %o3 = %zf : f32) -> (f32, f32, f32, f32, f32, f32) {
     %k_tok_b = index.mul %kt, %dim : index
     %k_base = index.add %k_tok_b, %h_off : index
-    %pdot = scf.for %d = [%tid to %hd step %wg](%da = %zf : f32) -> (f32) {
-      %qi = index.add %q_base, %d : index
-      %qo = index.scale %qi, %b4 : index, offset -> offset
-      %qv = buffer.view %q_na[%qo] : buffer -> view<1xf32>
-      %qval = view.load %qv[%c0] : view<1xf32> -> f32
-      %ki = index.add %k_base, %d : index
+
+    %k0 = scf.if %has0 -> (f32) {
+      %ki = index.add %k_base, %d0 : index
       %ko = index.scale %ki, %b4 : index, offset -> offset
       %kv = buffer.view %k_na[%ko] : buffer -> view<1xf32>
-      %kval = view.load %kv[%c0] : view<1xf32> -> f32
-      %pr = scalar.mulf %qval, %kval : f32
-      %nda = scalar.addf %da, %pr : f32
-      scf.yield %nda : f32
+      %val = view.load %kv[%c0] : view<1xf32> -> f32
+      scf.yield %val : f32
+    } else {
+      scf.yield %zf : f32
     }
-    view.store %pdot, %rv[%tid] : f32, view<64xf32>
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.if %lt32 {
-      %p32 = index.add %tid, %c32 : index
-      %a = view.load %rv[%tid] : view<64xf32> -> f32
-      %b = view.load %rv[%p32] : view<64xf32> -> f32
-      %s = scalar.addf %a, %b : f32
-      view.store %s, %rv[%tid] : f32, view<64xf32>
+    %k1 = scf.if %has1 -> (f32) {
+      %ki = index.add %k_base, %d1 : index
+      %ko = index.scale %ki, %b4 : index, offset -> offset
+      %kv = buffer.view %k_na[%ko] : buffer -> view<1xf32>
+      %val = view.load %kv[%c0] : view<1xf32> -> f32
+      scf.yield %val : f32
+    } else {
+      scf.yield %zf : f32
     }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.if %lt16 {
-      %p16 = index.add %tid, %c16 : index
-      %a = view.load %rv[%tid] : view<64xf32> -> f32
-      %b = view.load %rv[%p16] : view<64xf32> -> f32
-      %s = scalar.addf %a, %b : f32
-      view.store %s, %rv[%tid] : f32, view<64xf32>
+    %k2 = scf.if %has2 -> (f32) {
+      %ki = index.add %k_base, %d2 : index
+      %ko = index.scale %ki, %b4 : index, offset -> offset
+      %kv = buffer.view %k_na[%ko] : buffer -> view<1xf32>
+      %val = view.load %kv[%c0] : view<1xf32> -> f32
+      scf.yield %val : f32
+    } else {
+      scf.yield %zf : f32
     }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.if %lt8 {
-      %p8 = index.add %tid, %c8 : index
-      %a = view.load %rv[%tid] : view<64xf32> -> f32
-      %b = view.load %rv[%p8] : view<64xf32> -> f32
-      %s = scalar.addf %a, %b : f32
-      view.store %s, %rv[%tid] : f32, view<64xf32>
+    %k3 = scf.if %has3 -> (f32) {
+      %ki = index.add %k_base, %d3 : index
+      %ko = index.scale %ki, %b4 : index, offset -> offset
+      %kv = buffer.view %k_na[%ko] : buffer -> view<1xf32>
+      %val = view.load %kv[%c0] : view<1xf32> -> f32
+      scf.yield %val : f32
+    } else {
+      scf.yield %zf : f32
     }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.if %lt4 {
-      %p4 = index.add %tid, %c4 : index
-      %a = view.load %rv[%tid] : view<64xf32> -> f32
-      %b = view.load %rv[%p4] : view<64xf32> -> f32
-      %s = scalar.addf %a, %b : f32
-      view.store %s, %rv[%tid] : f32, view<64xf32>
-    }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.if %lt2 {
-      %p2 = index.add %tid, %c2 : index
-      %a = view.load %rv[%tid] : view<64xf32> -> f32
-      %b = view.load %rv[%p2] : view<64xf32> -> f32
-      %s = scalar.addf %a, %b : f32
-      view.store %s, %rv[%tid] : f32, view<64xf32>
-    }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.if %is0 {
-      %a = view.load %rv[%c0] : view<64xf32> -> f32
-      %b = view.load %rv[%c1] : view<64xf32> -> f32
-      %s = scalar.addf %a, %b : f32
-      view.store %s, %rv[%c0] : f32, view<64xf32>
-    }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
-    %dot = view.load %rv[%c0] : view<64xf32> -> f32
+    %p0 = scalar.mulf %q0, %k0 : f32
+    %p1 = scalar.mulf %q1, %k1 : f32
+    %p2 = scalar.mulf %q2, %k2 : f32
+    %p3 = scalar.mulf %q3, %k3 : f32
+    %p01 = scalar.addf %p0, %p1 : f32
+    %p23 = scalar.addf %p2, %p3 : f32
+    %pdot = scalar.addf %p01, %p23 : f32
+
+    // Uniform workgroup reduction (replaces 6-step manual LDS tree reduction).
+    %dot = kernel.workgroup.reduce<addf> %pdot : f32
     %score = scalar.mulf %dot, %scale : f32
     %gt_m = scalar.cmpf ogt, %score, %m_cur : f32
     %m_new = scf.select %gt_m, %score, %m_cur : f32
@@ -744,27 +643,80 @@ kernel.def @vis_mha_bidir_f32() {
     %l_sc = scalar.mulf %l_cur, %alpha : f32
     %l_new = scalar.addf %l_sc, %beta : f32
 
-    scf.for %d = [%tid to %hd step %wg] {
-      %old_o = view.load %av[%d] : view<256xf32> -> f32
-      %vi = index.add %k_base, %d : index
+    %no0 = scf.if %has0 -> (f32) {
+      %vi = index.add %k_base, %d0 : index
       %vo = index.scale %vi, %b4 : index, offset -> offset
       %vv = buffer.view %v_na[%vo] : buffer -> view<1xf32>
       %vval = view.load %vv[%c0] : view<1xf32> -> f32
-      %o_sc = scalar.mulf %old_o, %alpha : f32
+      %o_sc = scalar.mulf %o0, %alpha : f32
       %bv = scalar.mulf %beta, %vval : f32
-      %new_o = scalar.addf %o_sc, %bv : f32
-      view.store %new_o, %av[%d] : f32, view<256xf32>
+      %res = scalar.addf %o_sc, %bv : f32
+      scf.yield %res : f32
+    } else {
+      scf.yield %zf : f32
     }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.yield %m_new, %l_new : f32, f32
+    %no1 = scf.if %has1 -> (f32) {
+      %vi = index.add %k_base, %d1 : index
+      %vo = index.scale %vi, %b4 : index, offset -> offset
+      %vv = buffer.view %v_na[%vo] : buffer -> view<1xf32>
+      %vval = view.load %vv[%c0] : view<1xf32> -> f32
+      %o_sc = scalar.mulf %o1, %alpha : f32
+      %bv = scalar.mulf %beta, %vval : f32
+      %res = scalar.addf %o_sc, %bv : f32
+      scf.yield %res : f32
+    } else {
+      scf.yield %zf : f32
+    }
+    %no2 = scf.if %has2 -> (f32) {
+      %vi = index.add %k_base, %d2 : index
+      %vo = index.scale %vi, %b4 : index, offset -> offset
+      %vv = buffer.view %v_na[%vo] : buffer -> view<1xf32>
+      %vval = view.load %vv[%c0] : view<1xf32> -> f32
+      %o_sc = scalar.mulf %o2, %alpha : f32
+      %bv = scalar.mulf %beta, %vval : f32
+      %res = scalar.addf %o_sc, %bv : f32
+      scf.yield %res : f32
+    } else {
+      scf.yield %zf : f32
+    }
+    %no3 = scf.if %has3 -> (f32) {
+      %vi = index.add %k_base, %d3 : index
+      %vo = index.scale %vi, %b4 : index, offset -> offset
+      %vv = buffer.view %v_na[%vo] : buffer -> view<1xf32>
+      %vval = view.load %vv[%c0] : view<1xf32> -> f32
+      %o_sc = scalar.mulf %o3, %alpha : f32
+      %bv = scalar.mulf %beta, %vval : f32
+      %res = scalar.addf %o_sc, %bv : f32
+      scf.yield %res : f32
+    } else {
+      scf.yield %zf : f32
+    }
+
+    scf.yield %m_new, %l_new, %no0, %no1, %no2, %no3 : f32, f32, f32, f32, f32, f32
   }
 
   %inv_l = scalar.divf %one, %l_fin : f32
-  scf.for %d = [%tid to %hd step %wg] {
-    %ov_raw = view.load %av[%d] : view<256xf32> -> f32
-    %ov_fin = scalar.mulf %ov_raw, %inv_l : f32
-    %oi = index.add %q_base, %d : index
-    %oo = index.scale %oi, %b4 : index, offset -> offset
+  scf.if %has0 {
+    %ov_fin = scalar.mulf %o0_fin, %inv_l : f32
+    %oo = index.scale %qi0, %b4 : index, offset -> offset
+    %outv = buffer.view %out_na[%oo] : buffer -> view<1xf32>
+    view.store %ov_fin, %outv[%c0] : f32, view<1xf32>
+  }
+  scf.if %has1 {
+    %ov_fin = scalar.mulf %o1_fin, %inv_l : f32
+    %oo = index.scale %qi1, %b4 : index, offset -> offset
+    %outv = buffer.view %out_na[%oo] : buffer -> view<1xf32>
+    view.store %ov_fin, %outv[%c0] : f32, view<1xf32>
+  }
+  scf.if %has2 {
+    %ov_fin = scalar.mulf %o2_fin, %inv_l : f32
+    %oo = index.scale %qi2, %b4 : index, offset -> offset
+    %outv = buffer.view %out_na[%oo] : buffer -> view<1xf32>
+    view.store %ov_fin, %outv[%c0] : f32, view<1xf32>
+  }
+  scf.if %has3 {
+    %ov_fin = scalar.mulf %o3_fin, %inv_l : f32
+    %oo = index.scale %qi3, %b4 : index, offset -> offset
     %outv = buffer.view %out_na[%oo] : buffer -> view<1xf32>
     view.store %ov_fin, %outv[%c0] : f32, view<1xf32>
   }
@@ -911,16 +863,9 @@ kernel.def @vis_rmsnorm_f32() {
 } launch(%x_buf: buffer, %w_buf: buffer, %out_buf: buffer, %meta_buf: buffer) {
   %dim = config.get @vis.dim : index
   %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
-  %c4 = index.constant 4 : index
-  %c8 = index.constant 8 : index
-  %c16 = index.constant 16 : index
-  %c32 = index.constant 32 : index
   %wg = index.constant 64 : index
   %zero_off = index.constant 0 : offset
   %b4 = index.constant 4 : offset
-  %lds_b = index.constant 256 : offset
 
   %x_na, %w_na, %out_na, %meta_na = buffer.assume.noalias %x_buf, %w_buf, %out_buf, %meta_buf : buffer, buffer, buffer, buffer
 
@@ -935,9 +880,6 @@ kernel.def @vis_rmsnorm_f32() {
   %inv_dim = scalar.divf %one, %dim_f : f32
   %row_base = index.mul %t, %dim : index
 
-  %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
-  %rv = buffer.view %lds[%zero_off] : buffer -> view<64xf32>
-
   // Pass 1: sum of squares
   %psq = scf.for %i = [%tid to %dim step %wg](%acc = %zf : f32) -> (f32) {
     %xi = index.add %row_base, %i : index
@@ -948,62 +890,7 @@ kernel.def @vis_rmsnorm_f32() {
     %na = scalar.addf %acc, %sq : f32
     scf.yield %na : f32
   }
-  view.store %psq, %rv[%tid] : f32, view<64xf32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %lt32 = index.cmp ult, %tid, %c32 : index
-  scf.if %lt32 {
-    %p32 = index.add %tid, %c32 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p32] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %lt16 = index.cmp ult, %tid, %c16 : index
-  scf.if %lt16 {
-    %p16 = index.add %tid, %c16 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p16] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %lt8 = index.cmp ult, %tid, %c8 : index
-  scf.if %lt8 {
-    %p8 = index.add %tid, %c8 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p8] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %lt4 = index.cmp ult, %tid, %c4 : index
-  scf.if %lt4 {
-    %p4 = index.add %tid, %c4 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p4] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %lt2 = index.cmp ult, %tid, %c2 : index
-  scf.if %lt2 {
-    %p2 = index.add %tid, %c2 : index
-    %a = view.load %rv[%tid] : view<64xf32> -> f32
-    %b = view.load %rv[%p2] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%tid] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %is0 = index.cmp eq, %tid, %c0 : index
-  scf.if %is0 {
-    %a = view.load %rv[%c0] : view<64xf32> -> f32
-    %b = view.load %rv[%c1] : view<64xf32> -> f32
-    %s = scalar.addf %a, %b : f32
-    view.store %s, %rv[%c0] : f32, view<64xf32>
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %tot_sq = view.load %rv[%c0] : view<64xf32> -> f32
+  %tot_sq = kernel.workgroup.reduce<addf> %psq : f32
   %ms = scalar.mulf %tot_sq, %inv_dim : f32
   %ve = scalar.addf %ms, %eps : f32
 

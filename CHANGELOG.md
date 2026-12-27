@@ -29,14 +29,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - T=4 `Q5_K`/`Q4_K` (`kernels/qwen4_shexp_kquant_t4.loom`, default ON, `STRATA_HRX_SHEXP_KQ_FUSE`): `JP-UD-IQ2_S MTP=3` `901→741 disp`, GPU `294.89 → 303.77 t/s` **+3.0%**.
   - T=4 `IQ3_XXS` (`kernels/qwen4_shexp_iq_t4.loom`, default ON, `STRATA_HRX_SHEXP_IQ_FUSE`): verified across 3 targets (`6/6` PASS).
   - `blk.40` draft shared expert fusion (default ON): `DRAFT-BLK40` `53→49 disp / 44→41 bar`, `exact=True`.
+- **GTT+VRAM Hybrid Phase 1/2/3 (`54b8257` + current)**: zero-sync GPU `slot_map[256]` hybrid VRAM cache for offloaded K-quant MoE layers (`hrx_hal_buffer_copy_slice` / `hrx_hal_buffer_copy_slices_batch`), hot-expert atomic hit counting & promotion (`moe_hyb_count_topk`, `*_hyb_cnt`), automatic `V*` full-VRAM layer cap selection (`2 GiB` cap removed), and T=4 `verify_t4` hybrid kernels (`*_dp4a_t4_hyb_cnt` / `*_dp4a_t4_hyb`, 3-target `18/18` PASS, Occ `100%`). On RX 9070 XT (`Qwen4-35B-A3B-UD-IQ4_XS`), T=1 improved from `75.38 / 86.57` (`GTT only`) to **`102.63–104.96 E2E / 114.42–116.69 GPU t/s`** (`hit=86.8%`, `exact=True`, deterministic); `cap=27` reached `109.72 / 119.68 t/s`, and `MTP=3` reached `99.21 / 111.66 t/s`.
+- **FA2 `head_dim=128` `q4rot` prefill**: new `kernels/prefill_wmma_attn_hd128_q4rot_gfx12.loom` (`VGPR=108, LDS=14208, Occ=75%, Spill=0/0`, default ON `STRATA_HRX_FA2_HD128_Q4ROT`). On `OLMo-2-7B q4rot` (2K prefill), ABBA improved `pp 858.1 → 3,776.7 t/s` (**4.40×**), `pp_gpu 896.3 → 4,206.4 t/s` (**4.69×**).
+- **Qwen4 GDN 3-stage fusion & QSA `q4rot` Split-KV**:
+  - New `kernels/qwen4_gdn_fused_gfx12.loom` (`@fused_gdn_delta_out_norm_gate_q8_1_f32` / `@fused_gdn_conv_delta_norm_gate_q8_1_f32`, default `STRATA_HRX_GDN_FUSED=2`, `-60 disp`, Occ `100%`, Spill `0/0`): `Qwen4-UD-IQ2_XS` T=1 GPU `170.84 → 173.91 t/s` (**+1.8%**, `exact=True`).
+  - `@qsa_attn_q4rot_split` + `@qsa_split_combine_gate_q8_1_q4rot` in `kernels/qwen4_kv_q4rot.loom` (default `STRATA_HRX_QSA_Q4ROT_SPLIT=8` for `<16K` / `16` for `>=16K`, Wave32 4-token prefetch, `target.subgroup.size == 32` guarded): `Qwen4-UD-IQ2_XS` short T=1 `173.71 → 182.94 t/s` (**+5.3%**, `e2e +14.0%`, `exact=True`); **8K (`n=8,742`) `22.68 → 163.42 t/s` (7.21×)**.
+- **Qwen4 T=4 Output/Argmax fusion & Host-gap reductions**:
+  - New `kernels/qwen4_output_fused.loom` (`fused_hc_down_silu_only_q8_dp4a_t4`, `gemv_{q6_k,q5_k}_dp4a_argmax_s1_t4` eliminating `b_logits_t4` 7.58 MiB VRAM round-trip; default ON `STRATA_HRX_OUTPUT_FUSE`): `MTP=3` ABBA `e2e 263.55 → 265.81 (+0.9%)`, `gpu 364.90 → 367.37 (+0.7%)`, `exact=True`.
+  - `hrx_hal_runtime.c`: `STRATA_HRX_HAL_FAST_UPLOAD` (default `1`, `dispatch_queue` + hybrid wait for `<=1 MiB` sync IO and `hrx_hal_sem_wait`) and write-only `hrx_hal_cmdbuf_submit_io` (`read_size == 0`). `Qwen4 MTP=3` ABBA `e2e 250.51 → 260.47 (+4.0%)`, `exact=True`.
+  - `commit_t4_full_cmd` (4→1 syncs on full accept, `STRATA_HRX_MTP_FULL_FUSE`), 8-slot `emb_cache`, `compute_ple_rows_t4` (`_mm_prefetch`), and `output_hc_{down,up}` DP4A fallback fix.
+- **Long-Context `Split-KV` / `GQA Q_TILE=2` / `read-ahead` / Prefill & DFlash2 & Vision**:
+  - `dense_transformer.hpp`: `STRATA_HRX_FUSED_GQA_MAX_SEQ=2048` (re-enables Split-KV on long `KV_F16`) and `Q_TILE=2` shared-KV split kernels (`dt_gqa_attn_{f16,q8,fp8}kv_split_qt2`, default `STRATA_HRX_GQA_QTILE=2`, `gqa == 1` `SUBRANGE/023` clamped): `Qwen3-30B-A3B` 8K F16 `108.18 → 154.73 → 160.61 t/s` (**+48.5%**).
+  - `q4rot_gqa_attn_split_fast_hd128` in `kernels/dense_kv_q4rot.loom` (default ON `STRATA_HRX_Q4ROT_FAST_SPLIT`, `in-flight 8→64`): `OLMo-2-7B` 8K `q4rot` `87.29 → 89.81 t/s` (**+2.9%**).
+  - Fixed `insert_read_ahead` (1-WG fused GQA bug, `dn_res_scaled_prenorm_*`, `w_router`, `has_ple` `>=4 MiB`): `gpt-oss-20b` **`215.65 t/s (+2.3%)`**, `Qwen3-30B-A3B` **`241.79 t/s (+1.6%)`**, `Gemma-4-E2B q4rot` **`296.59 t/s (+1.7%)`** (2-row `Q8_0`/`Q5_0`/`IQ4_XS` kept opt-in default OFF after isolation A/B).
+  - Prefill: `prefill_wmma_dense_gfx12.loom` `@wd_store_tile16_w32` `global_store_b128` (26 kernels / 130 call sites, 0 Occ/LDS loss), `prefill_wmma_q4k_f16out_gfx12.loom` K=64 FP16 32 KiB + 16B XOR-swizzle (barriers `16→8/blk`, `OLMo-2-7B 2K pp=3,522.5 / pp_gpu=4,404.4 t/s`), `prefill_moe_mxfp4_fp8_gfx12.loom` `bt64` 2×2 prefetch, `prefill_wmma_fp8_fast_gfx12.loom` subgroup fences `156→88/blk` + Pass 2 `b128/b64` (`OLMo-2-7B 2K pp=3,871.7` vs FP16 `3,845.7`).
+  - DFlash2 & Vision: `dflash_tree_{gfx12,fp8_gfx12}.loom` `s_lv` `32x68` + `my_tv` `scope(subgroup)`, `dflash_ops.loom` `vec4` (`gx 26→7`) + `df_topk16_rows` top-4 (`LDS 2176→128 B`), `dflash_drafter.hpp` zero-alloc + `_mm_prefetch` + cached `getenv`, `vision_ops.loom` barriers `-71.4%` (`LDS 1280→8 B`).
 
 ### Fixed
+- Added missing `b_qsa_part` to `is_writable` in `strata_hrx_mtp.cpp` (fixed RAW barrier omission and non-determinism on QSA `q4rot` Split-KV).
+- Fixed `gqa == 1` zero-division `SUBRANGE/023` in `dense_decode_attn_gfx12.loom` (`_qt2`) and Wave64 `SUBRANGE/024` in `dense_kv_q4rot.loom` / `qwen4_kv_q4rot.loom`.
 - Renamed `kernels/dense_read_ahead.loom` (`target(@rdna4_w32)`) to `kernels/dense_read_ahead_gfx12.loom` so `verify_gate.py --compile-only` skips it on non-`gfx12` targets (`101/101 PASS`, `all_passed=True`).
 - `compile_pf_minbar` now matches `wmma_fa2_qsa_causal_f16*` by prefix so `BARRIER_MODE=2` tracks the output buffer hazard properly for `f16` / `q8_0` KV QSA WMMA prefill. On RX 9070 XT (`Qwen4-35B-A3B-UD-IQ2_XS`, `--mtp 0`, `pp2048`), `f16` KV improved from `1,979.26` / `2,215.49 tok/s` to `3,506.51` / `4,228.63 tok/s` (E2E **+77.2%**, GPU **1.91×**) with exact `f32` logit parity.
 - Fixed missing router buffer registration in `dense_transformer.hpp` `get_ws` (`3567a4e`).
 
 ### Verification & Notes
-- Required gates `6/6` PASS (`79/79` files / `833/833` kernels / 0 spills / 0 note diffs, `verify_gate 153/153`).
+- Required gates `6/6` PASS (`82/82` files / `864/864` kernels / 0 spills / 0 note diffs, `verify_gate 158/158`).
 
 ## [0.3.0] - 2026-12-26
 

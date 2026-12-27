@@ -1861,3 +1861,992 @@ kernel.def @fused_moe_down_combine_addsh_q5_k_dp4a_hyb() {
   }
   kernel.return
 }
+
+// ===========================================================================
+// Hybrid VRAM Cache Phase 2: Expert Hit Frequency Counters (device-relaxed)
+// ===========================================================================
+kernel.def @moe_hyb_count_topk() {
+  %u = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%u, %u, %u) workgroup_size(%c32, %u, %u) : index
+} launch(%topk_ids: buffer, %hit_cnt: buffer) {
+  %base = index.constant 0 : offset
+  %c8 = index.constant 8 : index
+  %c1_i = scalar.constant 1 : i32
+  %c255_i = scalar.constant 255 : i32
+  %lane = kernel.subgroup.lane.id : index
+  %in_range = index.cmp ult, %lane, %c8 : index
+  %id_na, %hc_na = buffer.assume.noalias %topk_ids, %hit_cnt : buffer, buffer
+  %idv = buffer.view %id_na[%base] : buffer -> view<8xi32>
+  %hcv = buffer.view %hc_na[%base] : buffer -> view<256xi32>
+  scf.if %in_range {
+    %eid_i = view.load %idv[%lane] : view<8xi32> -> i32
+    %eid_m = scalar.andi %eid_i, %c255_i : i32
+    %eid = index.cast %eid_m : i32 to index
+    %old = view.atomic.rmw<addi> %c1_i, %hcv[%eid] {ordering = relaxed, scope = device} : i32, view<256xi32> -> i32
+  }
+  kernel.return
+}
+
+// Fused GU + SwiGLU hybrid kernels with zero-overhead hit counter update
+// (bx==0 && subg==0 && lane==0 increments hit_cnt[eid] once per top-k slot ey)
+kernel.def @fused_moe_gu_swiglu_iq4_xs_dp4a_hyb_cnt() {
+  %u = index.constant 1 : index
+  %rows = config.get @mk.gu_rows : index
+  %topk = config.get @mk.topk : index
+  %wg = config.get @mk.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %spw_m1 = index.sub %spw, %u : index
+  %rp = index.add %rows, %spw_m1 : index
+  %gx = index.div %rp, %spw : index
+  kernel.launch.config workgroups(%gx, %topk, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %pair_lut: buffer, %slot_map: buffer, %hit_cnt: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c256 = index.constant 256 : index
+  %lds_b = index.constant 512 : offset
+  %z_i = scalar.constant 0 : i32
+  %c1_i = scalar.constant 1 : i32
+  %c255_i = scalar.constant 255 : i32
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @mk.gu_rows : index
+  %bpr = config.get @mk.gu_bpr : index
+  %topk = config.get @mk.topk : index
+  %wg = config.get @mk.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %bpi = index.div %sg, %c16 : index
+  %out_len = index.mul %topk, %rows : index
+  %bx = kernel.workgroup.id<x> : index
+  %ey = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %rbase = index.mul %bx, %spw : index
+  %row = index.add %rbase, %subg : index
+  %valid = index.cmp ult, %row, %rows : index
+  %ld2 = index.div %lane, %c2 : index
+  %grp = index.rem %ld2, %c8 : index
+  %half = index.rem %lane, %c2 : index
+  %lblk = index.div %lane, %c16 : index
+  %gw_g_na, %uw_g_na, %gw_v_na, %uw_v_na, %p_na, %sm_na, %hc_na, %id_na, %q_na, %o_na = buffer.assume.noalias %gw_gtt, %uw_gtt, %gw_v, %uw_v, %pair_lut, %slot_map, %hit_cnt, %topk_ids, %q8_in, %out_inter : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %g_pair = buffer.view %p_na[%base] : buffer -> view<256xi16>
+  %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %pair_v = buffer.view %lds[%base] : buffer -> view<256xi16>
+  scf.for %li = [%tid to %c256 step %wg] {
+    %pv_t = view.load %g_pair[%li] : view<256xi16> -> i16
+    view.store %pv_t, %pair_v[%li] : i16, view<256xi16>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %smv = buffer.view %sm_na[%base] : buffer -> view<256xi32>
+  %hcv = buffer.view %hc_na[%base] : buffer -> view<256xi32>
+  %idv = buffer.view %id_na[%base] : buffer -> view<[%topk]xi32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%out_len]xf32>
+  %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
+  %eid_sm_i = scalar.andi %eid_i, %c255_i : i32
+  %eid = index.cast %eid_sm_i : i32 to index
+  %is0 = index.cmp eq, %lane, %c0 : index
+  %is_bx0 = index.cmp eq, %bx, %c0 : index
+  %is_sg0 = index.cmp eq, %subg, %c0 : index
+  %bx_sg0 = scalar.andi %is_bx0, %is_sg0 : i1
+  %do_cnt = scalar.andi %bx_sg0, %is0 : i1
+  scf.if %do_cnt {
+    %old = view.atomic.rmw<addi> %c1_i, %hcv[%eid] {ordering = relaxed, scope = device} : i32, view<256xi32> -> i32
+  }
+  %slot_i = view.load %smv[%eid] : view<256xi32> -> i32
+  %is_vram = scalar.cmpi sge, %slot_i, %z_i : i32
+  %slot = index.cast %slot_i : i32 to index
+  %use_id = scf.select %is_vram, %slot, %eid : index
+  %gw_use, %uw_use = scf.if %is_vram -> (buffer, buffer) {
+    scf.yield %gw_v_na, %uw_v_na : buffer, buffer
+  } else {
+    scf.yield %gw_g_na, %uw_g_na : buffer, buffer
+  }
+  %exp_rows = index.mul %use_id, %rows : index
+  %erow = index.add %exp_rows, %row : index
+  %rblk = index.mul %erow, %bpr : index
+  %gs, %us = scf.if %valid -> (f32, f32) {
+    %ga_f, %ua_f = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @mk_load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gd = func.call @mk_iq4_xs_chunk16_dot(%gw_use, %lb, %grp, %half, %pair_v, %qv, %qd) : (buffer, index, index, index, view<256xi16>, vector<16xi8>, f32) -> (f32)
+      %ud = func.call @mk_iq4_xs_chunk16_dot(%uw_use, %lb, %grp, %half, %pair_v, %qv, %qd) : (buffer, index, index, index, view<256xi16>, vector<16xi8>, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    scf.yield %ga_f, %ua_f : f32, f32
+  } else {
+    scf.yield %zero, %zero : f32, f32
+  }
+  %gdot = kernel.subgroup.reduce<addf> %gs : f32
+  %udot = kernel.subgroup.reduce<addf> %us : f32
+  %do_st = scalar.andi %valid, %is0 : i1
+  scf.if %do_st {
+    %si = scalar.siluf %gdot : f32
+    %res = scalar.mulf %si, %udot : f32
+    %oy = index.mul %ey, %rows : index
+    %oi = index.add %oy, %row : index
+    view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+  }
+  kernel.return
+}
+
+kernel.def @fused_moe_gu_swiglu_q4_k_dp4a_hyb_cnt() {
+  %u = index.constant 1 : index
+  %rows = config.get @mk.gu_rows : index
+  %topk = config.get @mk.topk : index
+  %wg = config.get @mk.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %spw_m1 = index.sub %spw, %u : index
+  %rp = index.add %rows, %spw_m1 : index
+  %gx = index.div %rp, %spw : index
+  kernel.launch.config workgroups(%gx, %topk, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %slot_map: buffer, %hit_cnt: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %z_i = scalar.constant 0 : i32
+  %c1_i = scalar.constant 1 : i32
+  %c255_i = scalar.constant 255 : i32
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @mk.gu_rows : index
+  %bpr = config.get @mk.gu_bpr : index
+  %topk = config.get @mk.topk : index
+  %wg = config.get @mk.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %bpi = index.div %sg, %c16 : index
+  %out_len = index.mul %topk, %rows : index
+  %bx = kernel.workgroup.id<x> : index
+  %ey = kernel.workgroup.id<y> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %rbase = index.mul %bx, %spw : index
+  %row = index.add %rbase, %subg : index
+  %valid = index.cmp ult, %row, %rows : index
+  %sub = index.rem %lane, %c16 : index
+  %grp = index.div %sub, %c2 : index
+  %half = index.rem %sub, %c2 : index
+  %lblk = index.div %lane, %c16 : index
+  %gw_g_na, %uw_g_na, %gw_v_na, %uw_v_na, %sm_na, %hc_na, %id_na, %q_na, %o_na = buffer.assume.noalias %gw_gtt, %uw_gtt, %gw_v, %uw_v, %slot_map, %hit_cnt, %topk_ids, %q8_in, %out_inter : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %smv = buffer.view %sm_na[%base] : buffer -> view<256xi32>
+  %hcv = buffer.view %hc_na[%base] : buffer -> view<256xi32>
+  %idv = buffer.view %id_na[%base] : buffer -> view<[%topk]xi32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%out_len]xf32>
+  %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
+  %eid_sm_i = scalar.andi %eid_i, %c255_i : i32
+  %eid = index.cast %eid_sm_i : i32 to index
+  %is0 = index.cmp eq, %lane, %c0 : index
+  %is_bx0 = index.cmp eq, %bx, %c0 : index
+  %is_sg0 = index.cmp eq, %subg, %c0 : index
+  %bx_sg0 = scalar.andi %is_bx0, %is_sg0 : i1
+  %do_cnt = scalar.andi %bx_sg0, %is0 : i1
+  scf.if %do_cnt {
+    %old = view.atomic.rmw<addi> %c1_i, %hcv[%eid] {ordering = relaxed, scope = device} : i32, view<256xi32> -> i32
+  }
+  %slot_i = view.load %smv[%eid] : view<256xi32> -> i32
+  %is_vram = scalar.cmpi sge, %slot_i, %z_i : i32
+  %slot = index.cast %slot_i : i32 to index
+  %use_id = scf.select %is_vram, %slot, %eid : index
+  %gw_use, %uw_use = scf.if %is_vram -> (buffer, buffer) {
+    scf.yield %gw_v_na, %uw_v_na : buffer, buffer
+  } else {
+    scf.yield %gw_g_na, %uw_g_na : buffer, buffer
+  }
+  %exp_rows = index.mul %use_id, %rows : index
+  %erow = index.add %exp_rows, %row : index
+  %rblk = index.mul %erow, %bpr : index
+  %gs, %us = scf.if %valid -> (f32, f32) {
+    %ga_f, %ua_f = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @mk_load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gd = func.call @mk_q4_k_sub16_dot(%gw_use, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %ud = func.call @mk_q4_k_sub16_dot(%uw_use, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    scf.yield %ga_f, %ua_f : f32, f32
+  } else {
+    scf.yield %zero, %zero : f32, f32
+  }
+  %gdot = kernel.subgroup.reduce<addf> %gs : f32
+  %udot = kernel.subgroup.reduce<addf> %us : f32
+  %do_st = scalar.andi %valid, %is0 : i1
+  scf.if %do_st {
+    %si = scalar.siluf %gdot : f32
+    %res = scalar.mulf %si, %udot : f32
+    %oy = index.mul %ey, %rows : index
+    %oi = index.add %oy, %row : index
+    view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+  }
+  kernel.return
+}
+
+kernel.def @fused_moe_gu_swiglu_q5_k_dp4a_hyb_cnt() {
+  %u = index.constant 1 : index
+  %rows = config.get @mk.gu_rows : index
+  %topk = config.get @mk.topk : index
+  %wg = config.get @mk.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %spw_m1 = index.sub %spw, %u : index
+  %rp = index.add %rows, %spw_m1 : index
+  %gx = index.div %rp, %spw : index
+  kernel.launch.config workgroups(%gx, %topk, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %slot_map: buffer, %hit_cnt: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %z_i = scalar.constant 0 : i32
+  %c1_i = scalar.constant 1 : i32
+  %c255_i = scalar.constant 255 : i32
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @mk.gu_rows : index
+  %bpr = config.get @mk.gu_bpr : index
+  %topk = config.get @mk.topk : index
+  %wg = config.get @mk.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %bpi = index.div %sg, %c16 : index
+  %out_len = index.mul %topk, %rows : index
+  %bx = kernel.workgroup.id<x> : index
+  %ey = kernel.workgroup.id<y> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %rbase = index.mul %bx, %spw : index
+  %row = index.add %rbase, %subg : index
+  %valid = index.cmp ult, %row, %rows : index
+  %sub = index.rem %lane, %c16 : index
+  %grp = index.div %sub, %c2 : index
+  %half = index.rem %sub, %c2 : index
+  %lblk = index.div %lane, %c16 : index
+  %gw_g_na, %uw_g_na, %gw_v_na, %uw_v_na, %sm_na, %hc_na, %id_na, %q_na, %o_na = buffer.assume.noalias %gw_gtt, %uw_gtt, %gw_v, %uw_v, %slot_map, %hit_cnt, %topk_ids, %q8_in, %out_inter : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %smv = buffer.view %sm_na[%base] : buffer -> view<256xi32>
+  %hcv = buffer.view %hc_na[%base] : buffer -> view<256xi32>
+  %idv = buffer.view %id_na[%base] : buffer -> view<[%topk]xi32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%out_len]xf32>
+  %eid_i = view.load %idv[%ey] : view<[%topk]xi32> -> i32
+  %eid_sm_i = scalar.andi %eid_i, %c255_i : i32
+  %eid = index.cast %eid_sm_i : i32 to index
+  %is0 = index.cmp eq, %lane, %c0 : index
+  %is_bx0 = index.cmp eq, %bx, %c0 : index
+  %is_sg0 = index.cmp eq, %subg, %c0 : index
+  %bx_sg0 = scalar.andi %is_bx0, %is_sg0 : i1
+  %do_cnt = scalar.andi %bx_sg0, %is0 : i1
+  scf.if %do_cnt {
+    %old = view.atomic.rmw<addi> %c1_i, %hcv[%eid] {ordering = relaxed, scope = device} : i32, view<256xi32> -> i32
+  }
+  %slot_i = view.load %smv[%eid] : view<256xi32> -> i32
+  %is_vram = scalar.cmpi sge, %slot_i, %z_i : i32
+  %slot = index.cast %slot_i : i32 to index
+  %use_id = scf.select %is_vram, %slot, %eid : index
+  %gw_use, %uw_use = scf.if %is_vram -> (buffer, buffer) {
+    scf.yield %gw_v_na, %uw_v_na : buffer, buffer
+  } else {
+    scf.yield %gw_g_na, %uw_g_na : buffer, buffer
+  }
+  %exp_rows = index.mul %use_id, %rows : index
+  %erow = index.add %exp_rows, %row : index
+  %rblk = index.mul %erow, %bpr : index
+  %gs, %us = scf.if %valid -> (f32, f32) {
+    %ga_f, %ua_f = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @mk_load_q8_1_chunk16(%q_na, %base, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gd = func.call @mk_q5_k_sub16_dot(%gw_use, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %ud = func.call @mk_q5_k_sub16_dot(%uw_use, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    scf.yield %ga_f, %ua_f : f32, f32
+  } else {
+    scf.yield %zero, %zero : f32, f32
+  }
+  %gdot = kernel.subgroup.reduce<addf> %gs : f32
+  %udot = kernel.subgroup.reduce<addf> %us : f32
+  %do_st = scalar.andi %valid, %is0 : i1
+  scf.if %do_st {
+    %si = scalar.siluf %gdot : f32
+    %res = scalar.mulf %si, %udot : f32
+    %oy = index.mul %ey, %rows : index
+    %oi = index.add %oy, %row : index
+    view.store %res, %ov[%oi] : f32, view<[%out_len]xf32>
+  }
+  kernel.return
+}
+
+// ===========================================================================
+// T=4 Hybrid VRAM/GTT Slot-Map Kernels (6) — GTT-HYB Phase 3 (MTP=3 verify_t4)
+// Combines *_dp4a_t4 batch indexing with *_dp4a_hyb[_cnt] slot-map branching.
+// ===========================================================================
+kernel.def @fused_moe_gu_swiglu_iq4_xs_dp4a_t4_hyb_cnt() {
+  %u = index.constant 1 : index
+  %rows = config.get @mk.gu_rows : index
+  %topk = config.get @mk.topk : index
+  %wg = config.get @mk.wg : index
+  %bt = config.get @mk.batch : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %spw_m1 = index.sub %spw, %u : index
+  %rp = index.add %rows, %spw_m1 : index
+  %gx = index.div %rp, %spw : index
+  kernel.launch.config workgroups(%gx, %topk, %bt) workgroup_size(%wg, %u, %u) : index
+} launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %pair_lut: buffer, %slot_map: buffer, %hit_cnt: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c256 = index.constant 256 : index
+  %lds_b = index.constant 512 : offset
+  %q8_blk_b = index.constant 36 : offset
+  %z_i = scalar.constant 0 : i32
+  %c1_i = scalar.constant 1 : i32
+  %c255_i = scalar.constant 255 : i32
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @mk.gu_rows : index
+  %bpr = config.get @mk.gu_bpr : index
+  %topk = config.get @mk.topk : index
+  %bt = config.get @mk.batch : index
+  %wg = config.get @mk.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %bpi = index.div %sg, %c16 : index
+  %out_len = index.mul %topk, %rows : index
+  %id_total = index.mul %bt, %topk : index
+  %o_total = index.mul %bt, %out_len : index
+  %q8_per_t = index.mul %bpr, %c8 : index
+  %q8_t_b = index.scale %q8_per_t, %q8_blk_b : index, offset -> offset
+  %bx = kernel.workgroup.id<x> : index
+  %ey = kernel.workgroup.id<y> : index
+  %tz = kernel.workgroup.id<z> : index
+  %q8_to = index.scale %tz, %q8_t_b : index, offset -> offset
+  %id_t = index.mul %tz, %topk : index
+  %o_t = index.mul %tz, %out_len : index
+  %tid = kernel.workitem.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %rbase = index.mul %bx, %spw : index
+  %row = index.add %rbase, %subg : index
+  %valid = index.cmp ult, %row, %rows : index
+  %ld2 = index.div %lane, %c2 : index
+  %grp = index.rem %ld2, %c8 : index
+  %half = index.rem %lane, %c2 : index
+  %lblk = index.div %lane, %c16 : index
+  %gw_g_na, %uw_g_na, %gw_v_na, %uw_v_na, %p_na, %sm_na, %hc_na, %id_na, %q_na, %o_na = buffer.assume.noalias %gw_gtt, %uw_gtt, %gw_v, %uw_v, %pair_lut, %slot_map, %hit_cnt, %topk_ids, %q8_in, %out_inter : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %g_pair = buffer.view %p_na[%base] : buffer -> view<256xi16>
+  %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %pair_v = buffer.view %lds[%base] : buffer -> view<256xi16>
+  scf.for %li = [%tid to %c256 step %wg] {
+    %pv_t = view.load %g_pair[%li] : view<256xi16> -> i16
+    view.store %pv_t, %pair_v[%li] : i16, view<256xi16>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %smv = buffer.view %sm_na[%base] : buffer -> view<256xi32>
+  %hcv = buffer.view %hc_na[%base] : buffer -> view<256xi32>
+  %idv = buffer.view %id_na[%base] : buffer -> view<[%id_total]xi32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%o_total]xf32>
+  %idi = index.add %id_t, %ey : index
+  %eid_i = view.load %idv[%idi] : view<[%id_total]xi32> -> i32
+  %eid_sm_i = scalar.andi %eid_i, %c255_i : i32
+  %eid = index.cast %eid_sm_i : i32 to index
+  %is0 = index.cmp eq, %lane, %c0 : index
+  %is_bx0 = index.cmp eq, %bx, %c0 : index
+  %is_sg0 = index.cmp eq, %subg, %c0 : index
+  %bx_sg0 = scalar.andi %is_bx0, %is_sg0 : i1
+  %do_cnt = scalar.andi %bx_sg0, %is0 : i1
+  scf.if %do_cnt {
+    %old = view.atomic.rmw<addi> %c1_i, %hcv[%eid] {ordering = relaxed, scope = device} : i32, view<256xi32> -> i32
+  }
+  %slot_i = view.load %smv[%eid] : view<256xi32> -> i32
+  %is_vram = scalar.cmpi sge, %slot_i, %z_i : i32
+  %slot = index.cast %slot_i : i32 to index
+  %use_id = scf.select %is_vram, %slot, %eid : index
+  %gw_use, %uw_use = scf.if %is_vram -> (buffer, buffer) {
+    scf.yield %gw_v_na, %uw_v_na : buffer, buffer
+  } else {
+    scf.yield %gw_g_na, %uw_g_na : buffer, buffer
+  }
+  %exp_rows = index.mul %use_id, %rows : index
+  %erow = index.add %exp_rows, %row : index
+  %rblk = index.mul %erow, %bpr : index
+  %gs, %us = scf.if %valid -> (f32, f32) {
+    %ga_f, %ua_f = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @mk_load_q8_1_chunk16(%q_na, %q8_to, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gd = func.call @mk_iq4_xs_chunk16_dot(%gw_use, %lb, %grp, %half, %pair_v, %qv, %qd) : (buffer, index, index, index, view<256xi16>, vector<16xi8>, f32) -> (f32)
+      %ud = func.call @mk_iq4_xs_chunk16_dot(%uw_use, %lb, %grp, %half, %pair_v, %qv, %qd) : (buffer, index, index, index, view<256xi16>, vector<16xi8>, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    scf.yield %ga_f, %ua_f : f32, f32
+  } else {
+    scf.yield %zero, %zero : f32, f32
+  }
+  %gdot = kernel.subgroup.reduce<addf> %gs : f32
+  %udot = kernel.subgroup.reduce<addf> %us : f32
+  %do_st = scalar.andi %valid, %is0 : i1
+  scf.if %do_st {
+    %si = scalar.siluf %gdot : f32
+    %res = scalar.mulf %si, %udot : f32
+    %oy = index.mul %ey, %rows : index
+    %oi0 = index.add %oy, %row : index
+    %oi = index.add %o_t, %oi0 : index
+    view.store %res, %ov[%oi] : f32, view<[%o_total]xf32>
+  }
+  kernel.return
+}
+
+kernel.def @fused_moe_down_combine_addsh_iq4_xs_dp4a_t4_hyb() {
+  %u = index.constant 1 : index
+  %rows = config.get @mk.dn_rows : index
+  %wg = config.get @mk.wg : index
+  %bt = config.get @mk.batch : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %spw_m1 = index.sub %spw, %u : index
+  %rp = index.add %rows, %spw_m1 : index
+  %gx = index.div %rp, %spw : index
+  kernel.launch.config workgroups(%gx, %bt, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%dw_gtt: buffer, %dw_v: buffer, %pair_lut: buffer, %slot_map: buffer, %topk_ids: buffer, %topk_w: buffer, %q8_inter: buffer, %sh_out: buffer, %out_y: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c256 = index.constant 256 : index
+  %lds_b = index.constant 512 : offset
+  %q8_blk_b = index.constant 36 : offset
+  %z_i = scalar.constant 0 : i32
+  %c255_i = scalar.constant 255 : i32
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @mk.dn_rows : index
+  %bpr = config.get @mk.dn_bpr : index
+  %topk = config.get @mk.topk : index
+  %bt = config.get @mk.batch : index
+  %wg = config.get @mk.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %id_total = index.mul %bt, %topk : index
+  %o_total = index.mul %bt, %rows : index
+  %q8_per_exp = index.mul %bpr, %c8 : index
+  %q8_exp_b = index.scale %q8_per_exp, %q8_blk_b : index, offset -> offset
+  %q8_t_b = index.scale %topk, %q8_exp_b : index, offset -> offset
+  %bx = kernel.workgroup.id<x> : index
+  %tz = kernel.workgroup.id<y> : index
+  %q8_to = index.scale %tz, %q8_t_b : index, offset -> offset
+  %id_t = index.mul %tz, %topk : index
+  %o_t = index.mul %tz, %rows : index
+  %tid = kernel.workitem.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %rbase = index.mul %bx, %spw : index
+  %row = index.add %rbase, %subg : index
+  %valid = index.cmp ult, %row, %rows : index
+  %ld2 = index.div %lane, %c2 : index
+  %grp = index.rem %ld2, %c8 : index
+  %half = index.rem %lane, %c2 : index
+  %bi = index.div %lane, %c16 : index
+  %q8b = index.madd %bi, %c8, %grp : index
+  %dw_g_na, %dw_v_na, %p_na, %sm_na, %id_na, %tw_na, %q_na, %sh_na, %o_na = buffer.assume.noalias %dw_gtt, %dw_v, %pair_lut, %slot_map, %topk_ids, %topk_w, %q8_inter, %sh_out, %out_y : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %g_pair = buffer.view %p_na[%base] : buffer -> view<256xi16>
+  %lds = buffer.alloca<workgroup> align(16) %lds_b : buffer
+  %pair_v = buffer.view %lds[%base] : buffer -> view<256xi16>
+  scf.for %li = [%tid to %c256 step %wg] {
+    %pv_t = view.load %g_pair[%li] : view<256xi16> -> i16
+    view.store %pv_t, %pair_v[%li] : i16, view<256xi16>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %smv = buffer.view %sm_na[%base] : buffer -> view<256xi32>
+  %idv = buffer.view %id_na[%base] : buffer -> view<[%id_total]xi32>
+  %twv = buffer.view %tw_na[%base] : buffer -> view<[%id_total]xf32>
+  %shv = buffer.view %sh_na[%base] : buffer -> view<[%o_total]xf32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%o_total]xf32>
+  %bi_ok = index.cmp ult, %bi, %bpr : index
+  %run_ok = scalar.andi %valid, %bi_ok : i1
+  %sum = scf.if %run_ok -> (f32) {
+    %sv = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+      %ei = index.add %id_t, %e : index
+      %eid_i = view.load %idv[%ei] : view<[%id_total]xi32> -> i32
+      %rw = view.load %twv[%ei] : view<[%id_total]xf32> -> f32
+      %eid_sm_i = scalar.andi %eid_i, %c255_i : i32
+      %eid = index.cast %eid_sm_i : i32 to index
+      %slot_i = view.load %smv[%eid] : view<256xi32> -> i32
+      %is_vram = scalar.cmpi sge, %slot_i, %z_i : i32
+      %slot = index.cast %slot_i : i32 to index
+      %use_id = scf.select %is_vram, %slot, %eid : index
+      %dw_use = scf.if %is_vram -> (buffer) {
+        scf.yield %dw_v_na : buffer
+      } else {
+        scf.yield %dw_g_na : buffer
+      }
+      %exp_rows = index.mul %use_id, %rows : index
+      %erow = index.add %exp_rows, %row : index
+      %rblk = index.mul %erow, %bpr : index
+      %lb = index.add %rblk, %bi : index
+      %eoff0 = index.scale %e, %q8_exp_b : index, offset -> offset
+      %eoff = index.add %q8_to, %eoff0 : offset
+      %qv, %qd = func.call @mk_load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %dt = func.call @mk_iq4_xs_chunk16_dot(%dw_use, %lb, %grp, %half, %pair_v, %qv, %qd) : (buffer, index, index, index, view<256xi16>, vector<16xi8>, f32) -> (f32)
+      %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
+      %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
+      scf.yield %en : f32
+    }
+    scf.yield %sv : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %dot = kernel.subgroup.reduce<addf> %sum : f32
+  %is0 = index.cmp eq, %lane, %c0 : index
+  %do_st = scalar.andi %valid, %is0 : i1
+  scf.if %do_st {
+    %ro = index.add %o_t, %row : index
+    %shv_r = view.load %shv[%ro] : view<[%o_total]xf32> -> f32
+    %tot_sh = scalar.addf %dot, %shv_r : f32
+    view.store %tot_sh, %ov[%ro] : f32, view<[%o_total]xf32>
+  }
+  kernel.return
+}
+
+kernel.def @fused_moe_gu_swiglu_q4_k_dp4a_t4_hyb_cnt() {
+  %u = index.constant 1 : index
+  %rows = config.get @mk.gu_rows : index
+  %topk = config.get @mk.topk : index
+  %wg = config.get @mk.wg : index
+  %bt = config.get @mk.batch : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %spw_m1 = index.sub %spw, %u : index
+  %rp = index.add %rows, %spw_m1 : index
+  %gx = index.div %rp, %spw : index
+  kernel.launch.config workgroups(%gx, %topk, %bt) workgroup_size(%wg, %u, %u) : index
+} launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %slot_map: buffer, %hit_cnt: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %q8_blk_b = index.constant 36 : offset
+  %z_i = scalar.constant 0 : i32
+  %c1_i = scalar.constant 1 : i32
+  %c255_i = scalar.constant 255 : i32
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @mk.gu_rows : index
+  %bpr = config.get @mk.gu_bpr : index
+  %topk = config.get @mk.topk : index
+  %bt = config.get @mk.batch : index
+  %wg = config.get @mk.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %bpi = index.div %sg, %c16 : index
+  %out_len = index.mul %topk, %rows : index
+  %id_total = index.mul %bt, %topk : index
+  %o_total = index.mul %bt, %out_len : index
+  %q8_per_t = index.mul %bpr, %c8 : index
+  %q8_t_b = index.scale %q8_per_t, %q8_blk_b : index, offset -> offset
+  %bx = kernel.workgroup.id<x> : index
+  %ey = kernel.workgroup.id<y> : index
+  %tz = kernel.workgroup.id<z> : index
+  %q8_to = index.scale %tz, %q8_t_b : index, offset -> offset
+  %id_t = index.mul %tz, %topk : index
+  %o_t = index.mul %tz, %out_len : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %rbase = index.mul %bx, %spw : index
+  %row = index.add %rbase, %subg : index
+  %valid = index.cmp ult, %row, %rows : index
+  %sub = index.rem %lane, %c16 : index
+  %grp = index.div %sub, %c2 : index
+  %half = index.rem %sub, %c2 : index
+  %lblk = index.div %lane, %c16 : index
+  %gw_g_na, %uw_g_na, %gw_v_na, %uw_v_na, %sm_na, %hc_na, %id_na, %q_na, %o_na = buffer.assume.noalias %gw_gtt, %uw_gtt, %gw_v, %uw_v, %slot_map, %hit_cnt, %topk_ids, %q8_in, %out_inter : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %smv = buffer.view %sm_na[%base] : buffer -> view<256xi32>
+  %hcv = buffer.view %hc_na[%base] : buffer -> view<256xi32>
+  %idv = buffer.view %id_na[%base] : buffer -> view<[%id_total]xi32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%o_total]xf32>
+  %idi = index.add %id_t, %ey : index
+  %eid_i = view.load %idv[%idi] : view<[%id_total]xi32> -> i32
+  %eid_sm_i = scalar.andi %eid_i, %c255_i : i32
+  %eid = index.cast %eid_sm_i : i32 to index
+  %is0 = index.cmp eq, %lane, %c0 : index
+  %is_bx0 = index.cmp eq, %bx, %c0 : index
+  %is_sg0 = index.cmp eq, %subg, %c0 : index
+  %bx_sg0 = scalar.andi %is_bx0, %is_sg0 : i1
+  %do_cnt = scalar.andi %bx_sg0, %is0 : i1
+  scf.if %do_cnt {
+    %old = view.atomic.rmw<addi> %c1_i, %hcv[%eid] {ordering = relaxed, scope = device} : i32, view<256xi32> -> i32
+  }
+  %slot_i = view.load %smv[%eid] : view<256xi32> -> i32
+  %is_vram = scalar.cmpi sge, %slot_i, %z_i : i32
+  %slot = index.cast %slot_i : i32 to index
+  %use_id = scf.select %is_vram, %slot, %eid : index
+  %gw_use, %uw_use = scf.if %is_vram -> (buffer, buffer) {
+    scf.yield %gw_v_na, %uw_v_na : buffer, buffer
+  } else {
+    scf.yield %gw_g_na, %uw_g_na : buffer, buffer
+  }
+  %exp_rows = index.mul %use_id, %rows : index
+  %erow = index.add %exp_rows, %row : index
+  %rblk = index.mul %erow, %bpr : index
+  %gs, %us = scf.if %valid -> (f32, f32) {
+    %ga_f, %ua_f = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @mk_load_q8_1_chunk16(%q_na, %q8_to, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gd = func.call @mk_q4_k_sub16_dot(%gw_use, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %ud = func.call @mk_q4_k_sub16_dot(%uw_use, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    scf.yield %ga_f, %ua_f : f32, f32
+  } else {
+    scf.yield %zero, %zero : f32, f32
+  }
+  %gdot = kernel.subgroup.reduce<addf> %gs : f32
+  %udot = kernel.subgroup.reduce<addf> %us : f32
+  %do_st = scalar.andi %valid, %is0 : i1
+  scf.if %do_st {
+    %si = scalar.siluf %gdot : f32
+    %res = scalar.mulf %si, %udot : f32
+    %oy = index.mul %ey, %rows : index
+    %oi0 = index.add %oy, %row : index
+    %oi = index.add %o_t, %oi0 : index
+    view.store %res, %ov[%oi] : f32, view<[%o_total]xf32>
+  }
+  kernel.return
+}
+
+kernel.def @fused_moe_down_combine_addsh_q4_k_dp4a_t4_hyb() {
+  %u = index.constant 1 : index
+  %rows = config.get @mk.dn_rows : index
+  %wg = config.get @mk.wg : index
+  %bt = config.get @mk.batch : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %spw_m1 = index.sub %spw, %u : index
+  %rp = index.add %rows, %spw_m1 : index
+  %gx = index.div %rp, %spw : index
+  kernel.launch.config workgroups(%gx, %bt, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%dw_gtt: buffer, %dw_v: buffer, %slot_map: buffer, %topk_ids: buffer, %topk_w: buffer, %q8_inter: buffer, %sh_out: buffer, %out_y: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %q8_blk_b = index.constant 36 : offset
+  %z_i = scalar.constant 0 : i32
+  %c255_i = scalar.constant 255 : i32
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @mk.dn_rows : index
+  %bpr = config.get @mk.dn_bpr : index
+  %topk = config.get @mk.topk : index
+  %bt = config.get @mk.batch : index
+  %wg = config.get @mk.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %id_total = index.mul %bt, %topk : index
+  %o_total = index.mul %bt, %rows : index
+  %q8_per_exp = index.mul %bpr, %c8 : index
+  %q8_exp_b = index.scale %q8_per_exp, %q8_blk_b : index, offset -> offset
+  %q8_t_b = index.scale %topk, %q8_exp_b : index, offset -> offset
+  %bx = kernel.workgroup.id<x> : index
+  %tz = kernel.workgroup.id<y> : index
+  %q8_to = index.scale %tz, %q8_t_b : index, offset -> offset
+  %id_t = index.mul %tz, %topk : index
+  %o_t = index.mul %tz, %rows : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %rbase = index.mul %bx, %spw : index
+  %row = index.add %rbase, %subg : index
+  %valid = index.cmp ult, %row, %rows : index
+  %sub = index.rem %lane, %c16 : index
+  %grp = index.div %sub, %c2 : index
+  %half = index.rem %sub, %c2 : index
+  %bi = index.div %lane, %c16 : index
+  %q8b = index.madd %bi, %c8, %grp : index
+  %dw_g_na, %dw_v_na, %sm_na, %id_na, %tw_na, %q_na, %sh_na, %o_na = buffer.assume.noalias %dw_gtt, %dw_v, %slot_map, %topk_ids, %topk_w, %q8_inter, %sh_out, %out_y : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %smv = buffer.view %sm_na[%base] : buffer -> view<256xi32>
+  %idv = buffer.view %id_na[%base] : buffer -> view<[%id_total]xi32>
+  %twv = buffer.view %tw_na[%base] : buffer -> view<[%id_total]xf32>
+  %shv = buffer.view %sh_na[%base] : buffer -> view<[%o_total]xf32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%o_total]xf32>
+  %bi_ok = index.cmp ult, %bi, %bpr : index
+  %run_ok = scalar.andi %valid, %bi_ok : i1
+  %sum = scf.if %run_ok -> (f32) {
+    %sv = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+      %ei = index.add %id_t, %e : index
+      %eid_i = view.load %idv[%ei] : view<[%id_total]xi32> -> i32
+      %rw = view.load %twv[%ei] : view<[%id_total]xf32> -> f32
+      %eid_sm_i = scalar.andi %eid_i, %c255_i : i32
+      %eid = index.cast %eid_sm_i : i32 to index
+      %slot_i = view.load %smv[%eid] : view<256xi32> -> i32
+      %is_vram = scalar.cmpi sge, %slot_i, %z_i : i32
+      %slot = index.cast %slot_i : i32 to index
+      %use_id = scf.select %is_vram, %slot, %eid : index
+      %dw_use = scf.if %is_vram -> (buffer) {
+        scf.yield %dw_v_na : buffer
+      } else {
+        scf.yield %dw_g_na : buffer
+      }
+      %exp_rows = index.mul %use_id, %rows : index
+      %erow = index.add %exp_rows, %row : index
+      %rblk = index.mul %erow, %bpr : index
+      %lb = index.add %rblk, %bi : index
+      %eoff0 = index.scale %e, %q8_exp_b : index, offset -> offset
+      %eoff = index.add %q8_to, %eoff0 : offset
+      %qv, %qd = func.call @mk_load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %dt = func.call @mk_q4_k_sub16_dot(%dw_use, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
+      %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
+      scf.yield %en : f32
+    }
+    scf.yield %sv : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %dot = kernel.subgroup.reduce<addf> %sum : f32
+  %is0 = index.cmp eq, %lane, %c0 : index
+  %do_st = scalar.andi %valid, %is0 : i1
+  scf.if %do_st {
+    %ro = index.add %o_t, %row : index
+    %shv_r = view.load %shv[%ro] : view<[%o_total]xf32> -> f32
+    %tot_sh = scalar.addf %dot, %shv_r : f32
+    view.store %tot_sh, %ov[%ro] : f32, view<[%o_total]xf32>
+  }
+  kernel.return
+}
+
+kernel.def @fused_moe_gu_swiglu_q5_k_dp4a_t4_hyb_cnt() {
+  %u = index.constant 1 : index
+  %rows = config.get @mk.gu_rows : index
+  %topk = config.get @mk.topk : index
+  %wg = config.get @mk.wg : index
+  %bt = config.get @mk.batch : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %spw_m1 = index.sub %spw, %u : index
+  %rp = index.add %rows, %spw_m1 : index
+  %gx = index.div %rp, %spw : index
+  kernel.launch.config workgroups(%gx, %topk, %bt) workgroup_size(%wg, %u, %u) : index
+} launch(%gw_gtt: buffer, %uw_gtt: buffer, %gw_v: buffer, %uw_v: buffer, %slot_map: buffer, %hit_cnt: buffer, %topk_ids: buffer, %q8_in: buffer, %out_inter: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %q8_blk_b = index.constant 36 : offset
+  %z_i = scalar.constant 0 : i32
+  %c1_i = scalar.constant 1 : i32
+  %c255_i = scalar.constant 255 : i32
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @mk.gu_rows : index
+  %bpr = config.get @mk.gu_bpr : index
+  %topk = config.get @mk.topk : index
+  %bt = config.get @mk.batch : index
+  %wg = config.get @mk.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %bpi = index.div %sg, %c16 : index
+  %out_len = index.mul %topk, %rows : index
+  %id_total = index.mul %bt, %topk : index
+  %o_total = index.mul %bt, %out_len : index
+  %q8_per_t = index.mul %bpr, %c8 : index
+  %q8_t_b = index.scale %q8_per_t, %q8_blk_b : index, offset -> offset
+  %bx = kernel.workgroup.id<x> : index
+  %ey = kernel.workgroup.id<y> : index
+  %tz = kernel.workgroup.id<z> : index
+  %q8_to = index.scale %tz, %q8_t_b : index, offset -> offset
+  %id_t = index.mul %tz, %topk : index
+  %o_t = index.mul %tz, %out_len : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %rbase = index.mul %bx, %spw : index
+  %row = index.add %rbase, %subg : index
+  %valid = index.cmp ult, %row, %rows : index
+  %sub = index.rem %lane, %c16 : index
+  %grp = index.div %sub, %c2 : index
+  %half = index.rem %sub, %c2 : index
+  %lblk = index.div %lane, %c16 : index
+  %gw_g_na, %uw_g_na, %gw_v_na, %uw_v_na, %sm_na, %hc_na, %id_na, %q_na, %o_na = buffer.assume.noalias %gw_gtt, %uw_gtt, %gw_v, %uw_v, %slot_map, %hit_cnt, %topk_ids, %q8_in, %out_inter : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %smv = buffer.view %sm_na[%base] : buffer -> view<256xi32>
+  %hcv = buffer.view %hc_na[%base] : buffer -> view<256xi32>
+  %idv = buffer.view %id_na[%base] : buffer -> view<[%id_total]xi32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%o_total]xf32>
+  %idi = index.add %id_t, %ey : index
+  %eid_i = view.load %idv[%idi] : view<[%id_total]xi32> -> i32
+  %eid_sm_i = scalar.andi %eid_i, %c255_i : i32
+  %eid = index.cast %eid_sm_i : i32 to index
+  %is0 = index.cmp eq, %lane, %c0 : index
+  %is_bx0 = index.cmp eq, %bx, %c0 : index
+  %is_sg0 = index.cmp eq, %subg, %c0 : index
+  %bx_sg0 = scalar.andi %is_bx0, %is_sg0 : i1
+  %do_cnt = scalar.andi %bx_sg0, %is0 : i1
+  scf.if %do_cnt {
+    %old = view.atomic.rmw<addi> %c1_i, %hcv[%eid] {ordering = relaxed, scope = device} : i32, view<256xi32> -> i32
+  }
+  %slot_i = view.load %smv[%eid] : view<256xi32> -> i32
+  %is_vram = scalar.cmpi sge, %slot_i, %z_i : i32
+  %slot = index.cast %slot_i : i32 to index
+  %use_id = scf.select %is_vram, %slot, %eid : index
+  %gw_use, %uw_use = scf.if %is_vram -> (buffer, buffer) {
+    scf.yield %gw_v_na, %uw_v_na : buffer, buffer
+  } else {
+    scf.yield %gw_g_na, %uw_g_na : buffer, buffer
+  }
+  %exp_rows = index.mul %use_id, %rows : index
+  %erow = index.add %exp_rows, %row : index
+  %rblk = index.mul %erow, %bpr : index
+  %gs, %us = scf.if %valid -> (f32, f32) {
+    %ga_f, %ua_f = scf.for %bi = [%lblk to %bpr step %bpi](%ga = %zero : f32, %ua = %zero : f32) -> (f32, f32) {
+      %lb = index.add %rblk, %bi : index
+      %bi8 = index.mul %bi, %c8 : index
+      %q8b = index.add %bi8, %grp : index
+      %qv, %qd = func.call @mk_load_q8_1_chunk16(%q_na, %q8_to, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %gd = func.call @mk_q5_k_sub16_dot(%gw_use, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %ud = func.call @mk_q5_k_sub16_dot(%uw_use, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %gn = scalar.addf<reassoc|contract> %ga, %gd : f32
+      %un = scalar.addf<reassoc|contract> %ua, %ud : f32
+      scf.yield %gn, %un : f32, f32
+    }
+    scf.yield %ga_f, %ua_f : f32, f32
+  } else {
+    scf.yield %zero, %zero : f32, f32
+  }
+  %gdot = kernel.subgroup.reduce<addf> %gs : f32
+  %udot = kernel.subgroup.reduce<addf> %us : f32
+  %do_st = scalar.andi %valid, %is0 : i1
+  scf.if %do_st {
+    %si = scalar.siluf %gdot : f32
+    %res = scalar.mulf %si, %udot : f32
+    %oy = index.mul %ey, %rows : index
+    %oi0 = index.add %oy, %row : index
+    %oi = index.add %o_t, %oi0 : index
+    view.store %res, %ov[%oi] : f32, view<[%o_total]xf32>
+  }
+  kernel.return
+}
+
+kernel.def @fused_moe_down_combine_addsh_q5_k_dp4a_t4_hyb() {
+  %u = index.constant 1 : index
+  %rows = config.get @mk.dn_rows : index
+  %wg = config.get @mk.wg : index
+  %bt = config.get @mk.batch : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %spw_m1 = index.sub %spw, %u : index
+  %rp = index.add %rows, %spw_m1 : index
+  %gx = index.div %rp, %spw : index
+  kernel.launch.config workgroups(%gx, %bt, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%dw_gtt: buffer, %dw_v: buffer, %slot_map: buffer, %topk_ids: buffer, %topk_w: buffer, %q8_inter: buffer, %sh_out: buffer, %out_y: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %q8_blk_b = index.constant 36 : offset
+  %z_i = scalar.constant 0 : i32
+  %c255_i = scalar.constant 255 : i32
+  %zero = scalar.constant 0.0 : f32
+  %rows = config.get @mk.dn_rows : index
+  %bpr = config.get @mk.dn_bpr : index
+  %topk = config.get @mk.topk : index
+  %bt = config.get @mk.batch : index
+  %wg = config.get @mk.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %id_total = index.mul %bt, %topk : index
+  %o_total = index.mul %bt, %rows : index
+  %q8_per_exp = index.mul %bpr, %c8 : index
+  %q8_exp_b = index.scale %q8_per_exp, %q8_blk_b : index, offset -> offset
+  %q8_t_b = index.scale %topk, %q8_exp_b : index, offset -> offset
+  %bx = kernel.workgroup.id<x> : index
+  %tz = kernel.workgroup.id<y> : index
+  %q8_to = index.scale %tz, %q8_t_b : index, offset -> offset
+  %id_t = index.mul %tz, %topk : index
+  %o_t = index.mul %tz, %rows : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %rbase = index.mul %bx, %spw : index
+  %row = index.add %rbase, %subg : index
+  %valid = index.cmp ult, %row, %rows : index
+  %sub = index.rem %lane, %c16 : index
+  %grp = index.div %sub, %c2 : index
+  %half = index.rem %sub, %c2 : index
+  %bi = index.div %lane, %c16 : index
+  %q8b = index.madd %bi, %c8, %grp : index
+  %dw_g_na, %dw_v_na, %sm_na, %id_na, %tw_na, %q_na, %sh_na, %o_na = buffer.assume.noalias %dw_gtt, %dw_v, %slot_map, %topk_ids, %topk_w, %q8_inter, %sh_out, %out_y : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %smv = buffer.view %sm_na[%base] : buffer -> view<256xi32>
+  %idv = buffer.view %id_na[%base] : buffer -> view<[%id_total]xi32>
+  %twv = buffer.view %tw_na[%base] : buffer -> view<[%id_total]xf32>
+  %shv = buffer.view %sh_na[%base] : buffer -> view<[%o_total]xf32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%o_total]xf32>
+  %bi_ok = index.cmp ult, %bi, %bpr : index
+  %run_ok = scalar.andi %valid, %bi_ok : i1
+  %sum = scf.if %run_ok -> (f32) {
+    %sv = scf.for %e = [%c0 to %topk step %c1](%ea = %zero : f32) -> (f32) {
+      %ei = index.add %id_t, %e : index
+      %eid_i = view.load %idv[%ei] : view<[%id_total]xi32> -> i32
+      %rw = view.load %twv[%ei] : view<[%id_total]xf32> -> f32
+      %eid_sm_i = scalar.andi %eid_i, %c255_i : i32
+      %eid = index.cast %eid_sm_i : i32 to index
+      %slot_i = view.load %smv[%eid] : view<256xi32> -> i32
+      %is_vram = scalar.cmpi sge, %slot_i, %z_i : i32
+      %slot = index.cast %slot_i : i32 to index
+      %use_id = scf.select %is_vram, %slot, %eid : index
+      %dw_use = scf.if %is_vram -> (buffer) {
+        scf.yield %dw_v_na : buffer
+      } else {
+        scf.yield %dw_g_na : buffer
+      }
+      %exp_rows = index.mul %use_id, %rows : index
+      %erow = index.add %exp_rows, %row : index
+      %rblk = index.mul %erow, %bpr : index
+      %lb = index.add %rblk, %bi : index
+      %eoff0 = index.scale %e, %q8_exp_b : index, offset -> offset
+      %eoff = index.add %q8_to, %eoff0 : offset
+      %qv, %qd = func.call @mk_load_q8_1_chunk16(%q_na, %eoff, %q8b, %half) : (buffer, offset, index, index) -> (vector<16xi8>, f32)
+      %dt = func.call @mk_q5_k_sub16_dot(%dw_use, %lb, %sub, %qv, %qd) : (buffer, index, index, vector<16xi8>, f32) -> (f32)
+      %wdt = scalar.mulf<reassoc|contract> %dt, %rw : f32
+      %en = scalar.addf<reassoc|contract> %ea, %wdt : f32
+      scf.yield %en : f32
+    }
+    scf.yield %sv : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %dot = kernel.subgroup.reduce<addf> %sum : f32
+  %is0 = index.cmp eq, %lane, %c0 : index
+  %do_st = scalar.andi %valid, %is0 : i1
+  scf.if %do_st {
+    %ro = index.add %o_t, %row : index
+    %shv_r = view.load %shv[%ro] : view<[%o_total]xf32> -> f32
+    %tot_sh = scalar.addf %dot, %shv_r : f32
+    view.store %tot_sh, %ov[%ro] : f32, view<[%o_total]xf32>
+  }
+  kernel.return
+}

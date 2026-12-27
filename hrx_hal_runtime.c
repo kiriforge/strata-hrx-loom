@@ -67,6 +67,23 @@ static iree_status_t hrx_hal_sem_wait_hybrid(iree_hal_semaphore_t* sem, uint64_t
                                  IREE_ASYNC_WAIT_FLAG_NONE);
 }
 
+static int hrx_hal_fast_sync_io(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* ef = getenv("STRATA_HRX_HAL_FAST_UPLOAD");
+    cached = (ef && ef[0] != '\0') ? (atoi(ef) != 0 ? 1 : 0) : 1;
+  }
+  return cached;
+}
+
+static iree_status_t hrx_hal_sync_wait_sz(iree_hal_semaphore_t* sem, uint64_t val, size_t byte_size) {
+  if (hrx_hal_fast_sync_io() && byte_size <= (1u << 20)) {
+    return hrx_hal_sem_wait_hybrid(sem, val);
+  }
+  return iree_hal_semaphore_wait(sem, val, iree_infinite_timeout(),
+                                 IREE_ASYNC_WAIT_FLAG_NONE);
+}
+
 static void write_err(char* err_buf, size_t err_cap, const char* msg) {
   if (!err_buf || err_cap == 0) return;
   snprintf(err_buf, err_cap, "%s", msg ? msg : "unknown error");
@@ -1236,12 +1253,14 @@ int hrx_hal_buffer_upload(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
   }
   uint64_t val = 1;
   iree_hal_semaphore_list_t sig = {1, &sem, &val};
-  st = iree_hal_queue_upload_linear(rt->transfer_queue,
+  iree_hal_queue_t* q = (hrx_hal_fast_sync_io() && rt->dispatch_queue_has_transfer)
+                            ? rt->dispatch_queue
+                            : rt->transfer_queue;
+  st = iree_hal_queue_upload_linear(q,
                                     iree_hal_semaphore_list_empty(), sig, src,
                                     buf->handle, 0, byte_size, NULL);
   if (iree_status_is_ok(st)) {
-    st = iree_hal_semaphore_wait(sem, 1, iree_infinite_timeout(),
-                                 IREE_ASYNC_WAIT_FLAG_NONE);
+    st = hrx_hal_sync_wait_sz(sem, 1, byte_size);
   }
   iree_hal_semaphore_release(sem);
   if (!iree_status_is_ok(st)) {
@@ -1269,12 +1288,14 @@ int hrx_hal_buffer_download(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
   }
   uint64_t val = 1;
   iree_hal_semaphore_list_t sig = {1, &sem, &val};
-  st = iree_hal_queue_download_linear(rt->transfer_queue,
+  iree_hal_queue_t* q = (hrx_hal_fast_sync_io() && rt->dispatch_queue_has_transfer)
+                            ? rt->dispatch_queue
+                            : rt->transfer_queue;
+  st = iree_hal_queue_download_linear(q,
                                       iree_hal_semaphore_list_empty(), sig,
                                       buf->handle, 0, dst, byte_size, NULL);
   if (iree_status_is_ok(st)) {
-    st = iree_hal_semaphore_wait(sem, 1, iree_infinite_timeout(),
-                                 IREE_ASYNC_WAIT_FLAG_NONE);
+    st = hrx_hal_sync_wait_sz(sem, 1, byte_size);
   }
   iree_hal_semaphore_release(sem);
   if (!iree_status_is_ok(st)) {
@@ -1474,12 +1495,14 @@ int hrx_hal_buffer_upload_slice(hrx_hal_runtime_t* rt, hrx_hal_buffer_t* buf,
   }
   uint64_t val = 1;
   iree_hal_semaphore_list_t sig = {1, &sem, &val};
-  st = iree_hal_queue_upload_linear(rt->transfer_queue,
+  iree_hal_queue_t* q = (hrx_hal_fast_sync_io() && rt->dispatch_queue_has_transfer)
+                            ? rt->dispatch_queue
+                            : rt->transfer_queue;
+  st = iree_hal_queue_upload_linear(q,
                                     iree_hal_semaphore_list_empty(), sig, src,
                                     buf->handle, dst_offset, byte_size, NULL);
   if (iree_status_is_ok(st)) {
-    st = iree_hal_semaphore_wait(sem, 1, iree_infinite_timeout(),
-                                 IREE_ASYNC_WAIT_FLAG_NONE);
+    st = hrx_hal_sync_wait_sz(sem, 1, byte_size);
   }
   iree_hal_semaphore_release(sem);
   if (!iree_status_is_ok(st)) {
@@ -1515,8 +1538,11 @@ int hrx_hal_buffer_copy_slice(hrx_hal_runtime_t* rt,
   }
   iree_hal_command_buffer_t* cmd = NULL;
   iree_hal_semaphore_t* sem = NULL;
+  iree_hal_queue_t* copy_q = (hrx_hal_fast_sync_io() && rt->dispatch_queue_has_transfer)
+                                 ? rt->dispatch_queue
+                                 : rt->transfer_queue;
   iree_status_t st = iree_hal_command_buffer_create(
-      iree_hal_queue_family(rt->transfer_queue),
+      iree_hal_queue_family(copy_q),
       IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT,
       IREE_HAL_COMMAND_CATEGORY_TRANSFER, /*binding_capacity=*/0, &cmd);
   if (!iree_status_is_ok(st)) {
@@ -1548,7 +1574,87 @@ int hrx_hal_buffer_copy_slice(hrx_hal_runtime_t* rt,
   }
   uint64_t val = 1;
   iree_hal_semaphore_list_t sig = {1, &sem, &val};
-  st = iree_hal_queue_execute(rt->transfer_queue,
+  st = iree_hal_queue_execute(copy_q,
+                              iree_hal_semaphore_list_empty(), sig, cmd,
+                              iree_hal_buffer_binding_table_empty(),
+                              IREE_HAL_QUEUE_EXECUTE_FLAG_NONE);
+  if (iree_status_is_ok(st)) {
+    st = hrx_hal_sync_wait_sz(sem, 1, byte_size);
+  }
+  iree_hal_semaphore_release(sem);
+  iree_hal_command_buffer_release(cmd);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "buffer_copy_slice", err_buf, err_cap);
+  }
+  return 0;
+}
+
+int hrx_hal_buffer_copy_slices_batch(hrx_hal_runtime_t* rt,
+                                     const hrx_hal_copy_slice_t* copies,
+                                     size_t count,
+                                     char* err_buf,
+                                     size_t err_cap) {
+  if (!rt) {
+    write_err(err_buf, err_cap, "hrx_hal_buffer_copy_slices_batch: NULL rt");
+    return -1;
+  }
+  if (count == 0) return 0;
+  if (!copies) {
+    write_err(err_buf, err_cap, "hrx_hal_buffer_copy_slices_batch: NULL copies");
+    return -1;
+  }
+  size_t total_bytes = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (copies[i].byte_size == 0) continue;
+    if (validate_buf_range(copies[i].dst, copies[i].dst_offset, copies[i].byte_size,
+                           "copy_slices_batch(dst)", err_buf, err_cap) != 0 ||
+        validate_buf_range(copies[i].src, copies[i].src_offset, copies[i].byte_size,
+                           "copy_slices_batch(src)", err_buf, err_cap) != 0) {
+      return -1;
+    }
+    total_bytes += copies[i].byte_size;
+  }
+  if (total_bytes == 0) return 0;
+  iree_hal_queue_t* copy_q = (hrx_hal_fast_sync_io() && rt->dispatch_queue_has_transfer)
+                                 ? rt->dispatch_queue
+                                 : rt->transfer_queue;
+  iree_hal_command_buffer_t* cmd = NULL;
+  iree_hal_semaphore_t* sem = NULL;
+  iree_status_t st = iree_hal_command_buffer_create(
+      iree_hal_queue_family(copy_q),
+      IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT,
+      IREE_HAL_COMMAND_CATEGORY_TRANSFER, /*binding_capacity=*/0, &cmd);
+  if (!iree_status_is_ok(st)) {
+    return fail_status(st, "cmd_create_copy_batch", err_buf, err_cap);
+  }
+  st = iree_hal_semaphore_create(
+      rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
+      IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &sem);
+  if (!iree_status_is_ok(st)) {
+    iree_hal_command_buffer_release(cmd);
+    return fail_status(st, "sem_create_copy_batch", err_buf, err_cap);
+  }
+  st = iree_hal_command_buffer_begin(cmd);
+  for (size_t i = 0; i < count && iree_status_is_ok(st); ++i) {
+    if (copies[i].byte_size == 0) continue;
+    iree_hal_buffer_ref_t src_ref =
+        iree_hal_make_buffer_ref(copies[i].src->handle, copies[i].src_offset, copies[i].byte_size);
+    iree_hal_buffer_ref_t dst_ref =
+        iree_hal_make_buffer_ref(copies[i].dst->handle, copies[i].dst_offset, copies[i].byte_size);
+    st = iree_hal_command_buffer_copy_buffer_linear(
+        cmd, src_ref, dst_ref, IREE_HAL_COPY_FLAG_NONE);
+  }
+  if (iree_status_is_ok(st)) {
+    st = iree_hal_command_buffer_end(cmd);
+  }
+  if (!iree_status_is_ok(st)) {
+    iree_hal_semaphore_release(sem);
+    iree_hal_command_buffer_release(cmd);
+    return fail_status(st, "cmd_record_copy_batch", err_buf, err_cap);
+  }
+  uint64_t val = 1;
+  iree_hal_semaphore_list_t sig = {1, &sem, &val};
+  st = iree_hal_queue_execute(copy_q,
                               iree_hal_semaphore_list_empty(), sig, cmd,
                               iree_hal_buffer_binding_table_empty(),
                               IREE_HAL_QUEUE_EXECUTE_FLAG_NONE);
@@ -1559,7 +1665,7 @@ int hrx_hal_buffer_copy_slice(hrx_hal_runtime_t* rt,
   iree_hal_semaphore_release(sem);
   iree_hal_command_buffer_release(cmd);
   if (!iree_status_is_ok(st)) {
-    return fail_status(st, "buffer_copy_slice", err_buf, err_cap);
+    return fail_status(st, "buffer_copy_slices_batch", err_buf, err_cap);
   }
   return 0;
 }
@@ -1755,7 +1861,8 @@ int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
                              const hrx_hal_host_write_t* writes, size_t write_count,
                              hrx_hal_buffer_t* read_buffer, void* read_dst, size_t read_size,
                              char* err_buf, size_t err_cap) {
-  if (!rt || !c || !writes || !write_count || write_count > HRX_HAL_MAX_HOST_WRITES || !read_dst || !read_size) {
+  if (!rt || !c || !writes || !write_count || write_count > HRX_HAL_MAX_HOST_WRITES ||
+      (read_size > 0 && (!read_buffer || !read_dst))) {
     write_err(err_buf, err_cap, "hrx_hal_cmdbuf_submit_io: invalid argument");
     return -1;
   }
@@ -1782,9 +1889,10 @@ int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
     ops[i].upload.target_offset = 0;
     ops[i].upload.region = &regions[i];
   }
-  if (validate_buf_range(read_buffer, 0, read_size, "hrx_hal_cmdbuf_submit_io(read)", err_buf, err_cap) != 0) return -1;
+  if (read_size > 0 &&
+      validate_buf_range(read_buffer, 0, read_size, "hrx_hal_cmdbuf_submit_io(read)", err_buf, err_cap) != 0) return -1;
 
-  // upload (v1) -> execute (v2) -> download (v3); default (NULL) transfer barriers keep system visibility on both ends.
+  // upload (v1) -> execute (v2) [-> download (v3)]; default (NULL) transfer barriers keep system visibility on both ends.
   // Use dispatch_queue for per-token synchronous IO when STRATA_HRX_IO_SAME_QUEUE=1 (default) to avoid
   // 2 cross-queue semaphore handoffs (~0.68 ms/tok on Muse-30B-IQ3_XXS) while keeping transfer_queue distinct for async H2D streaming.
   static int io_same_queue_cached = -1;
@@ -1807,14 +1915,15 @@ int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
     st = iree_hal_queue_execute(rt->dispatch_queue, s1, s2, c->cmd,
                                 iree_hal_buffer_binding_table_empty(), IREE_HAL_QUEUE_EXECUTE_FLAG_NONE);
   }
-  if (iree_status_is_ok(st)) {
+  if (iree_status_is_ok(st) && read_size > 0) {
     accepted = v2;
     stage = "io_download";
     st = iree_hal_queue_download_linear(io_q, s2, s3, read_buffer->handle, 0, read_dst, read_size, NULL);
   }
   if (iree_status_is_ok(st)) {
-    c->timeline = v3;
-    c->io_pending = v3;
+    uint64_t done_v = (read_size > 0) ? v3 : v2;
+    c->timeline = done_v;
+    c->io_pending = done_v;
     return 0;
   }
   // Failed enqueue: the caller's host ranges stay borrowed until the last accepted operation retires.
@@ -1894,8 +2003,11 @@ int hrx_hal_sem_wait(hrx_hal_sem_t* sem, uint64_t val,
     write_err(err_buf, err_cap, "hrx_hal_sem_wait: NULL semaphore");
     return -1;
   }
-  iree_status_t st = iree_hal_semaphore_wait(
-      sem->handle, val, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE);
+  iree_status_t st = hrx_hal_fast_sync_io()
+                         ? hrx_hal_sem_wait_hybrid(sem->handle, val)
+                         : iree_hal_semaphore_wait(
+                               sem->handle, val, iree_infinite_timeout(),
+                               IREE_ASYNC_WAIT_FLAG_NONE);
   if (!iree_status_is_ok(st)) {
     return fail_status(st, "hrx_hal_sem_wait", err_buf, err_cap);
   }
