@@ -353,7 +353,7 @@ inline size_t dt_type_block_elems(uint32_t t) {
     case 0: case 1: case 30: return 1;            // F32, F16, BF16
     case 2: case 3: case 6: case 7: case 8: case 20: case 39: return 32; // Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4
     case 11: case 12: case 13: case 14:           // Q3_K, Q4_K, Q5_K, Q6_K
-    case 16: case 18: case 21: case 22: case 23: return 256; // IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS
+    case 16: case 17: case 18: case 21: case 22: case 23: return 256; // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS
     default: return 0;
   }
 }
@@ -373,6 +373,7 @@ inline size_t dt_type_block_bytes(uint32_t t) {
     case 13: return 176; // Q5_K
     case 14: return 210; // Q6_K
     case 16: return 66;  // IQ2_XXS
+    case 17: return 74;  // IQ2_XS
     case 18: return 98;  // IQ3_XXS
     case 21: return 110; // IQ3_S
     case 22: return 82;  // IQ2_S
@@ -1795,6 +1796,7 @@ struct DenseTransformerEngine {
   // Quant LUT (IQ4_XS always allocated; IQ3/IQ2 grids lazily allocated when needed)
   hrx_hal_buffer_t* b_iq4xs_pair = nullptr;
   hrx_hal_buffer_t* b_iq2xxs_grid = nullptr;
+  hrx_hal_buffer_t* b_iq2xs_grid = nullptr;
   hrx_hal_buffer_t* b_iq3xxs_grid = nullptr;
   hrx_hal_buffer_t* b_iq3s_grid = nullptr;
   hrx_hal_buffer_t* b_iq2s_grid = nullptr;
@@ -3648,7 +3650,11 @@ struct DenseTransformerEngine {
       case 8:  return "dm_moe_proj_q8_0";
       case 2:  return "dm_moe_proj_q4_0";
       case 16: return "dm_moe_proj_iq2_xxs";
+      case 17: return "dm_moe_proj_iq2_xs";
       case 18: return "dm_moe_proj_iq3_xxs";
+      case 21: return "dm_moe_proj_iq3_s";
+      case 22: return "dm_moe_proj_iq2_s";
+      case 23: return "dm_moe_proj_iq4_xs";
       case 39: return "dm_moe_proj_mxfp4";
       case 1:  return "dm_moe_proj_f16";
       case 0:  return "dm_moe_proj_f32";
@@ -3662,7 +3668,11 @@ struct DenseTransformerEngine {
       case 8:  return "dm_moe_down_combine_q8_0";
       case 2:  return "dm_moe_down_combine_q4_0";
       case 16: return "dm_moe_down_combine_iq2_xxs";
+      case 17: return "dm_moe_down_combine_iq2_xs";
       case 18: return "dm_moe_down_combine_iq3_xxs";
+      case 21: return "dm_moe_down_combine_iq3_s";
+      case 22: return "dm_moe_down_combine_iq2_s";
+      case 23: return "dm_moe_down_combine_iq4_xs";
       case 39: return "dm_moe_down_combine_mxfp4";
       case 1:  return "dm_moe_down_combine_f16";
       case 0:  return "dm_moe_down_combine_f32";
@@ -3755,9 +3765,24 @@ struct DenseTransformerEngine {
         if (!b_iq2xxs_grid) b_iq2xxs_grid = upload_new_vram(kIq2xxsGridU32, sizeof(kIq2xxsGridU32));
         return b_iq2xxs_grid;
       }
+      if (type == 17) {
+        if (!b_iq2xs_grid) b_iq2xs_grid = upload_new_vram(kIq2xsGridU32, sizeof(kIq2xsGridU32));
+        return b_iq2xs_grid;
+      }
       if (type == 18) {
         if (!b_iq3xxs_grid) b_iq3xxs_grid = upload_new_vram(kIq3xxsGridU32, sizeof(kIq3xxsGridU32));
         return b_iq3xxs_grid;
+      }
+      if (type == 21) {
+        if (!b_iq3s_grid) b_iq3s_grid = upload_new_vram(kIq3sGridU32, sizeof(kIq3sGridU32));
+        return b_iq3s_grid;
+      }
+      if (type == 22) {
+        if (!b_iq2s_grid) b_iq2s_grid = upload_new_vram(kIq2sGridU32, sizeof(kIq2sGridU32));
+        return b_iq2s_grid;
+      }
+      if (type == 23) {
+        return b_iq4xs_pair;
       }
       return nullptr;
     };
