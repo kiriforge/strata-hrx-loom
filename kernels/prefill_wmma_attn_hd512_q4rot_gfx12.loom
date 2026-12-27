@@ -2,7 +2,7 @@
 // Arch-specific module (*_gfx12.loom); skipped on non-gfx12 targets by verify_gate.py.
 // BR=32, BC=64, wg=256 (8 Wave32 = 2x4), O[32, 512] kept in F32 registers.
 // Q and K are already FWHT-128 rotated; V is FWHT-128 rotated in Q4_0 cache.
-// After online softmax finishes, applies one inverse FWHT-128 per 128-elem chunk in reused kv_lds (8192 B / 9216 B).
+// After online softmax finishes, applies one inverse FWHT-128 per 128-elem chunk in reused kv_lds (8448 B padded / 9216 B).
 
 amdgpu.target<gfx12-generic> @rdna4_w32 {subgroup_size = 32}
 
@@ -166,28 +166,28 @@ func.def inline @wq512_phase_c_step64(
   func.return %oa_out, %ob_out : vector<4xf32>, vector<4xf32>
 }
 
-// One XOR butterfly stage inside a 128-element row in view<16x128xf32> (2 rows processed in parallel by 256 threads).
-func.def inline @wq512_fwht_stage(%wv: view<16x128xf32>, %r: index, %c: index, %loc: i32, %s: i32) {
+// One XOR butterfly stage inside a 128-element row in view<16x132xf32> (2 rows processed in parallel by 256 threads).
+func.def inline @wq512_fwht_stage(%wv: view<16x132xf32>, %r: index, %c: index, %loc: i32, %s: i32) {
   %c0_i = scalar.constant 0 : i32
   %p_i = scalar.xori %loc, %s : i32
   %p_raw = index.cast %p_i : i32 to index
   %p = index.assume %p_raw [ge(%p_raw, 0), lt(%p_raw, 128)] : index
-  %a = view.load %wv[%r, %c] : view<16x128xf32> -> f32
-  %b = view.load %wv[%r, %p] : view<16x128xf32> -> f32
+  %a = view.load %wv[%r, %c] : view<16x132xf32> -> f32
+  %b = view.load %wv[%r, %p] : view<16x132xf32> -> f32
   %bit = scalar.andi %loc, %s : i32
   %is_hi = scalar.cmpi ne, %bit, %c0_i : i32
   %sum = scalar.addf %a, %b : f32
   %dif = scalar.subf %b, %a : f32
   %res = scf.select %is_hi, %dif, %sum : f32
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  view.store %res, %wv[%r, %c] : f32, view<16x128xf32>
+  view.store %res, %wv[%r, %c] : f32, view<16x132xf32>
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   func.return
 }
 
 // Inverse FWHT-128 on one 16x128 block in wv, normalize by ml_lv[row_base + r, 1] * 1/sqrt(128), and write f16 to out.
 func.def inline @wq512_fwht_and_store_chunk128(
-    %wv: view<16x128xf32>, %ml_lv: view<32x3xf32>, %o_na: buffer,
+    %wv: view<16x132xf32>, %ml_lv: view<32x3xf32>, %o_na: buffer,
     %max_m: index, %nh: index, %hd: index, %h: index, %q_base: index, %ma: index,
     %row_off: index, %col_base: index, %tid: index,
     %sg_m: index, %row0: index, %row1: index, %col_a: index, %col_b: index,
@@ -215,10 +215,10 @@ func.def inline @wq512_fwht_and_store_chunk128(
     %r0_l = index.assume %r0_l_raw [ge(%r0_l_raw, 0), lt(%r0_l_raw, 16)] : index
     %r1_l_raw = index.sub %row1, %row_off : index
     %r1_l = index.assume %r1_l_raw [ge(%r1_l_raw, 0), lt(%r1_l_raw, 16)] : index
-    vector.store %fa0, %wv[%r0_l, %col_a] : vector<4xf32>, view<16x128xf32>
-    vector.store %fa1, %wv[%r0_l, %col_b] : vector<4xf32>, view<16x128xf32>
-    vector.store %fb0, %wv[%r1_l, %col_a] : vector<4xf32>, view<16x128xf32>
-    vector.store %fb1, %wv[%r1_l, %col_b] : vector<4xf32>, view<16x128xf32>
+    vector.store %fa0, %wv[%r0_l, %col_a] : vector<4xf32>, view<16x132xf32>
+    vector.store %fa1, %wv[%r0_l, %col_b] : vector<4xf32>, view<16x132xf32>
+    vector.store %fb0, %wv[%r1_l, %col_a] : vector<4xf32>, view<16x132xf32>
+    vector.store %fb1, %wv[%r1_l, %col_b] : vector<4xf32>, view<16x132xf32>
   }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
@@ -230,20 +230,20 @@ func.def inline @wq512_fwht_and_store_chunk128(
   scf.for %rr = [%c0 to %c16 step %c2] {
     %rl_raw = index.add %rr, %r_loc : index
     %rl = index.assume %rl_raw [ge(%rl_raw, 0), lt(%rl_raw, 16)] : index
-    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s1) : (view<16x128xf32>, index, index, i32, i32) -> ()
-    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s2) : (view<16x128xf32>, index, index, i32, i32) -> ()
-    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s4) : (view<16x128xf32>, index, index, i32, i32) -> ()
-    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s8) : (view<16x128xf32>, index, index, i32, i32) -> ()
-    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s16) : (view<16x128xf32>, index, index, i32, i32) -> ()
-    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s32) : (view<16x128xf32>, index, index, i32, i32) -> ()
-    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s64) : (view<16x128xf32>, index, index, i32, i32) -> ()
+    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s1) : (view<16x132xf32>, index, index, i32, i32) -> ()
+    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s2) : (view<16x132xf32>, index, index, i32, i32) -> ()
+    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s4) : (view<16x132xf32>, index, index, i32, i32) -> ()
+    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s8) : (view<16x132xf32>, index, index, i32, i32) -> ()
+    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s16) : (view<16x132xf32>, index, index, i32, i32) -> ()
+    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s32) : (view<16x132xf32>, index, index, i32, i32) -> ()
+    func.call @wq512_fwht_stage(%wv, %rl, %c_loc, %loc_i, %s64) : (view<16x132xf32>, index, index, i32, i32) -> ()
     %rm_raw = index.add %row_off, %rl : index
     %rm = index.assume %rm_raw [ge(%rm_raw, 0), lt(%rm_raw, 32)] : index
     %gr = index.add %q_base, %rm : index
     %ok = index.cmp ult, %gr, %ma : index
     scf.if %ok {
       %l_val = view.load %ml_lv[%rm, %c1] : view<32x3xf32> -> f32
-      %v = view.load %wv[%rl, %c_loc] : view<16x128xf32> -> f32
+      %v = view.load %wv[%rl, %c_loc] : view<16x132xf32> -> f32
       %vs = scalar.mulf %v, %inv_sq : f32
       %o = scalar.divf %vs, %l_val : f32
       %oh = scalar.fptrunc %o : f32 to f16
@@ -340,9 +340,9 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_hd512_q4rot() {
     %kv_lv = buffer.view %kv_lds[%base] : buffer -> view<64x72xf16>
     %kt_layout = encoding.layout.strided [1, 72] : encoding<layout>
     %kt_lv = buffer.view %kv_lds[%base] : buffer -> view<72x64xf16, %kt_layout>
-    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x64xf32>
+    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x68xf32>
     %ml_lv = buffer.view %ml_lds[%base] : buffer -> view<32x3xf32>
-    %w_lv = buffer.view %kv_lds[%base] : buffer -> view<16x128xf32>
+    %w_lv = buffer.view %kv_lds[%base] : buffer -> view<16x132xf32>
 
     %is_r32 = index.cmp ult, %tid, %c32 : index
     scf.if %is_r32 {
@@ -424,7 +424,7 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_hd512_q4rot() {
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.yield %m3 : vector<8xf32>
       }
-      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x64xf32>
+      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x68xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %kp0 = index.add %kv_base, %lane : index
@@ -440,8 +440,8 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_hd512_q4rot() {
         %r_start = scf.select %swa_on, %t_swa_r, %c0 : index
         %r_in_m = index.cmp ult, %gr, %ma : index
 
-        %v0_raw = view.load %s_lv[%r, %lane] : view<32x64xf32> -> f32
-        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x64xf32> -> f32
+        %v0_raw = view.load %s_lv[%r, %lane] : view<32x68xf32> -> f32
+        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x68xf32> -> f32
         %sc0_0 = scalar.mulf %v0_raw, %scale : f32
         %sc1_0 = scalar.mulf %v1_raw, %scale : f32
         %sc0_c, %sc1_c = scf.if %use_cap -> (f32, f32) {
@@ -522,20 +522,20 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_hd512_q4rot() {
         vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
     }
 
-    // Apply inverse FWHT-128 across each 128-element chunk of O[0..31, 0..511] in two 16-row batches (8192 B LDS).
+    // Apply inverse FWHT-128 across each 128-element chunk of O[0..31, 0..511] in two 16-row batches (8448 B padded LDS).
     %col_a = index.add %wn16, %lc4 : index
     %col_b = index.add %col_a, %c64 : index
 
     // Half 0 (rows 0..15)
-    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c0,  %c0,   %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f0a, %f1a, %f0b, %f1b, %c0) : (view<16x128xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
-    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c0,  %c128, %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f2a, %f3a, %f2b, %f3b, %c0) : (view<16x128xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
-    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c0,  %c256, %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f4a, %f5a, %f4b, %f5b, %c0) : (view<16x128xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
-    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c0,  %c384, %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f6a, %f7a, %f6b, %f7b, %c0) : (view<16x128xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
+    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c0,  %c0,   %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f0a, %f1a, %f0b, %f1b, %c0) : (view<16x132xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
+    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c0,  %c128, %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f2a, %f3a, %f2b, %f3b, %c0) : (view<16x132xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
+    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c0,  %c256, %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f4a, %f5a, %f4b, %f5b, %c0) : (view<16x132xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
+    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c0,  %c384, %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f6a, %f7a, %f6b, %f7b, %c0) : (view<16x132xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
     // Half 1 (rows 16..31)
-    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c16, %c0,   %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f0a, %f1a, %f0b, %f1b, %c1) : (view<16x128xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
-    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c16, %c128, %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f2a, %f3a, %f2b, %f3b, %c1) : (view<16x128xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
-    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c16, %c256, %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f4a, %f5a, %f4b, %f5b, %c1) : (view<16x128xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
-    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c16, %c384, %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f6a, %f7a, %f6b, %f7b, %c1) : (view<16x128xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
+    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c16, %c0,   %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f0a, %f1a, %f0b, %f1b, %c1) : (view<16x132xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
+    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c16, %c128, %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f2a, %f3a, %f2b, %f3b, %c1) : (view<16x132xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
+    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c16, %c256, %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f4a, %f5a, %f4b, %f5b, %c1) : (view<16x132xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
+    func.call @wq512_fwht_and_store_chunk128(%w_lv, %ml_lv, %o_na, %max_m, %nh, %hd, %h, %q_base, %ma, %c16, %c384, %tid, %sg_m, %row0, %row1, %col_a, %col_b, %f6a, %f7a, %f6b, %f7b, %c1) : (view<16x132xf32>, view<32x3xf32>, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index) -> ()
   }
   kernel.return
 }

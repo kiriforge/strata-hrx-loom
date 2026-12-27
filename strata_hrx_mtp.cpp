@@ -1240,6 +1240,11 @@ struct Engine {
   std::string draft_vocab_file;
   std::vector<int32_t> draft_vocab_map;
   hrx_hal_buffer_t* b_draft_lm_head = nullptr;
+  strata::spec::TwoTierVocabIndex two_tier_dv;
+  bool use_two_tier_dv = false;
+  int active_dv_tier = 2;
+  hrx_hal_cmdbuf_t* draft_cmd_t1 = nullptr;
+  std::vector<hrx_hal_dispatch_desc_t> draft_descs_t1;
   int max_seq = 4096;  // Dynamic KV cache / RoPE capacity (--max-seq / STRATA_HRX_MAX_SEQ)
   hrx_hal_buffer_t* b_n_acc = nullptr;        // [1] i32 (1..4)
   hrx_hal_buffer_t* b_pred4 = nullptr;        // [4] i32
@@ -1337,6 +1342,7 @@ struct Engine {
   std::vector<MoeStgStep> moe_stg_steps;
   hrx_hal_cmdbuf_t* moe_tail_cmd = nullptr;
   std::vector<DispatchItem> moe_tail_items;
+  std::vector<DispatchItem> draft_items_t1;
   std::vector<hrx_hal_dispatch_desc_t> moe_tail_descs;
   bool use_moe_staging = false;
 
@@ -1414,12 +1420,17 @@ struct Engine {
   const char* qsa_kv_suf() const {
     if (kv_type == strata::dt::KV_F16) return "_f16kv";
     if (kv_type == strata::dt::KV_Q8_0) return "_q8kv";
+    if (kv_type == strata::dt::KV_Q4ROT) return "_q4rot";
     return "";
   }
   const char* qsa_kv_suf_f32() const {
     if (kv_type == strata::dt::KV_F16) return "_f16kv";
     if (kv_type == strata::dt::KV_Q8_0) return "_q8kv";
+    if (kv_type == strata::dt::KV_Q4ROT) return "_q4rot";
     return "_f32";
+  }
+  const char* qsa_kv_mod(const char* def_mod) const {
+    return (kv_type == strata::dt::KV_Q4ROT) ? "qwen4_kv_q4rot.loom" : def_mod;
   }
 
   std::unordered_map<hrx_hal_kernel_t*, std::string> kernel_sym;
@@ -1502,6 +1513,7 @@ struct Engine {
     if (verify_t4_cmd) hrx_hal_cmdbuf_destroy(verify_t4_cmd);
     if (commit_t4_cmd) hrx_hal_cmdbuf_destroy(commit_t4_cmd);
     if (draft_cmd) hrx_hal_cmdbuf_destroy(draft_cmd);
+    if (draft_cmd_t1) hrx_hal_cmdbuf_destroy(draft_cmd_t1);
     if (copy_r_to_h_cmd) hrx_hal_cmdbuf_destroy(copy_r_to_h_cmd);
     if (copy_r_slice_to_h_cmd) hrx_hal_cmdbuf_destroy(copy_r_slice_to_h_cmd);
     if (pf_cmd) hrx_hal_cmdbuf_destroy(pf_cmd);
@@ -2063,8 +2075,8 @@ struct Engine {
 
     // Pass 1.5: Allocate Full-Attention (QSA) KV caches (10 main layers + optional blk.40 MTP)
     // BEFORE routed MoE experts so --kv-offload auto evicts KV to GTT before any MoE weights.
-    if (kv_type == strata::dt::KV_Q4_0 || kv_type == strata::dt::KV_FP8 || kv_type == strata::dt::KV_Q4ROT) {
-      std::fprintf(stderr, "FATAL --kv-type %s is not supported for qwen4 (QSA) models (use f32|f16|q8_0)\n",
+    if (kv_type == strata::dt::KV_Q4_0 || kv_type == strata::dt::KV_FP8) {
+      std::fprintf(stderr, "FATAL --kv-type %s is not supported for qwen4 (QSA) models (use f32|f16|q8_0|q4rot)\n",
                    strata::dt::kv_type_name(kv_type));
       std::exit(1);
     }
@@ -2333,18 +2345,18 @@ struct Engine {
         emit_dense_gemv(list, pfx + "attn_q.weight", b_mixed, b_q_full, b_q8_mixed, true);
         emit_dense_gemv(list, pfx + "attn_k.weight", b_mixed, b_k_raw, b_q8_mixed, true);
         emit_dense_gemv(list, pfx + "attn_v.weight", b_mixed, b_v_raw, b_q8_mixed, true);
-        auto* k_qsa_prep = get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32());
+        auto* k_qsa_prep = get_kernel(qsa_kv_mod("qwen4_layer_ops.loom"), "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32());
         push(list, k_qsa_prep, {b_q_full, b_k_raw, b_v_raw,
                                 weights.at(pfx + "attn_q_norm.weight"),
                                 weights.at(pfx + "attn_k_norm.weight"),
                                 b_cos_sin, b_pos, b_q_rot, b_qsa_kcache[l], b_qsa_vcache[l]});
         auto is_q_t = [](uint32_t t) { return t != GGML_F32 && t != GGML_F16 && t != GGML_BF16; };
         if (use_fuse_v2 && is_q_t(wmeta.at(pfx + "attn_output.weight").type)) {
-          auto* k_qsa_attn_q8 = get_kernel("qwen4_layer_ops_fast.loom", "", std::string("qsa_decode_attn_gate_q8_1") + qsa_kv_suf_f32());
+          auto* k_qsa_attn_q8 = get_kernel(qsa_kv_mod("qwen4_layer_ops_fast.loom"), "", std::string("qsa_decode_attn_gate_q8_1") + qsa_kv_suf_f32());
           push(list, k_qsa_attn_q8, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y, b_q8_4096});
           emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, true);
         } else {
-          auto* k_qsa_attn = get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32());
+          auto* k_qsa_attn = get_kernel(qsa_kv_mod("qwen4_layer_ops.loom"), "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32());
           push(list, k_qsa_attn, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y});
           emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, false);
         }
@@ -2518,12 +2530,12 @@ struct Engine {
       emit_dense_gemv(list, pfx + "attn_q.weight", b_mixed, b_q_full, b_q8_mixed);
       emit_dense_gemv(list, pfx + "attn_k.weight", b_mixed, b_k_raw);
       emit_dense_gemv(list, pfx + "attn_v.weight", b_mixed, b_v_raw);
-      auto* k_qsa_prep = get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32());
+      auto* k_qsa_prep = get_kernel(qsa_kv_mod("qwen4_layer_ops.loom"), "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32());
       push(list, k_qsa_prep, {b_q_full, b_k_raw, b_v_raw,
                               weights.at(pfx + "attn_q_norm.weight"),
                               weights.at(pfx + "attn_k_norm.weight"),
                               b_cos_sin, b_pos, b_q_rot, b_qsa_kcache[l], b_qsa_vcache[l]});
-      auto* k_qsa_attn = get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32());
+      auto* k_qsa_attn = get_kernel(qsa_kv_mod("qwen4_layer_ops.loom"), "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32());
       push(list, k_qsa_attn, {b_q_rot, b_q_full, b_qsa_kcache[l], b_qsa_vcache[l], b_pos, b_qsa_y});
       emit_dense_gemv(list, pfx + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096);
     } else {
@@ -2912,7 +2924,7 @@ struct Engine {
       if (sym.find("hc_rmsnorm_q8_1") != std::string::npos) return {it.bufs[2], it.bufs[3]};
       if (sym.find("hc_down_silu_split") != std::string::npos) return {it.bufs[it.bufs.size()-2], it.bufs.back()};
       if (sym.find("hc_mix_q8_1") != std::string::npos) return {it.bufs[2], it.bufs[3]};
-      if (sym == "fused_hc_up_mix_q6k_q8_1_t4") return {it.bufs[3], it.bufs[4]};
+      if (sym == "fused_hc_up_mix_q6k_q8_1_t4" || sym == "fused_hc_up_mix_q8_1_t4") return {it.bufs[3], it.bufs[4]};
       if (sym == "ple_conv_verify_bf16_t4" || sym == "ple_conv_verify_f16_t4") return {it.bufs[0]};
       if (sym == "ple_conv_add_update_f32" || sym == "ple_conv_add_update_f16_f32") return {it.bufs[0], it.bufs[4]};
       if (sym == "fused_gdn_conv_l2norm_verify_t4") return {it.bufs[3]};
@@ -2975,6 +2987,11 @@ struct Engine {
     auto* k_hc_up_mix_q6k_t4 = allow_hc_up_q6k_t4
                                    ? get_kernel("qwen4_layer_ops_t4.loom", "", "fused_hc_up_mix_q6k_q8_1_t4")
                                    : nullptr;
+    const bool allow_hc_up_q8_t4 =
+        (!std::getenv("STRATA_HRX_HC_UP_Q8_T4") || std::string(std::getenv("STRATA_HRX_HC_UP_Q8_T4")) != "0");
+    auto* k_hc_up_mix_q8_t4 = allow_hc_up_q8_t4
+                                  ? get_kernel("qwen4_layer_ops_t4.loom", "", "fused_hc_up_mix_q8_1_t4")
+                                  : nullptr;
     auto* k_hc_dn_t4 = get_kernel("dense_gemvs_t4.loom", "config.def @t4.bpr = 256 : index\n", "fused_hc_down_silu_split_q8_dp4a_t4");
     auto* k_qlo_t4 = get_kernel("dense_gemvs_t4.loom", "config.def @t4.cols = 256 : index\n", "quantize_f32_to_q8_1_t4");
     auto* k_q4k_t4 = get_kernel("dense_gemvs_t4.loom", "config.def @t4.cols = 4096 : index\n", "quantize_f32_to_q8_1_t4");
@@ -2985,8 +3002,8 @@ struct Engine {
     auto* k_gdn_cl2_v = get_kernel("qwen4_layer_ops_t4.loom", "", "fused_gdn_conv_l2norm_verify_t4");
     auto* k_gdn_dv_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "gdn_delta_verify_t4_f32");
     auto* k_gdn_on_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "gdn_out_norm_gate_q8_1_t4");
-    auto* k_qsa_prep_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", std::string("qsa_prep_rope_kv_t4") + qsa_kv_suf());
-    auto* k_qsa_attn_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", std::string("qsa_decode_attn_gate_q8_1_t4") + qsa_kv_suf());
+    auto* k_qsa_prep_t4 = get_kernel(qsa_kv_mod("qwen4_layer_ops_t4.loom"), "", std::string("qsa_prep_rope_kv_t4") + qsa_kv_suf());
+    auto* k_qsa_attn_t4 = get_kernel(qsa_kv_mod("qwen4_layer_ops_t4.loom"), "", std::string("qsa_decode_attn_gate_q8_1_t4") + qsa_kv_suf());
     auto* k_swiglu512_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "swiglu_t4_512");
     auto* k_scale2048_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "scale_vec2048_t4");
     auto* k_copy_r = get_kernel("qwen4_layer_ops_t4.loom", "", "copy_R_f32");
@@ -3024,6 +3041,10 @@ struct Engine {
           wmeta.at(pfx + "hc_attn_up.weight").dims[0] == 256) {
         push(verify_items, k_hc_up_mix_q6k_t4,
              {weights.at(pfx + "hc_attn_up.weight"), b_hc_lo_t4, b_xn_t4, b_mixed_t4, b_q8_mixed_t4});
+      } else if (k_hc_up_mix_q8_t4 && wmeta.at(pfx + "hc_attn_up.weight").type == GGML_Q8_0 &&
+                 wmeta.at(pfx + "hc_attn_up.weight").dims[0] == 256) {
+        push(verify_items, k_hc_up_mix_q8_t4,
+             {weights.at(pfx + "hc_attn_up.weight"), b_hc_lo_t4, b_xn_t4, b_mixed_t4, b_q8_mixed_t4});
       } else {
         push(verify_items, k_qlo_t4, {b_hc_lo_t4, b_q8_hclo_t4});
         emit_dense_t4(verify_items, pfx + "hc_attn_up.weight", b_hc_lo_t4, b_hc_up_t4, b_q8_hclo_t4, true);
@@ -3058,6 +3079,10 @@ struct Engine {
           wmeta.at(pfx + "hc_ffn_up.weight").dims[0] == 256) {
         push(verify_items, k_hc_up_mix_q6k_t4,
              {weights.at(pfx + "hc_ffn_up.weight"), b_hc_lo_t4, b_xn_t4, b_mixed_t4, b_q8_mixed_t4});
+      } else if (k_hc_up_mix_q8_t4 && wmeta.at(pfx + "hc_ffn_up.weight").type == GGML_Q8_0 &&
+                 wmeta.at(pfx + "hc_ffn_up.weight").dims[0] == 256) {
+        push(verify_items, k_hc_up_mix_q8_t4,
+             {weights.at(pfx + "hc_ffn_up.weight"), b_hc_lo_t4, b_xn_t4, b_mixed_t4, b_q8_mixed_t4});
       } else {
         push(verify_items, k_qlo_t4, {b_hc_lo_t4, b_q8_hclo_t4});
         emit_dense_t4(verify_items, pfx + "hc_ffn_up.weight", b_hc_lo_t4, b_hc_up_t4, b_q8_hclo_t4, true);
@@ -3079,9 +3104,29 @@ struct Engine {
       push(verify_items, k_router_t4, {b_router_logits_t4, weights.at(pfx + "ffn_gate_inp_shexp.weight"), b_mixed_t4, b_topk_ids_t4, b_topk_w_t4, b_shexp_gate_t4});
       uint32_t gu_type = wmeta.at(pfx + "ffn_gate_exps.weight").type;
       uint32_t dn_type = wmeta.at(pfx + "ffn_down_exps.weight").type;
-      push_moe_gu(verify_items, gu_type, true,
-                  weights.at(pfx + "ffn_gate_exps.weight"), weights.at(pfx + "ffn_up_exps.weight"),
-                  b_topk_ids_t4, b_q8_mixed_t4, b_moe_inter_t4);
+      const bool allow_moe_gu_q8_t4 =
+          (!std::getenv("STRATA_HRX_MOE_GU_Q8") || std::string(std::getenv("STRATA_HRX_MOE_GU_Q8")) != "0") &&
+          (std::getenv("STRATA_HRX_MOE_GU_Q8_T4") && std::string(std::getenv("STRATA_HRX_MOE_GU_Q8_T4")) == "1");
+      const bool use_moe_gu_q8_t4 =
+          allow_moe_gu_q8_t4 &&
+          (gu_type == GGML_IQ2_XS || gu_type == GGML_IQ2_S || gu_type == GGML_Q4_K);
+      if (use_moe_gu_q8_t4) {
+        std::string sym = "fused_moe_gu_swiglu_" + iq_suffix(gu_type) + "_dp4a_q8_1_t4";
+        auto* k = get_kernel("moe_experts_t4.loom", "", sym);
+        if (gu_type == GGML_Q4_K) {
+          push(verify_items, k,
+               {weights.at(pfx + "ffn_gate_exps.weight"), weights.at(pfx + "ffn_up_exps.weight"),
+                b_topk_ids_t4, b_q8_mixed_t4, b_q8_4096_t4});
+        } else {
+          push(verify_items, k,
+               {weights.at(pfx + "ffn_gate_exps.weight"), weights.at(pfx + "ffn_up_exps.weight"),
+                iq_grid_buf(gu_type), b_topk_ids_t4, b_q8_mixed_t4, b_q8_4096_t4});
+        }
+      } else {
+        push_moe_gu(verify_items, gu_type, true,
+                    weights.at(pfx + "ffn_gate_exps.weight"), weights.at(pfx + "ffn_up_exps.weight"),
+                    b_topk_ids_t4, b_q8_mixed_t4, b_moe_inter_t4);
+      }
       if (shexp_q8) {
         push(verify_items, k_sh_dn_t4, {weights.at(pfx + "ffn_down_shexp.weight"), b_sh_inter_t4, b_shexp_gate_t4, b_sh_out_t4});
       } else {
@@ -3089,7 +3134,9 @@ struct Engine {
         emit_dense_t4(verify_items, pfx + "ffn_down_shexp.weight", b_sh_inter_t4, b_ple_val_t4, b_q8_sh_t4, true);
         push(verify_items, k_scale2048_t4, {b_ple_val_t4, b_shexp_gate_t4, b_sh_out_t4});
       }
-      push(verify_items, k_q4k_t4, {b_moe_inter_t4, b_q8_4096_t4});
+      if (!use_moe_gu_q8_t4) {
+        push(verify_items, k_q4k_t4, {b_moe_inter_t4, b_q8_4096_t4});
+      }
       push_moe_dn_addsh(verify_items, dn_type, true,
                         weights.at(pfx + "ffn_down_exps.weight"),
                         b_topk_ids_t4, b_topk_w_t4, b_q8_4096_t4, b_sh_out_t4, b_block_out_t4);
@@ -3101,6 +3148,10 @@ struct Engine {
     if (k_hc_up_mix_q6k_t4 && wmeta.at("output_hc_up.weight").type == GGML_Q6_K &&
         wmeta.at("output_hc_up.weight").dims[0] == 256) {
       push(verify_items, k_hc_up_mix_q6k_t4,
+           {weights.at("output_hc_up.weight"), b_hc_lo_t4, b_xn_t4, b_mixed_t4, b_q8_mixed_t4});
+    } else if (k_hc_up_mix_q8_t4 && wmeta.at("output_hc_up.weight").type == GGML_Q8_0 &&
+               wmeta.at("output_hc_up.weight").dims[0] == 256) {
+      push(verify_items, k_hc_up_mix_q8_t4,
            {weights.at("output_hc_up.weight"), b_hc_lo_t4, b_xn_t4, b_mixed_t4, b_q8_mixed_t4});
     } else {
       push(verify_items, k_qlo_t4, {b_hc_lo_t4, b_q8_hclo_t4});
@@ -3166,10 +3217,10 @@ struct Engine {
     emit_dense_gemv(draft_items, p40 + "attn_q.weight", b_mixed, b_q_full, b_q8_mixed, false);
     emit_dense_gemv(draft_items, p40 + "attn_k.weight", b_mixed, b_k_raw, b_q8_mixed, true);
     emit_dense_gemv(draft_items, p40 + "attn_v.weight", b_mixed, b_v_raw, b_q8_mixed, true);
-    push(draft_items, get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32()),
+    push(draft_items, get_kernel(qsa_kv_mod("qwen4_layer_ops.loom"), "", std::string("qsa_prep_rope_kv") + qsa_kv_suf_f32()),
          {b_q_full, b_k_raw, b_v_raw, weights.at(p40 + "attn_q_norm.weight"), weights.at(p40 + "attn_k_norm.weight"),
           b_cos_sin, b_pos, b_q_rot, b_qsa_kcache_40, b_qsa_vcache_40});
-    push(draft_items, get_kernel("qwen4_layer_ops.loom", "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32()),
+    push(draft_items, get_kernel(qsa_kv_mod("qwen4_layer_ops.loom"), "", std::string("qsa_decode_attn_gate") + qsa_kv_suf_f32()),
          {b_q_rot, b_q_full, b_qsa_kcache_40, b_qsa_vcache_40, b_pos, b_qsa_y});
     emit_dense_gemv(draft_items, p40 + "attn_output.weight", b_qsa_y, b_block_out, b_q8_4096, false);
     push(draft_items, k_hcw, {b_R, b_block_out, b_hc_inj});
@@ -3236,6 +3287,18 @@ struct Engine {
                        : (oti.type == GGML_Q4_K) ? "gemv_q4_k_dp4a"
                        : nullptr;
       if (dsym) {
+        if (use_two_tier_dv && two_tier_dv.tier1_size() > 0 && two_tier_dv.tier1_size() < dv) {
+          draft_items_t1 = draft_items;
+          const uint64_t dv1 = (uint64_t)two_tier_dv.tier1_size();
+          std::ostringstream cfg1;
+          cfg1 << "config.def @dp.rows = " << dv1 << " : index\nconfig.def @dp.bpr = " << (cols / 256) << " : index\n";
+          push(draft_items_t1, get_kernel("dense_gemvs_dp4a.loom", cfg1.str(), dsym), {lm_w, b_q8_mixed, b_logits});
+          std::ostringstream acfg1; acfg1 << "config.def @q4.vocab = " << dv1 << " : index\n";
+          push(draft_items_t1, get_kernel("qwen4_layer_ops.loom", acfg1.str(), "argmax_stage1_f32"), {b_logits, b_arg_val, b_arg_idx});
+          push(draft_items_t1, get_kernel("qwen4_layer_ops.loom", "", "argmax_stage2_f32"), {b_arg_val, b_arg_idx, b_draft_id});
+          double rd1 = 0;
+          draft_cmd_t1 = compile_graph_minbar(draft_items_t1, draft_descs_t1, "DRAFT-BLK40-T1", rd1);
+        }
         push(draft_items, get_kernel("dense_gemvs_dp4a.loom", cfg.str(), dsym), {lm_w, b_q8_mixed, b_logits});
         std::ostringstream acfg; acfg << "config.def @q4.vocab = " << dv << " : index\n";
         push(draft_items, get_kernel("qwen4_layer_ops.loom", acfg.str(), "argmax_stage1_f32"), {b_logits, b_arg_val, b_arg_idx});
@@ -3699,8 +3762,8 @@ struct Engine {
     auto* k_gdn_scan = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_chunk_scan");
     auto* k_gdn_on_q8 = get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_out_norm_gate_q8_1");
     auto* k_gdn_on_f16 = use_pf_wmma ? get_kernel("prefill_qwen4_ops.loom", pq, "pq_gdn_out_norm_gate_f16") : nullptr;
-    auto* k_qsa_prep = get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_prep_rope_kv") + qsa_kv_suf());
-    auto* k_qsa_attn = get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_prefill_causal_q8_1") + qsa_kv_suf());
+    auto* k_qsa_prep = get_kernel(qsa_kv_mod("prefill_qwen4_ops.loom"), pq, std::string("pq_qsa_prep_rope_kv") + qsa_kv_suf());
+    auto* k_qsa_attn = get_kernel(qsa_kv_mod("prefill_qwen4_ops.loom"), pq, std::string("pq_qsa_prefill_causal_q8_1") + qsa_kv_suf());
     hrx_hal_kernel_t* k_qsa_attn_f16 = nullptr;
     if (use_pf_wmma) {
       if (hrx_hal_runtime_is_gfx12(rt) != 0 &&
@@ -3716,7 +3779,7 @@ struct Engine {
                                                                : "wmma_fa2_qsa_causal_f16";
         k_qsa_attn_f16 = get_kernel("prefill_wmma_attn_gfx12.loom", wa_qsa.str(), qsa_sym);
       } else {
-        k_qsa_attn_f16 = get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_prefill_causal_f16") + qsa_kv_suf());
+        k_qsa_attn_f16 = get_kernel(qsa_kv_mod("prefill_qwen4_ops.loom"), pq, std::string("pq_qsa_prefill_causal_f16") + qsa_kv_suf());
       }
     }
     auto* k_f2h_2048 = use_pf_wmma ? get_kernel("prefill_qwen4_ops.loom", pq_f2048, "pq_f32_to_f16_batch") : nullptr;
@@ -3904,7 +3967,7 @@ struct Engine {
       }
       emit_pf_q4_gemm(pf_mtp_kv_items, p40 + "attn_k.weight", pf_mixed, pf_k_raw, pf_q8_mixed, true, pf_mixed_f16, use_pf_wmma);
       emit_pf_q4_gemm(pf_mtp_kv_items, p40 + "attn_v.weight", pf_mixed, pf_v_raw, pf_q8_mixed, true, pf_mixed_f16, use_pf_wmma);
-      push(pf_mtp_kv_items, get_kernel("prefill_qwen4_ops.loom", pq, std::string("pq_qsa_kv_only_rope_write") + qsa_kv_suf()),
+      push(pf_mtp_kv_items, get_kernel(qsa_kv_mod("prefill_qwen4_ops.loom"), pq, std::string("pq_qsa_kv_only_rope_write") + qsa_kv_suf()),
            {pf_k_raw, pf_v_raw, weights.at(p40 + "attn_k_norm.weight"), b_cos_sin,
             b_qsa_kcache_40, b_qsa_vcache_40, pf_meta});
       push(pf_mtp_kv_items, get_kernel("prefill_qwen4_ops.loom", pq, "pq_extract_last_R"),
@@ -4136,12 +4199,73 @@ struct Engine {
 
   void init_draft_vocab_map(const std::vector<std::string>& vocab, FILE* log_fp) {
     draft_vocab_map.clear();
+    two_tier_dv.clear();
+    use_two_tier_dv = false;
+    active_dv_tier = 2;
     if (b_draft_lm_head) { hrx_hal_buffer_destroy(b_draft_lm_head); b_draft_lm_head = nullptr; }
-    if (!use_mtp3 || (draft_vocab <= 0 && draft_vocab_file.empty())) return;
+    const char* et1 = std::getenv("STRATA_HRX_DV_TIER1");
+    const uint32_t req_t1 = (et1 && *et1) ? (uint32_t)std::max(0, std::atoi(et1)) : 0u;
+    if (!use_mtp3 || (draft_vocab <= 0 && draft_vocab_file.empty() && req_t1 == 0)) return;
     auto oit = wmeta.find("output.weight");
     if (oit == wmeta.end() || weights.find("output.weight") == weights.end()) return;
     const auto& oti = oit->second;
     if (oti.dims.size() < 2) return;
+    if (req_t1 > 0 && draft_vocab_file.empty()) {
+      strata::spec::TwoTierVocabIndex::Config tc;
+      tc.tier1_size = req_t1;
+      const char* et2 = std::getenv("STRATA_HRX_DV_TIER2");
+      tc.tier2_size = (et2 && *et2) ? (uint32_t)std::max(0, std::atoi(et2))
+                                    : ((draft_vocab > 0) ? (uint32_t)draft_vocab : strata::spec::TwoTierVocabIndex::kDefaultTier2Size);
+      tc.mode = draft_vocab_mode;
+      if (const char* em = std::getenv("STRATA_HRX_DV_MODE")) { if (*em) tc.mode = em; }
+      std::string derr;
+      if (!two_tier_dv.build(vocab, tc, derr)) {
+        std::fprintf(stderr, "FATAL [DRAFT-VOCAB-2T] %s\n", derr.c_str());
+        std::exit(1);
+      }
+      if (two_tier_dv.tier2_size() > 0 && two_tier_dv.tier2_size() < oti.dims[1]) {
+        use_two_tier_dv = true;
+        active_dv_tier = 1;
+        if (const char* ea = std::getenv("STRATA_HRX_DV_ACTIVE_TIER")) {
+          if (std::atoi(ea) == 2) active_dv_tier = 2;
+        }
+        size_t packed_bytes = 0;
+        if (tc.mode != "prefix") {
+          uint64_t rb = 0;
+          if (!strata::dt::dt_row_bytes(oti.type, oti.dims[0], rb) || rb == 0) {
+            std::fprintf(stderr, "[WARN] [DRAFT-VOCAB-2T] unsupported output.weight type %u for packing; disabling.\n", oti.type);
+            use_two_tier_dv = false;
+            two_tier_dv.clear();
+            return;
+          }
+          uint64_t full_bytes = oti.dims[1] * rb;
+          std::vector<uint8_t> full_buf((size_t)full_bytes);
+          char err[512] = {};
+          if (hrx_hal_buffer_download(rt, weights.at("output.weight"), full_buf.data(), (size_t)full_bytes, err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL [DRAFT-VOCAB-2T] download output.weight: %s\n", err);
+            std::exit(1);
+          }
+          std::vector<uint8_t> packed;
+          two_tier_dv.pack_lm_head(full_buf.data(), rb, oti.dims[1], packed);
+          packed_bytes = packed.size();
+          b_draft_lm_head = alloc_buf(packed.size(), true);
+          if (hrx_hal_buffer_upload(rt, b_draft_lm_head, packed.data(), packed.size(), err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL [DRAFT-VOCAB-2T] upload b_draft_lm_head: %s\n", err);
+            std::exit(1);
+          }
+          draft_vocab_map = two_tier_dv.tier2_ids();
+        }
+        draft_vocab = (int)two_tier_dv.tier2_size();
+        if (log_fp) {
+          std::fprintf(log_fp, "[MTP] two_tier_dv mode=%s tier1=%u tier2=%u/%llu active=%d (+%.1f MiB VRAM)\n",
+                       tc.mode.c_str(), two_tier_dv.tier1_size(), two_tier_dv.tier2_size(),
+                       (unsigned long long)oti.dims[1], active_dv_tier, packed_bytes / (1024.0 * 1024.0));
+        }
+        return;
+      }
+      two_tier_dv.clear();
+    }
+    if (draft_vocab <= 0 && draft_vocab_file.empty()) return;
     if (draft_vocab_mode == "prefix" && draft_vocab_file.empty()) return;
     std::string derr;
     std::vector<int32_t> id_map;
@@ -4190,7 +4314,8 @@ struct Engine {
     };
     int32_t did = -1;
     double io_us = 0.0;
-    if (hrx_hal_cmdbuf_execute_io(rt, draft_cmd, writes, 2,
+    hrx_hal_cmdbuf_t* dcb = (use_two_tier_dv && active_dv_tier == 1 && draft_cmd_t1) ? draft_cmd_t1 : draft_cmd;
+    if (hrx_hal_cmdbuf_execute_io(rt, dcb, writes, 2,
                                   b_draft_id, &did, sizeof(did),
                                   &io_us, err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL draft_mtp_one execute_io: %s\n", err);
@@ -6946,8 +7071,8 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "FATAL invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0|fp8|q4rot)\n", kv_type_str.c_str());
       return 1;
     }
-    if (kvt == strata::dt::KV_Q4_0 || kvt == strata::dt::KV_FP8 || kvt == strata::dt::KV_Q4ROT) {
-      std::fprintf(stderr, "FATAL --kv-type %s is not supported for qwen4 (QSA) models (use f32|f16|q8_0)\n",
+    if (kvt == strata::dt::KV_Q4_0 || kvt == strata::dt::KV_FP8) {
+      std::fprintf(stderr, "FATAL --kv-type %s is not supported for qwen4 (QSA) models (use f32|f16|q8_0|q4rot)\n",
                    strata::dt::kv_type_name(kvt));
       return 1;
     }

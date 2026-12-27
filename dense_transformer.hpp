@@ -4358,14 +4358,26 @@ struct DenseTransformerEngine {
            {wu, is_quant_type(tu.type) ? x_q8 : x_norm, moe_ids, moe_up, meta_buf});
     }
     const char* swiglu_mod = use_fast_moe ? "dense_moe_fast_gfx12.loom" : "dense_moe_ops.loom";
+    const bool use_swiglu_q8_only = use_fast_moe && is_quant_type(td.type) &&
+                                    env_flag("STRATA_HRX_MOE_SWIGLU_Q8_ONLY", true);
     if (cfg.use_swiglu_oai()) {
       hrx_hal_buffer_t* gb = lw.bg_exps ? lw.bg_exps : b_moe_zero_exp_ff;
       hrx_hal_buffer_t* ub = lw.bu_exps ? lw.bu_exps : b_moe_zero_exp_ff;
-      push(list, get_kernel(swiglu_mod, cfg_gu, "dm_moe_swiglu_oai_bias_q8_1"),
-           {moe_gate, moe_up, gb, ub, moe_ids, moe_inter, moe_q8, meta_buf});
+      if (use_swiglu_q8_only) {
+        push(list, get_kernel(swiglu_mod, cfg_gu, "dm_moe_swiglu_oai_bias_q8_1_only"),
+             {moe_gate, moe_up, gb, ub, moe_ids, moe_q8, meta_buf});
+      } else {
+        push(list, get_kernel(swiglu_mod, cfg_gu, "dm_moe_swiglu_oai_bias_q8_1"),
+             {moe_gate, moe_up, gb, ub, moe_ids, moe_inter, moe_q8, meta_buf});
+      }
     } else {
-      push(list, get_kernel(swiglu_mod, cfg_gu, "dm_moe_swiglu_q8_1"),
-           {moe_gate, moe_up, moe_inter, moe_q8, meta_buf});
+      if (use_swiglu_q8_only) {
+        push(list, get_kernel(swiglu_mod, cfg_gu, "dm_moe_swiglu_q8_1_only"),
+             {moe_gate, moe_up, moe_q8, meta_buf});
+      } else {
+        push(list, get_kernel(swiglu_mod, cfg_gu, "dm_moe_swiglu_q8_1"),
+             {moe_gate, moe_up, moe_inter, moe_q8, meta_buf});
+      }
     }
     if (use_pf_grouped_wmma) {
       if (use_mxfp4_bt_fast) {
@@ -5266,8 +5278,13 @@ struct DenseTransformerEngine {
       if (sym == "dt_geglu_q8_1" || sym == "dt_swiglu_q8_1") return {it.bufs[0], it.bufs[2]};
       if (sym == "dm_router_topk_f32") return {it.bufs[2], it.bufs[3]};
       if (sym == "dm_router_topk_bias_f32") return {it.bufs[3], it.bufs[4]};
+      if (sym == "dm_router_gemv_f32" || sym == "dm_router_gemm_f32_bt32") return {it.bufs[2]};
+      if (sym == "dm_router_gemv_bias_f32") return {it.bufs[3]};
+      if (sym == "dm_router_select_topk") return {it.bufs[1], it.bufs[2]};
       if (sym == "dm_moe_swiglu_q8_1") return {it.bufs[2], it.bufs[3]};
+      if (sym == "dm_moe_swiglu_q8_1_only") return {it.bufs[2]};
       if (sym == "dm_moe_swiglu_oai_bias_q8_1") return {it.bufs[5], it.bufs[6]};
+      if (sym == "dm_moe_swiglu_oai_bias_q8_1_only") return {it.bufs[5]};
       if (sym == "dm_moe_add_down_bias_f32") return {it.bufs[0]};
       if (sym.rfind("dm_gqa_decode_sinks_", 0) == 0) return {it.bufs[3]};
       if (sym.rfind("dm_moe_proj_", 0) == 0 && it.bufs.size() >= 2) return {it.bufs[it.bufs.size() - 2]};
@@ -7914,12 +7931,14 @@ struct DenseTransformerEngine {
           sym == "pd_geglu_f16in_f16out_vec8" || sym == "pd_swiglu_f16in_f16out_vec8") return {it.bufs[2]};
       if (sym == "dm_router_topk_f32") return {it.bufs[2], it.bufs[3]};
       if (sym == "dm_router_topk_bias_f32") return {it.bufs[3], it.bufs[4]};
-      if (sym == "dm_moe_swiglu_q8_1") return {it.bufs[2], it.bufs[3]};
-      if (sym == "dm_moe_swiglu_oai_bias_q8_1") return {it.bufs[5], it.bufs[6]};
-      if (sym == "dm_moe_add_down_bias_f32") return {it.bufs[0]};
       if (sym == "dm_router_gemv_f32" || sym == "dm_router_gemm_f32_bt32") return {it.bufs[2]};
       if (sym == "dm_router_gemv_bias_f32") return {it.bufs[3]};
       if (sym == "dm_router_select_topk") return {it.bufs[1], it.bufs[2]};
+      if (sym == "dm_moe_swiglu_q8_1") return {it.bufs[2], it.bufs[3]};
+      if (sym == "dm_moe_swiglu_q8_1_only") return {it.bufs[2]};
+      if (sym == "dm_moe_swiglu_oai_bias_q8_1") return {it.bufs[5], it.bufs[6]};
+      if (sym == "dm_moe_swiglu_oai_bias_q8_1_only") return {it.bufs[5]};
+      if (sym == "dm_moe_add_down_bias_f32") return {it.bufs[0]};
       if (sym == "dm_moe_group_tokens" || sym == "dm_moe_group_tokens_bt16" || sym == "dm_moe_group_tokens_bt16_fast" ||
           sym == "dm_moe_group_tokens_bt32_fast" || sym == "dm_moe_group_tokens_bt64_fast") return {it.bufs[1], it.bufs[2], it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym == "dm_moe_combine_f32") return {it.bufs[2]};

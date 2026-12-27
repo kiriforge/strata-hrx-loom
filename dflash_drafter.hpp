@@ -8,6 +8,7 @@
 
 #include "dense_transformer.hpp"
 #include "draft_vocab_map.hpp"
+#include "adaptive_spec_controller.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -850,6 +851,9 @@ struct DFlashDrafter {
   hrx_hal_buffer_t* b_selector_hidden = nullptr;
   hrx_hal_buffer_t* b_draft_lm_head = nullptr;
   std::vector<int32_t> draft_vocab_map;
+  strata::spec::TwoTierVocabIndex two_tier_dv;
+  bool use_two_tier_dv = false;
+  int active_dv_tier = 2;
   const std::vector<std::string>* target_vocab_ptr = nullptr;
 
   struct Layer {
@@ -1252,11 +1256,17 @@ struct DFlashDrafter {
   hrx_hal_cmdbuf_t* draft_cmd = nullptr;
   std::vector<dt::DenseTransformerEngine::DispatchItem> draft_items;
   std::vector<hrx_hal_dispatch_desc_t> draft_descs;
+  hrx_hal_cmdbuf_t* draft_cmd_t1 = nullptr;
+  std::vector<dt::DenseTransformerEngine::DispatchItem> draft_items_t1;
+  std::vector<hrx_hal_dispatch_desc_t> draft_descs_t1;
 
   // Fused inject_context_ver + draft_block single-submit graph (Round 10b Phase 1A)
   hrx_hal_cmdbuf_t* inj_and_draft_cmd = nullptr;
   std::vector<dt::DenseTransformerEngine::DispatchItem> inj_and_draft_items;
   std::vector<hrx_hal_dispatch_desc_t> inj_and_draft_descs;
+  hrx_hal_cmdbuf_t* inj_and_draft_cmd_t1 = nullptr;
+  std::vector<dt::DenseTransformerEngine::DispatchItem> inj_and_draft_items_t1;
+  std::vector<hrx_hal_dispatch_desc_t> inj_and_draft_descs_t1;
   bool fuse_inj_draft_enabled = true;
   bool has_pending_inj_ver = false;
   int pending_inj_ver_m = 0;
@@ -1267,7 +1277,9 @@ struct DFlashDrafter {
     if (inj_pf_cmd) hrx_hal_cmdbuf_destroy(inj_pf_cmd);
     if (inj_ver_cmd) hrx_hal_cmdbuf_destroy(inj_ver_cmd);
     if (draft_cmd) hrx_hal_cmdbuf_destroy(draft_cmd);
+    if (draft_cmd_t1) hrx_hal_cmdbuf_destroy(draft_cmd_t1);
     if (inj_and_draft_cmd) hrx_hal_cmdbuf_destroy(inj_and_draft_cmd);
+    if (inj_and_draft_cmd_t1) hrx_hal_cmdbuf_destroy(inj_and_draft_cmd_t1);
     for (auto& kv : kernels) hrx_hal_kernel_destroy(kv.second);
     for (auto* b : owned_bufs) hrx_hal_buffer_destroy(b);
   }
@@ -1749,6 +1761,9 @@ struct DFlashDrafter {
     const auto& lm_ti_full = target_eng.tmeta.at(target_eng.lm_head_name);
     uint32_t lm_vocab = cfg.vocab_size;
     draft_vocab_map.clear();
+    two_tier_dv.clear();
+    use_two_tier_dv = false;
+    active_dv_tier = 2;
     if (b_draft_lm_head) { hrx_hal_buffer_destroy(b_draft_lm_head); b_draft_lm_head = nullptr; }
     std::string dv_mode = "prefix";
     std::string dv_file;
@@ -1759,8 +1774,55 @@ struct DFlashDrafter {
       int req = std::atoi(edv);
       if (req > 0) req_dv = std::min<uint32_t>((uint32_t)req, cfg.vocab_size);
     }
-    if ((dv_mode != "prefix" || !dv_file.empty()) && target_vocab_ptr && !target_vocab_ptr->empty() &&
-        (req_dv > 0 || !dv_file.empty())) {
+    uint32_t req_t1 = 0;
+    if (const char* et1 = std::getenv("STRATA_HRX_DF_DV_TIER1")) {
+      int r1 = std::atoi(et1);
+      if (r1 > 0) req_t1 = (uint32_t)r1;
+    }
+    if (req_t1 > 0 && dv_file.empty() && target_vocab_ptr && !target_vocab_ptr->empty()) {
+      strata::spec::TwoTierVocabIndex::Config tc;
+      tc.tier1_size = req_t1;
+      const char* et2 = std::getenv("STRATA_HRX_DF_DV_TIER2");
+      tc.tier2_size = (et2 && *et2) ? (uint32_t)std::max(0, std::atoi(et2))
+                                    : ((req_dv > 0) ? req_dv : strata::spec::TwoTierVocabIndex::kDefaultTier2Size);
+      tc.mode = dv_mode;
+      std::string derr;
+      if (!two_tier_dv.build(*target_vocab_ptr, tc, derr)) {
+        std::fprintf(stderr, "FATAL [DFLASH2] two_tier_dv: %s\n", derr.c_str());
+        std::exit(1);
+      }
+      if (two_tier_dv.tier2_size() >= (uint32_t)cfg.selector_top_k && two_tier_dv.tier2_size() < cfg.vocab_size) {
+        use_two_tier_dv = true;
+        active_dv_tier = 1;
+        if (const char* ea = std::getenv("STRATA_HRX_DF_DV_ACTIVE_TIER")) {
+          if (std::atoi(ea) == 2) active_dv_tier = 2;
+        }
+        if (tc.mode != "prefix") {
+          uint64_t rb = 0;
+          if (dt::dt_row_bytes(lm_ti_full.type, lm_ti_full.dims[0], rb) && rb > 0) {
+            uint64_t full_bytes = lm_ti_full.dims[1] * rb;
+            std::vector<uint8_t> full_buf((size_t)full_bytes);
+            char err_dv[512] = {};
+            if (hrx_hal_buffer_download(rt, target_eng.b_lm_head, full_buf.data(), (size_t)full_bytes, err_dv, sizeof(err_dv)) != 0) {
+              std::fprintf(stderr, "FATAL [DFLASH2] download b_lm_head: %s\n", err_dv);
+              std::exit(1);
+            }
+            std::vector<uint8_t> packed;
+            two_tier_dv.pack_lm_head(full_buf.data(), rb, lm_ti_full.dims[1], packed);
+            b_draft_lm_head = alloc_pref_vram(packed.size(), g);
+            if (hrx_hal_buffer_upload(rt, b_draft_lm_head, packed.data(), packed.size(), err_dv, sizeof(err_dv)) != 0) {
+              std::fprintf(stderr, "FATAL [DFLASH2] upload b_draft_lm_head: %s\n", err_dv);
+              std::exit(1);
+            }
+            draft_vocab_map = two_tier_dv.tier2_ids();
+          }
+        }
+        lm_vocab = two_tier_dv.tier2_size();
+      } else {
+        two_tier_dv.clear();
+      }
+    } else if ((dv_mode != "prefix" || !dv_file.empty()) && target_vocab_ptr && !target_vocab_ptr->empty() &&
+               (req_dv > 0 || !dv_file.empty())) {
       std::string derr;
       std::vector<int32_t> id_map;
       if (!strata::dv::build_draft_vocab_id_map(*target_vocab_ptr, req_dv, dv_mode, dv_file, id_map, derr)) {
@@ -1794,26 +1856,49 @@ struct DFlashDrafter {
     hrx_hal_buffer_t* lm_w_buf = b_draft_lm_head ? b_draft_lm_head : target_eng.b_lm_head;
     dt::DenseTensorDesc lm_ti = lm_ti_full;
     lm_ti.dims[1] = (uint64_t)lm_vocab;
-    if ((draft_use_dp4a && dt::DenseTransformerEngine::is_dp4a_gemm16_type(lm_ti.type)) ||
-        (draft_use_i8 && dt::DenseTransformerEngine::is_wmma_i8_16x16_type(lm_ti.type, lm_ti.dims[0], lm_ti.dims[1], B))) {
-      push_item(draft_items, k_norm_q8_f16, {dr_x, b_output_norm, dr_q8_embd, dr_x_f16, b_params_norm, dr_meta});
-      emit_df_q8_gemm(lm_ti, lm_w_buf, dr_q8_embd, dr_logits, dr_xn);
-    } else {
-      push_item(draft_items, k_norm_f16, {dr_x, b_output_norm, dr_x_f16, b_params_norm, dr_meta});
-      emit_wmma(draft_items, lm_ti, lm_w_buf, dr_x_f16, dr_logits, dr_meta, B, target_eng);
+    const bool use_q8_lm_head =
+        (draft_use_dp4a && dt::DenseTransformerEngine::is_dp4a_gemm16_type(lm_ti.type)) ||
+        (draft_use_i8 && dt::DenseTransformerEngine::is_wmma_i8_16x16_type(lm_ti.type, lm_ti.dims[0], lm_ti.dims[1], B));
+    auto emit_lm_tail = [&](std::vector<dt::DenseTransformerEngine::DispatchItem>& dst_items, uint32_t vocab_rows) {
+      dt::DenseTensorDesc ti = lm_ti_full;
+      ti.dims[1] = (uint64_t)vocab_rows;
+      if (use_q8_lm_head) {
+        push_item(dst_items, k_norm_q8_f16, {dr_x, b_output_norm, dr_q8_embd, dr_x_f16, b_params_norm, dr_meta});
+        auto saved = std::move(draft_items);
+        draft_items = std::move(dst_items);
+        emit_df_q8_gemm(ti, lm_w_buf, dr_q8_embd, dr_logits, dr_xn);
+        dst_items = std::move(draft_items);
+        draft_items = std::move(saved);
+      } else {
+        push_item(dst_items, k_norm_f16, {dr_x, b_output_norm, dr_x_f16, b_params_norm, dr_meta});
+        emit_wmma(dst_items, ti, lm_w_buf, dr_x_f16, dr_logits, dr_meta, B, target_eng);
+      }
+      emit_wmma(dst_items, gguf.tensors.at("selector_hidden.weight"), b_selector_hidden, dr_x_f16, dr_gate, dr_meta, B, target_eng);
+      std::string topk_dbc = (vocab_rows < cfg.vocab_size) ? df_cfg(B, vocab_rows) : dbc;
+      push_item(dst_items, get_kernel("dflash_ops.loom", topk_dbc, "df_topk16_rows"), {dr_logits, dr_cand_ids, dr_unary_vals, dr_meta});
+    };
+    const bool build_t1 = use_two_tier_dv && two_tier_dv.tier1_size() >= (uint32_t)cfg.selector_top_k &&
+                          two_tier_dv.tier1_size() < lm_vocab;
+    if (build_t1) {
+      draft_items_t1 = draft_items;
+      emit_lm_tail(draft_items_t1, two_tier_dv.tier1_size());
     }
-    emit_wmma(draft_items, gguf.tensors.at("selector_hidden.weight"), b_selector_hidden, dr_x_f16, dr_gate, dr_meta, B, target_eng);
-    std::string topk_dbc = (lm_vocab < cfg.vocab_size) ? df_cfg(B, lm_vocab) : dbc;
-    push_item(draft_items, get_kernel("dflash_ops.loom", topk_dbc, "df_topk16_rows"), {dr_logits, dr_cand_ids, dr_unary_vals, dr_meta});
+    emit_lm_tail(draft_items, lm_vocab);
     if (log_fp) {
-      std::fprintf(log_fp, "[DFLASH2] opt: norm_fused=%d gu_fused=%d(%d/%u) draft_vocab=%u/%u mode=%s\n",
+      std::fprintf(log_fp, "[DFLASH2] opt: norm_fused=%d gu_fused=%d(%d/%u) draft_vocab=%u/%u mode=%s%s\n",
                    k_norm_f32_f16 ? 1 : 0, use_df_gu_fused ? 1 : 0, df_gu_fused_layers, cfg.n_layer,
                    lm_vocab, cfg.vocab_size,
-                   !draft_vocab_map.empty() ? (!dv_file.empty() ? "file" : dv_mode.c_str()) : "prefix");
+                   !draft_vocab_map.empty() ? (!dv_file.empty() ? "file" : dv_mode.c_str()) : "prefix",
+                   build_t1 ? (" [2T t1=" + std::to_string(two_tier_dv.tier1_size()) + " act=" + std::to_string(active_dv_tier) + "]").c_str() : "");
     }
     draft_cmd = compile_minbar(draft_items, draft_descs,
                                draft_use_i8 ? "DF-DRAFT-B16-WMMA-I8" : (draft_use_dp4a ? "DF-DRAFT-B16-DP4A" : "DF-DRAFT-B16"),
                                nullptr, log_fp, &target_eng);
+    if (build_t1) {
+      draft_cmd_t1 = compile_minbar(draft_items_t1, draft_descs_t1,
+                                    draft_use_i8 ? "DF-DRAFT-B16-T1-WMMA-I8" : (draft_use_dp4a ? "DF-DRAFT-B16-T1-DP4A" : "DF-DRAFT-B16-T1"),
+                                    nullptr, log_fp, &target_eng);
+    }
 
     fuse_inj_draft_enabled = true;
     if (const char* ef = std::getenv("STRATA_HRX_DF_FUSE_INJ_DRAFT")) {
@@ -1828,6 +1913,16 @@ struct DFlashDrafter {
           inj_and_draft_items, inj_and_draft_descs,
           draft_use_i8 ? "DF-INJ+DRAFT-B16-WMMA-I8" : (draft_use_dp4a ? "DF-INJ+DRAFT-B16-DP4A" : "DF-INJ+DRAFT-B16"),
           nullptr, log_fp, &target_eng);
+      if (build_t1 && !draft_items_t1.empty()) {
+        inj_and_draft_items_t1.clear();
+        inj_and_draft_items_t1.reserve(inj_ver_items.size() + draft_items_t1.size());
+        inj_and_draft_items_t1.insert(inj_and_draft_items_t1.end(), inj_ver_items.begin(), inj_ver_items.end());
+        inj_and_draft_items_t1.insert(inj_and_draft_items_t1.end(), draft_items_t1.begin(), draft_items_t1.end());
+        inj_and_draft_cmd_t1 = compile_minbar(
+            inj_and_draft_items_t1, inj_and_draft_descs_t1,
+            draft_use_i8 ? "DF-INJ+DRAFT-B16-T1-WMMA-I8" : (draft_use_dp4a ? "DF-INJ+DRAFT-B16-T1-DP4A" : "DF-INJ+DRAFT-B16-T1"),
+            nullptr, log_fp, &target_eng);
+      }
     }
     graphs_ready = true;
   }
@@ -1971,20 +2066,22 @@ struct DFlashDrafter {
     }
 
     double gu = 0.0;
-    if (has_pending_inj_ver && inj_and_draft_cmd) {
+    hrx_hal_cmdbuf_t* id_cb = (use_two_tier_dv && active_dv_tier == 1 && inj_and_draft_cmd_t1) ? inj_and_draft_cmd_t1 : inj_and_draft_cmd;
+    hrx_hal_cmdbuf_t* d_cb = (use_two_tier_dv && active_dv_tier == 1 && draft_cmd_t1) ? draft_cmd_t1 : draft_cmd;
+    if (has_pending_inj_ver && id_cb) {
       int32_t imeta[4] = {pending_inj_ver_m, pending_inj_ver_pos, max_seq_cap, 0};
       if (hrx_hal_buffer_upload(rt, inj_ver_meta, imeta, sizeof(imeta), err, sizeof(err)) != 0) {
         std::fprintf(stderr, "FATAL [DFLASH] upload inj_ver_meta (fused): %s\n", err);
         std::exit(1);
       }
       discard_pending_inject();
-      if (hrx_hal_cmdbuf_execute(rt, inj_and_draft_cmd, &gu, err, sizeof(err)) != 0) {
+      if (hrx_hal_cmdbuf_execute(rt, id_cb, &gu, err, sizeof(err)) != 0) {
         std::fprintf(stderr, "FATAL [DFLASH] inj_and_draft_cmd exec: %s\n", err);
         std::exit(1);
       }
     } else {
       if (has_pending_inj_ver) flush_pending_inject(nullptr);
-      if (hrx_hal_cmdbuf_execute(rt, draft_cmd, &gu, err, sizeof(err)) != 0) {
+      if (hrx_hal_cmdbuf_execute(rt, d_cb, &gu, err, sizeof(err)) != 0) {
         std::fprintf(stderr, "FATAL [DFLASH] draft_cmd exec: %s\n", err);
         std::exit(1);
       }

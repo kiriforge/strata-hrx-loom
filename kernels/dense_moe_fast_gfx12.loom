@@ -3592,6 +3592,145 @@ kernel.def @dm_moe_swiglu_oai_bias_q8_1() {
   kernel.return
 }
 
+kernel.def @dm_moe_swiglu_q8_1_only() {
+  %rows = config.get @dm.rows : index
+  %k_used = config.get @dm.k_used : index
+  %max_m = config.get @dm.max_m : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %wg = index.constant 128 : index
+  %n_blk32 = index.div %rows, %c32 : index
+  %gx_p = index.add %n_blk32, %c3 : index
+  %gx = index.div %gx_p, %c4 : index
+  %max_slots = index.mul %max_m, %k_used : index
+  kernel.launch.config workgroups(%gx, %max_slots, %c1) workgroup_size(%wg, %c1, %c1) : index
+} launch(%gate_buf: buffer, %up_buf: buffer, %q8_buf: buffer, %meta_buf: buffer) {
+  %rows = config.get @dm.rows : index
+  %k_used = config.get @dm.k_used : index
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %zero_off = index.constant 0 : offset
+  %b4 = index.constant 4 : offset
+  %gate_na, %up_na, %q8_na, %meta_na = buffer.assume.noalias %gate_buf, %up_buf, %q8_buf, %meta_buf : buffer, buffer, buffer, buffer
+  %bx = kernel.workgroup.id<x> : index
+  %slot = kernel.workgroup.id<y> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %mv = buffer.view %meta_na[%zero_off] : buffer -> view<4xi32>
+  %m_i = view.load %mv[%c0] : view<4xi32> -> i32
+  %m_idx = index.cast %m_i : i32 to index
+  %tok = index.div %slot, %k_used : index
+  %in_m = index.cmp ult, %tok, %m_idx : index
+  %n_blk32 = index.div %rows, %c32 : index
+  %bx4 = index.mul %bx, %c4 : index
+  %blk_idx = index.add %bx4, %subg : index
+  %in_b = index.cmp ult, %blk_idx, %n_blk32 : index
+  %active = scalar.andi %in_m, %in_b : i1
+  scf.if %active {
+    %slot_elem = index.mul %slot, %rows : index
+    %blk_elem = index.mul %blk_idx, %c32 : index
+    %e0 = index.add %slot_elem, %blk_elem : index
+    %e = index.add %e0, %lane : index
+    %eo = index.scale %e, %b4 : index, offset -> offset
+    %gv = buffer.view %gate_na[%eo] : buffer -> view<1xf32>
+    %uv = buffer.view %up_na[%eo] : buffer -> view<1xf32>
+    %g = view.load %gv[%c0] : view<1xf32> -> f32
+    %u = view.load %uv[%c0] : view<1xf32> -> f32
+    %sg = func.call @dmf_sigmoid(%g) : (f32) -> (f32)
+    %si = scalar.mulf<reassoc|contract> %g, %sg : f32
+    %val = scalar.mulf<reassoc|contract> %si, %u : f32
+    %slot_b = index.mul %slot, %n_blk32 : index
+    %q8_blk = index.add %slot_b, %blk_idx : index
+    func.call @dmf_store_q8_1_lane(%q8_na, %q8_blk, %lane, %val) : (buffer, index, index, f32) -> ()
+  }
+  kernel.return
+}
+
+kernel.def @dm_moe_swiglu_oai_bias_q8_1_only() {
+  %rows = config.get @dm.rows : index
+  %k_used = config.get @dm.k_used : index
+  %max_m = config.get @dm.max_m : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %wg = index.constant 128 : index
+  %n_blk32 = index.div %rows, %c32 : index
+  %gx_p = index.add %n_blk32, %c3 : index
+  %gx = index.div %gx_p, %c4 : index
+  %max_slots = index.mul %max_m, %k_used : index
+  kernel.launch.config workgroups(%gx, %max_slots, %c1) workgroup_size(%wg, %c1, %c1) : index
+} launch(%gate_buf: buffer, %up_buf: buffer, %gb_buf: buffer, %ub_buf: buffer, %ids_buf: buffer, %q8_buf: buffer, %meta_buf: buffer) {
+  %rows = config.get @dm.rows : index
+  %k_used = config.get @dm.k_used : index
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %zero_off = index.constant 0 : offset
+  %b4 = index.constant 4 : offset
+  %gate_na, %up_na, %gb_na, %ub_na, %ids_na, %q8_na, %meta_na = buffer.assume.noalias %gate_buf, %up_buf, %gb_buf, %ub_buf, %ids_buf, %q8_buf, %meta_buf : buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %bx = kernel.workgroup.id<x> : index
+  %slot = kernel.workgroup.id<y> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %mv = buffer.view %meta_na[%zero_off] : buffer -> view<4xi32>
+  %m_i = view.load %mv[%c0] : view<4xi32> -> i32
+  %m_idx = index.cast %m_i : i32 to index
+  %tok = index.div %slot, %k_used : index
+  %in_m = index.cmp ult, %tok, %m_idx : index
+  %n_blk = index.div %rows, %c32 : index
+  %bx4 = index.mul %bx, %c4 : index
+  %blk = index.add %bx4, %subg : index
+  %in_b = index.cmp ult, %blk, %n_blk : index
+  %active = scalar.andi %in_m, %in_b : i1
+  scf.if %active {
+    %id_off = index.scale %slot, %b4 : index, offset -> offset
+    %idv = buffer.view %ids_na[%id_off] : buffer -> view<1xi32>
+    %eid_i = view.load %idv[%c0] : view<1xi32> -> i32
+    %eid = index.cast %eid_i : i32 to index
+    %slot_off = index.mul %slot, %rows : index
+    %blk32 = index.mul %blk, %c32 : index
+    %r = index.add %blk32, %lane : index
+    %elem = index.add %slot_off, %r : index
+    %eo = index.scale %elem, %b4 : index, offset -> offset
+    %gv = buffer.view %gate_na[%eo] : buffer -> view<1xf32>
+    %uv = buffer.view %up_na[%eo] : buffer -> view<1xf32>
+    %g0 = view.load %gv[%c0] : view<1xf32> -> f32
+    %u0 = view.load %uv[%c0] : view<1xf32> -> f32
+    %ebase = index.mul %eid, %rows : index
+    %belem = index.add %ebase, %r : index
+    %bo = index.scale %belem, %b4 : index, offset -> offset
+    %gbv = buffer.view %gb_na[%bo] : buffer -> view<1xf32>
+    %ubv = buffer.view %ub_na[%bo] : buffer -> view<1xf32>
+    %gb = view.load %gbv[%c0] : view<1xf32> -> f32
+    %ub = view.load %ubv[%c0] : view<1xf32> -> f32
+    %g = scalar.addf %g0, %gb : f32
+    %u = scalar.addf %u0, %ub : f32
+    %lim_p = scalar.constant 7.0 : f32
+    %lim_n = scalar.constant -7.0 : f32
+    %alpha = scalar.constant 1.702 : f32
+    %one = scalar.constant 1.0 : f32
+    %g_gt = scalar.cmpf ogt, %g, %lim_p : f32
+    %g_c = scf.select %g_gt, %lim_p, %g : f32
+    %u_gt = scalar.cmpf ogt, %u, %lim_p : f32
+    %u_hi = scf.select %u_gt, %lim_p, %u : f32
+    %u_lt = scalar.cmpf olt, %u_hi, %lim_n : f32
+    %u_c = scf.select %u_lt, %lim_n, %u_hi : f32
+    %ag = scalar.mulf %alpha, %g_c : f32
+    %sig = func.call @dmf_sigmoid(%ag) : (f32) -> (f32)
+    %glu = scalar.mulf %g_c, %sig : f32
+    %up1 = scalar.addf %u_c, %one : f32
+    %val = scalar.mulf %glu, %up1 : f32
+    %slot_b = index.mul %slot, %n_blk : index
+    %q8_blk = index.add %slot_b, %blk : index
+    func.call @dmf_store_q8_1_lane(%q8_na, %q8_blk, %lane, %val) : (buffer, index, index, f32) -> ()
+  }
+  kernel.return
+}
+
 
 // Dense IQ2_XS GEMV & fused GU+act->Q8_1 using gfx12 v_bcnt_u32_b32 parity + LDS vec2 LUT + u32 pair load.
 func.def inline @dmf_gu_sigmoid(%x: f32) -> (f32) {

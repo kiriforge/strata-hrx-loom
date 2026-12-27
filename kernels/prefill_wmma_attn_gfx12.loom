@@ -146,8 +146,9 @@ func.def inline @wa_phase_c_step64(
   %o3 = vector.mma %pa3, %vb3, %o2 : vector<8xf16>, vector<8xf16>, vector<8xf32>
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
+  // Per-wave private my_tv (sg * 1024 B): only intra-subgroup ordering is needed.
   vector.fragment.store<result> %o3, %my_tv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
 
   %pva = vector.load %my_tv[%lr0, %lc4] : view<16x16xf32> -> vector<4xf32>
   %pvb = vector.load %my_tv[%lr1, %lc4] : view<16x16xf32> -> vector<4xf32>
@@ -248,7 +249,7 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_causal_f16() {
     %kv_lv = buffer.view %kv_lds[%base] : buffer -> view<64x72xf16>
     %kt_layout = encoding.layout.strided [1, 72] : encoding<layout>
     %kt_lv = buffer.view %kv_lds[%base] : buffer -> view<72x64xf16, %kt_layout>
-    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x64xf32>
+    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x68xf32>
     %ml_lv = buffer.view %ml_lds[%base] : buffer -> view<32x3xf32>
 
     // 1. Initialize ml_lds
@@ -327,7 +328,7 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_causal_f16() {
         scf.yield %m3 : vector<8xf32>
       }
       // Write S[32, 64] directly onto kv_lds (K already consumed!)
-      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x64xf32>
+      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x68xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       // --- Phase B: Online Softmax (8 waves x 4 rows = 32 rows) -> P[32, 64] f16 in qp_lv ---
@@ -344,8 +345,8 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_causal_f16() {
         %r_start = scf.select %swa_on, %t_swa_r, %c0 : index
         %r_in_m = index.cmp ult, %gr, %ma : index
 
-        %v0_raw = view.load %s_lv[%r, %lane] : view<32x64xf32> -> f32
-        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x64xf32> -> f32
+        %v0_raw = view.load %s_lv[%r, %lane] : view<32x68xf32> -> f32
+        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x68xf32> -> f32
         %sc0_0 = scalar.mulf %v0_raw, %scale : f32
         %sc1_0 = scalar.mulf %v1_raw, %scale : f32
         %sc0_c, %sc1_c = scf.if %use_cap -> (f32, f32) {
@@ -622,7 +623,7 @@ kernel.def target(@rdna4_w32) @wmma_fa2_qsa_causal_f16() {
     %kv_lv = buffer.view %kv_lds[%base] : buffer -> view<64x72xf16>
     %kt_layout = encoding.layout.strided [1, 72] : encoding<layout>
     %kt_lv = buffer.view %kv_lds[%base] : buffer -> view<72x64xf16, %kt_layout>
-    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x64xf32>
+    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x68xf32>
     %ml_lv = buffer.view %ml_lds[%base] : buffer -> view<32x3xf32>
 
     %is_r32 = index.cmp ult, %tid, %c32 : index
@@ -686,7 +687,7 @@ kernel.def target(@rdna4_w32) @wmma_fa2_qsa_causal_f16() {
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.yield %m3 : vector<8xf32>
       }
-      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x64xf32>
+      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x68xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       // Phase B: Causal Online Softmax (no SWA / no SoftCap)
@@ -698,8 +699,8 @@ kernel.def target(@rdna4_w32) @wmma_fa2_qsa_causal_f16() {
         %q_pos = index.add %bp, %gr : index
         %q_end = index.add %q_pos, %c1 : index
         %r_in_m = index.cmp ult, %gr, %ma : index
-        %v0_raw = view.load %s_lv[%r, %lane] : view<32x64xf32> -> f32
-        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x64xf32> -> f32
+        %v0_raw = view.load %s_lv[%r, %lane] : view<32x68xf32> -> f32
+        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x68xf32> -> f32
         %sc0_c = scalar.mulf %v0_raw, %scale : f32
         %sc1_c = scalar.mulf %v1_raw, %scale : f32
         %ok0_b = index.cmp ult, %kp0, %q_end : index
@@ -1582,8 +1583,9 @@ func.def inline @wa_phase_c_step64_typed(
   %o3 = vector.mma %pa3, %vb3, %o2 : vector<8xf16>, vector<8xf16>, vector<8xf32>
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
+  // Per-wave private my_tv (sg * 1024 B): only intra-subgroup ordering is needed.
   vector.fragment.store<result> %o3, %my_tv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
 
   %pva = vector.load %my_tv[%lr0, %lc4] : view<16x16xf32> -> vector<4xf32>
   %pvb = vector.load %my_tv[%lr1, %lc4] : view<16x16xf32> -> vector<4xf32>
@@ -1672,7 +1674,7 @@ func.def inline @wa_fa2_gqa_core(%q: buffer, %k_cache: buffer, %v_cache: buffer,
     %kv_lv = buffer.view %kv_lds[%base] : buffer -> view<64x72xf16>
     %kt_layout = encoding.layout.strided [1, 72] : encoding<layout>
     %kt_lv = buffer.view %kv_lds[%base] : buffer -> view<72x64xf16, %kt_layout>
-    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x64xf32>
+    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x68xf32>
     %ml_lv = buffer.view %ml_lds[%base] : buffer -> view<32x3xf32>
 
     %is_r32 = index.cmp ult, %tid, %c32 : index
@@ -1745,7 +1747,7 @@ func.def inline @wa_fa2_gqa_core(%q: buffer, %k_cache: buffer, %v_cache: buffer,
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.yield %m3 : vector<8xf32>
       }
-      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x64xf32>
+      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x68xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %kp0 = index.add %kv_base, %lane : index
@@ -1761,8 +1763,8 @@ func.def inline @wa_fa2_gqa_core(%q: buffer, %k_cache: buffer, %v_cache: buffer,
         %r_start = scf.select %swa_on, %t_swa_r, %c0 : index
         %r_in_m = index.cmp ult, %gr, %ma : index
 
-        %v0_raw = view.load %s_lv[%r, %lane] : view<32x64xf32> -> f32
-        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x64xf32> -> f32
+        %v0_raw = view.load %s_lv[%r, %lane] : view<32x68xf32> -> f32
+        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x68xf32> -> f32
         %sc0_0 = scalar.mulf %v0_raw, %scale : f32
         %sc1_0 = scalar.mulf %v1_raw, %scale : f32
         %sc0_c, %sc1_c = scf.if %use_cap -> (f32, f32) {
@@ -2105,7 +2107,7 @@ func.def inline @wa_fa2_gqa_f16kv_hd128_fast(%q: buffer, %k_cache: buffer, %v_ca
     %kv_lv = buffer.view %kv_lds[%base] : buffer -> view<64x72xf16>
     %kt_layout = encoding.layout.strided [1, 72] : encoding<layout>
     %kt_lv = buffer.view %kv_lds[%base] : buffer -> view<72x64xf16, %kt_layout>
-    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x64xf32>
+    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x68xf32>
     %ml_lv = buffer.view %ml_lds[%base] : buffer -> view<32x3xf32>
 
     %sg_m = index.div %sg, %c4 : index
@@ -2203,7 +2205,7 @@ func.def inline @wa_fa2_gqa_f16kv_hd128_fast(%q: buffer, %k_cache: buffer, %v_ca
       %s_acc = vector.mma %qa7, %kb7, %m6 : vector<8xf16>, vector<8xf16>, vector<8xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
-      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x64xf32>
+      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x68xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       // Phase B: Online Softmax
@@ -2220,8 +2222,8 @@ func.def inline @wa_fa2_gqa_f16kv_hd128_fast(%q: buffer, %k_cache: buffer, %v_ca
         %r_start = scf.select %swa_on, %t_swa_r, %c0 : index
         %r_in_m = index.cmp ult, %gr, %ma : index
 
-        %v0_raw = view.load %s_lv[%r, %lane] : view<32x64xf32> -> f32
-        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x64xf32> -> f32
+        %v0_raw = view.load %s_lv[%r, %lane] : view<32x68xf32> -> f32
+        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x68xf32> -> f32
         %sc0_0 = scalar.mulf %v0_raw, %scale : f32
         %sc1_0 = scalar.mulf %v1_raw, %scale : f32
         %sc0_c, %sc1_c = scf.if %use_cap -> (f32, f32) {
@@ -2471,7 +2473,7 @@ func.def inline @wa_fa2_gqa_split_core(%q: buffer, %k_cache: buffer, %v_cache: b
     %kv_lv = buffer.view %kv_lds[%base] : buffer -> view<64x72xf16>
     %kt_layout = encoding.layout.strided [1, 72] : encoding<layout>
     %kt_lv = buffer.view %kv_lds[%base] : buffer -> view<72x64xf16, %kt_layout>
-    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x64xf32>
+    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x68xf32>
     %ml_lv = buffer.view %ml_lds[%base] : buffer -> view<32x3xf32>
 
     %is_r32 = index.cmp ult, %tid, %c32 : index
@@ -2566,7 +2568,7 @@ func.def inline @wa_fa2_gqa_split_core(%q: buffer, %k_cache: buffer, %v_cache: b
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.yield %m3 : vector<8xf32>
       }
-      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x64xf32>
+      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x68xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       %kp0 = index.add %kv_base, %lane : index
@@ -2582,8 +2584,8 @@ func.def inline @wa_fa2_gqa_split_core(%q: buffer, %k_cache: buffer, %v_cache: b
         %r_start = scf.select %swa_on, %t_swa_r, %c0 : index
         %r_in_m = index.cmp ult, %gr, %ma : index
 
-        %v0_raw = view.load %s_lv[%r, %lane] : view<32x64xf32> -> f32
-        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x64xf32> -> f32
+        %v0_raw = view.load %s_lv[%r, %lane] : view<32x68xf32> -> f32
+        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x68xf32> -> f32
         %sc0_0 = scalar.mulf %v0_raw, %scale : f32
         %sc1_0 = scalar.mulf %v1_raw, %scale : f32
         %sc0_c, %sc1_c = scf.if %use_cap -> (f32, f32) {
@@ -2922,8 +2924,9 @@ func.def inline @wa_phase_c_step64_f16(
   %o3 = vector.mma %pa3, %vb3, %o2 : vector<8xf16>, vector<8xf16>, vector<8xf32>
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
+  // Per-wave private my_tv (sg * 1024 B): only intra-subgroup ordering is needed.
   vector.fragment.store<result> %o3, %my_tv[%c0, %c0] shape [%c16, %c16] : vector<8xf32>, view<16x16xf32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
 
   %pva = vector.load %my_tv[%lr0, %lc4] : view<16x16xf32> -> vector<4xf32>
   %pvb = vector.load %my_tv[%lr1, %lc4] : view<16x16xf32> -> vector<4xf32>
@@ -3013,7 +3016,7 @@ kernel.def target(@rdna4_w32) @wmma_fa2_qsa_causal_f16_f16kv() {
     %kv_lv = buffer.view %kv_lds[%base] : buffer -> view<64x72xf16>
     %kt_layout = encoding.layout.strided [1, 72] : encoding<layout>
     %kt_lv = buffer.view %kv_lds[%base] : buffer -> view<72x64xf16, %kt_layout>
-    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x64xf32>
+    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x68xf32>
     %ml_lv = buffer.view %ml_lds[%base] : buffer -> view<32x3xf32>
 
     %is_r32 = index.cmp ult, %tid, %c32 : index
@@ -3077,7 +3080,7 @@ kernel.def target(@rdna4_w32) @wmma_fa2_qsa_causal_f16_f16kv() {
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.yield %m3 : vector<8xf32>
       }
-      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x64xf32>
+      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x68xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       // Phase B: Causal Online Softmax (no SWA / no SoftCap)
@@ -3089,8 +3092,8 @@ kernel.def target(@rdna4_w32) @wmma_fa2_qsa_causal_f16_f16kv() {
         %q_pos = index.add %bp, %gr : index
         %q_end = index.add %q_pos, %c1 : index
         %r_in_m = index.cmp ult, %gr, %ma : index
-        %v0_raw = view.load %s_lv[%r, %lane] : view<32x64xf32> -> f32
-        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x64xf32> -> f32
+        %v0_raw = view.load %s_lv[%r, %lane] : view<32x68xf32> -> f32
+        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x68xf32> -> f32
         %sc0_c = scalar.mulf %v0_raw, %scale : f32
         %sc1_c = scalar.mulf %v1_raw, %scale : f32
         %ok0_b = index.cmp ult, %kp0, %q_end : index
@@ -3298,7 +3301,7 @@ kernel.def target(@rdna4_w32) @wmma_fa2_qsa_causal_f16_q8kv() {
     %kv_lv = buffer.view %kv_lds[%base] : buffer -> view<64x72xf16>
     %kt_layout = encoding.layout.strided [1, 72] : encoding<layout>
     %kt_lv = buffer.view %kv_lds[%base] : buffer -> view<72x64xf16, %kt_layout>
-    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x64xf32>
+    %s_lv = buffer.view %kv_lds[%base] : buffer -> view<32x68xf32>
     %ml_lv = buffer.view %ml_lds[%base] : buffer -> view<32x3xf32>
 
     %is_r32 = index.cmp ult, %tid, %c32 : index
@@ -3362,7 +3365,7 @@ kernel.def target(@rdna4_w32) @wmma_fa2_qsa_causal_f16_q8kv() {
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.yield %m3 : vector<8xf32>
       }
-      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x64xf32>
+      vector.fragment.store<result> %s_acc, %s_lv[%wm16, %wn16] shape [%c16, %c16] : vector<8xf32>, view<32x68xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
       // Phase B: Causal Online Softmax (no SWA / no SoftCap)
@@ -3374,8 +3377,8 @@ kernel.def target(@rdna4_w32) @wmma_fa2_qsa_causal_f16_q8kv() {
         %q_pos = index.add %bp, %gr : index
         %q_end = index.add %q_pos, %c1 : index
         %r_in_m = index.cmp ult, %gr, %ma : index
-        %v0_raw = view.load %s_lv[%r, %lane] : view<32x64xf32> -> f32
-        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x64xf32> -> f32
+        %v0_raw = view.load %s_lv[%r, %lane] : view<32x68xf32> -> f32
+        %v1_raw = view.load %s_lv[%r, %l_hi] : view<32x68xf32> -> f32
         %sc0_c = scalar.mulf %v0_raw, %scale : f32
         %sc1_c = scalar.mulf %v1_raw, %scale : f32
         %ok0_b = index.cmp ult, %kp0, %q_end : index
