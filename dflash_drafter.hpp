@@ -351,6 +351,64 @@ inline void build_dflash2_tree_m16(
       expand_node(idx);
     }
   }
+
+  // enigma-labz draft-tree: reorder the highest-cumulative-logp root-to-leaf path
+  // to node indices 0..k while preserving topological order (parent[i] < i) and
+  // mask invariants. When verification accepts a prefix of that likeliest path,
+  // compact_tree_state() sees accepted_nodes[i] == i and skips the GPU copy.
+  bool likeliest_first = true;
+  if (const char* el = std::getenv("STRATA_HRX_DF_TREE_LIKELIEST_FIRST")) {
+    if (std::string(el) == "0") likeliest_first = false;
+  }
+  if (likeliest_first && out.count > 2) {
+    int n = out.count;
+    bool on_path[DFlashTree::kMaxNodes] = {};
+    int32_t old_to_new[DFlashTree::kMaxNodes];
+    int32_t new_to_old[DFlashTree::kMaxNodes];
+    for (int i = 0; i < n; ++i) old_to_new[i] = -1;
+
+    int cur = 0;
+    int pos_n = 0;
+    while (cur >= 0 && cur < n && !on_path[cur]) {
+      on_path[cur] = true;
+      old_to_new[cur] = pos_n;
+      new_to_old[pos_n++] = cur;
+      int best_child = -1;
+      float best_lp = -1e38f;
+      for (int c = cur + 1; c < n; ++c) {
+        if (out.parent[c] == cur) {
+          if (best_child < 0 || node_cum_logp[c] > best_lp) {
+            best_lp = node_cum_logp[c];
+            best_child = c;
+          }
+        }
+      }
+      cur = best_child;
+    }
+    for (int i = 0; i < n; ++i) {
+      if (!on_path[i]) {
+        old_to_new[i] = pos_n;
+        new_to_old[pos_n++] = i;
+      }
+    }
+
+    DFlashTree reordered;
+    reordered.count = n;
+    for (int ni = 0; ni < n; ++ni) {
+      int oi = new_to_old[ni];
+      reordered.tokens[ni] = out.tokens[oi];
+      reordered.depth[ni] = out.depth[oi];
+      if (ni == 0) {
+        reordered.parent[0] = -1;
+        reordered.mask[0] = 1u;
+      } else {
+        int np = old_to_new[out.parent[oi]];
+        reordered.parent[ni] = np;
+        reordered.mask[ni] = reordered.mask[np] | (1u << (uint32_t)ni);
+      }
+    }
+    out = reordered;
+  }
 }
 
 // Greedy lossless tree verifier (100% bit-exact with greedy single-token decoding).
@@ -1169,7 +1227,8 @@ struct DFlashDrafter {
     list.push_back(std::move(it));
   }
 
-  std::string df_cfg(int max_m_val) const {
+  std::string df_cfg(int max_m_val, uint32_t vocab_override = 0) const {
+    uint32_t v = (vocab_override > 0) ? vocab_override : cfg.vocab_size;
     std::ostringstream os;
     os << "config.def @df.dim = " << cfg.n_embd << " : index\n"
        << "config.def @df.n_taps = " << cfg.target_layers.size() << " : index\n"
@@ -1181,7 +1240,7 @@ struct DFlashDrafter {
        << "config.def @df.n_kv = " << cfg.n_head_kv << " : index\n"
        << "config.def @df.head_dim = " << cfg.head_dim << " : index\n"
        << "config.def @df.max_seq = " << max_seq_cap << " : index\n"
-       << "config.def @df.vocab = " << cfg.vocab_size << " : index\n"
+       << "config.def @df.vocab = " << v << " : index\n"
        << "config.def @df.topk = " << cfg.selector_top_k << " : index\n"
        << "config.def @df.wg = 256 : index\n";
     return os.str();
@@ -1218,12 +1277,15 @@ struct DFlashDrafter {
     const char* suf16 = (m_cap <= 32) ? dt::DenseTransformerEngine::resolve_wmma_16xn_suffix(ti.type, cols, rows, m_cap) : nullptr;
     bool use_128 = (!suf16 && m_cap >= 128 && rows >= 128 && (m_tiles128 * n_tiles128) >= 128);
     const char* suf = suf16 ? suf16 : (use_128 ? "_128x128" : "_64x64");
+    // prefill_wmma_dense_gfx12.loom validates all kernels in the module without --root;
+    // its 16x16* entries require @wd.max_m >= 16 even when this dispatch picks _16x32 for m_cap < 16.
+    const int wmma_max_m = std::max(16, m_cap);
     std::ostringstream c;
     c << "config.def @wd.rows = " << rows << " : index\n"
       << "config.def @wd.cols = " << cols << " : index\n"
       << "config.def @wd.bpr32 = " << bpr32 << " : index\n"
       << "config.def @wd.bpr256 = " << bpr256 << " : index\n"
-      << "config.def @wd.max_m = " << m_cap << " : index\n"
+      << "config.def @wd.max_m = " << wmma_max_m << " : index\n"
       << "config.def @wd.wg = 256 : index\n";
     if (ti.type == 1) {
       push_item(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), std::string("wmma_gemm_f16") + suf), {wb, x_f16, y_f32, meta_buf});
@@ -1598,7 +1660,21 @@ struct DFlashDrafter {
     }
 
     // Final norm + shared LM head + selector_hidden gate + deterministic Top-16
-    const auto& lm_ti = target_eng.tmeta.at(target_eng.lm_head_name);
+    // Optional draft-only head-row slice (STRATA_HRX_DF_DRAFT_VOCAB, default 0 = full vocab, 0 extra VRAM).
+    // Target model always verifies against full vocab, so greedy output remains 100% lossless.
+    const auto& lm_ti_full = target_eng.tmeta.at(target_eng.lm_head_name);
+    uint32_t lm_vocab = cfg.vocab_size;
+    if (const char* edv = std::getenv("STRATA_HRX_DF_DRAFT_VOCAB")) {
+      int req = std::atoi(edv);
+      if (req > 0) {
+        uint32_t dv = std::min<uint32_t>((uint32_t)req, cfg.vocab_size);
+        if (dv > 0 && dv < cfg.vocab_size && dv >= (uint32_t)cfg.selector_top_k) {
+          lm_vocab = dv;
+        }
+      }
+    }
+    dt::DenseTensorDesc lm_ti = lm_ti_full;
+    lm_ti.dims[1] = (uint64_t)lm_vocab;
     if ((draft_use_dp4a && dt::DenseTransformerEngine::is_dp4a_gemm16_type(lm_ti.type)) ||
         (draft_use_i8 && dt::DenseTransformerEngine::is_wmma_i8_16x16_type(lm_ti.type, lm_ti.dims[0], lm_ti.dims[1], B))) {
       push_item(draft_items, k_norm_q8_f16, {dr_x, b_output_norm, dr_q8_embd, dr_x_f16, b_params_norm, dr_meta});
@@ -1608,10 +1684,12 @@ struct DFlashDrafter {
       emit_wmma(draft_items, lm_ti, target_eng.b_lm_head, dr_x_f16, dr_logits, dr_meta, B, target_eng);
     }
     emit_wmma(draft_items, gguf.tensors.at("selector_hidden.weight"), b_selector_hidden, dr_x_f16, dr_gate, dr_meta, B, target_eng);
-    push_item(draft_items, get_kernel("dflash_ops.loom", dbc, "df_topk16_rows"), {dr_logits, dr_cand_ids, dr_unary_vals, dr_meta});
+    std::string topk_dbc = (lm_vocab < cfg.vocab_size) ? df_cfg(B, lm_vocab) : dbc;
+    push_item(draft_items, get_kernel("dflash_ops.loom", topk_dbc, "df_topk16_rows"), {dr_logits, dr_cand_ids, dr_unary_vals, dr_meta});
     if (log_fp) {
-      std::fprintf(log_fp, "[DFLASH2] opt: norm_fused=%d gu_fused=%d(%d/%u)\n",
-                   k_norm_f32_f16 ? 1 : 0, use_df_gu_fused ? 1 : 0, df_gu_fused_layers, cfg.n_layer);
+      std::fprintf(log_fp, "[DFLASH2] opt: norm_fused=%d gu_fused=%d(%d/%u) draft_vocab=%u/%u\n",
+                   k_norm_f32_f16 ? 1 : 0, use_df_gu_fused ? 1 : 0, df_gu_fused_layers, cfg.n_layer,
+                   lm_vocab, cfg.vocab_size);
     }
     draft_cmd = compile_minbar(draft_items, draft_descs,
                                draft_use_i8 ? "DF-DRAFT-B16-WMMA-I8" : (draft_use_dp4a ? "DF-DRAFT-B16-DP4A" : "DF-DRAFT-B16"),
@@ -1710,7 +1788,7 @@ struct DFlashDrafter {
                         DFlashTree& tree_out,
                         double* out_gpu_us = nullptr) {
     draft_block_gpu(anchor_id, base_pos, target_eng, out_gpu_us);
-    float tree_temp = 1.0f;
+    float tree_temp = 1.5f;
     if (const char* et = std::getenv("STRATA_HRX_DF_TREE_TEMP")) {
       float v = std::strtof(et, nullptr);
       if (v > 0.05f && v < 20.0f) tree_temp = v;

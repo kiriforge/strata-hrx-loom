@@ -30,12 +30,41 @@
 #include <windows.h>
 #include <dxgi1_4.h>
 #include <pdh.h>
+#include <intrin.h>
 #endif
 
 static double now_us(void) {
   struct timespec ts;
   timespec_get(&ts, TIME_UTC);
   return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+// Hybrid spin-then-sleep semaphore wait to avoid OS idle wakeup latency (~0.3-0.4 ms/round).
+// Controlled by STRATA_HRX_POLL_US (default: 30000 us = 30 ms; set 0 to disable).
+static iree_status_t hrx_hal_sem_wait_hybrid(iree_hal_semaphore_t* sem, uint64_t target_val) {
+  static double poll_us_cached = -1.0;
+  if (poll_us_cached < 0.0) {
+    const char* ep = getenv("STRATA_HRX_POLL_US");
+    poll_us_cached = (ep && ep[0] != '\0') ? atof(ep) : 30000.0;
+    if (poll_us_cached < 0.0) poll_us_cached = 0.0;
+  }
+  if (poll_us_cached > 0.0) {
+    const double t0 = now_us();
+    for (;;) {
+      uint64_t cur = 0;
+      iree_status_t qst = iree_hal_semaphore_query(sem, &cur);
+      if (!iree_status_is_ok(qst)) return qst;
+      if (cur >= target_val) return iree_ok_status();
+      if (now_us() - t0 >= poll_us_cached) break;
+#if defined(_WIN32) && (defined(_M_X64) || defined(_M_IX86))
+      _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+      __builtin_ia32_pause();
+#endif
+    }
+  }
+  return iree_hal_semaphore_wait(sem, target_val, iree_infinite_timeout(),
+                                 IREE_ASYNC_WAIT_FLAG_NONE);
 }
 
 static void write_err(char* err_buf, size_t err_cap, const char* msg) {
@@ -1636,8 +1665,7 @@ int hrx_hal_cmdbuf_execute(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
       rt->dispatch_queue, iree_hal_semaphore_list_empty(), sig, c->cmd,
       iree_hal_buffer_binding_table_empty(), IREE_HAL_QUEUE_EXECUTE_FLAG_NONE);
   if (iree_status_is_ok(st)) {
-    st = iree_hal_semaphore_wait(c->sem, sig_val, iree_infinite_timeout(),
-                                 IREE_ASYNC_WAIT_FLAG_NONE);
+    st = hrx_hal_sem_wait_hybrid(c->sem, sig_val);
   }
   double te1 = now_us();
   if (out_exec_us) *out_exec_us = te1 - te0;
@@ -1727,7 +1755,7 @@ int hrx_hal_cmdbuf_wait_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
     write_err(err_buf, err_cap, "hrx_hal_cmdbuf_wait_io: nothing in flight");
     return -1;
   }
-  iree_status_t st = iree_hal_semaphore_wait(c->sem, c->io_pending, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE);
+  iree_status_t st = hrx_hal_sem_wait_hybrid(c->sem, c->io_pending);
   c->io_pending = 0;
   if (out_total_us) *out_total_us = now_us() - c->io_t0;
   if (!iree_status_is_ok(st)) return fail_status(st, "io_wait", err_buf, err_cap);

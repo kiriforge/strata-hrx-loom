@@ -90,7 +90,9 @@ public:
   }
 
   // Strictly read-only suffix lookup using hist_.back() as anchor.
-  SuffixProposal peek(int max_width = kMaxWidth) const {
+  // When exact_width=true, returns exact clamped width (up to min(1 + cont_len, max_width, kMaxWidth))
+  // instead of rounding down to a power-of-two bucket.
+  SuffixProposal peek(int max_width = kMaxWidth, bool exact_width = false) const {
     SuffixProposal prop;
     const int n = static_cast<int>(hist_.size());
     if (n <= 0 || max_width <= 0) return prop;
@@ -111,7 +113,8 @@ public:
       return prop;
     }
 
-    const int w = adaptive_width(1 + best_cont, max_width);
+    const int w = exact_width ? std::min(std::min(1 + best_cont, max_width), kMaxWidth)
+                              : adaptive_width(1 + best_cont, max_width);
     if (w < 2) return prop;
 
     prop.match_len = best_len;
@@ -129,9 +132,17 @@ public:
     return prop;
   }
 
-  SuffixProposal peek(int32_t anchor_tok, int max_width) const {
+  SuffixProposal peek(int32_t anchor_tok, int max_width, bool exact_width = false) const {
     if (hist_.empty() || hist_.back() != anchor_tok) return SuffixProposal{};
-    return peek(max_width);
+    return peek(max_width, exact_width);
+  }
+
+  SuffixProposal peek_exact(int max_width = kMaxWidth) const {
+    return peek(max_width, /*exact_width=*/true);
+  }
+
+  SuffixProposal peek_exact(int32_t anchor_tok, int max_width) const {
+    return peek(anchor_tok, max_width, /*exact_width=*/true);
   }
 
   // Commit newly verified tokens into Table B and update continuation cursor.
@@ -186,6 +197,13 @@ private:
     const int32_t anchor_tok = hist_[static_cast<size_t>(n - 1)];
 
     // 1) Locked O(1) cursor (bypasses cooldown).
+    // If remaining continuation shrinks below kMinMatch, still probe Table A/B below
+    // so a longer match can take over while keeping the cursor match as fallback.
+    bool has_cur_fallback = false;
+    int cur_end = -1;
+    int cur_len = 0;
+    int cur_cont = 0;
+    bool cur_gen = false;
     if (cursor_locked_ && cursor_pos_ >= 0 && cursor_pos_ < n - 1 &&
         hist_[static_cast<size_t>(cursor_pos_)] == anchor_tok) {
       const int avail_cont = (n - 1) - cursor_pos_;
@@ -195,12 +213,19 @@ private:
                hist_[static_cast<size_t>(cursor_pos_ - mlen)] == hist_[static_cast<size_t>(n - 1 - mlen)]) {
           ++mlen;
         }
-        best_end = cursor_pos_;
-        best_len = std::max(mlen, kMinMatch);
-        best_cont = avail_cont;
-        from_cur = true;
-        from_gen = (cursor_pos_ >= gen_start_);
-        return true;
+        if (avail_cont >= kMinMatch) {
+          best_end = cursor_pos_;
+          best_len = std::max(mlen, kMinMatch);
+          best_cont = avail_cont;
+          from_cur = true;
+          from_gen = (cursor_pos_ >= gen_start_);
+          return true;
+        }
+        has_cur_fallback = true;
+        cur_end = cursor_pos_;
+        cur_len = std::max(mlen, kMinMatch);
+        cur_cont = avail_cont;
+        cur_gen = (cursor_pos_ >= gen_start_);
       }
     }
 
@@ -241,15 +266,24 @@ private:
       }
     }
 
-    if (local_end < 0) return false;
-    if (miss_cooldown_ > 0 && local_len < 5) return false;
-
-    best_end = local_end;
-    best_len = local_len;
-    best_cont = local_cont;
-    from_cur = false;
-    from_gen = local_gen;
-    return true;
+    const bool table_ok = (local_end >= 0) && !(miss_cooldown_ > 0 && local_len < 5);
+    if (table_ok && (!has_cur_fallback || local_cont > cur_cont)) {
+      best_end = local_end;
+      best_len = local_len;
+      best_cont = local_cont;
+      from_cur = false;
+      from_gen = local_gen;
+      return true;
+    }
+    if (has_cur_fallback) {
+      best_end = cur_end;
+      best_len = cur_len;
+      best_cont = cur_cont;
+      from_cur = true;
+      from_gen = cur_gen;
+      return true;
+    }
+    return false;
   }
 
   static uint64_t gram3_key(int32_t a, int32_t b, int32_t c) noexcept {

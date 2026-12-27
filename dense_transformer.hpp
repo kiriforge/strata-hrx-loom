@@ -5928,10 +5928,26 @@ struct DenseTransformerEngine {
       << "config.def @wd.max_m = " << s.max_m << " : index\n"
       << "config.def @wd.wg = 256 : index\n"
       << "config.def @wd.act = " << (cfg.is_geglu() ? 1 : 0) << " : index\n";
-    const char* gu_loom = (s.max_m == 32 && !rp_g) ? "wmma_32x16_gfx12.loom" : "prefill_wmma_dense_gfx12.loom";
-    if (!rp_g && tg.type == 21) {
+    const bool use_iq3s_16x16_lut = (s.max_m == 16 && !rp_g && tg.type == 21 && env_flag("STRATA_HRX_IQ3_LUT", true));
+    const bool use_iq3s_16x16_fast = (!use_iq3s_16x16_lut && s.max_m == 16 && !rp_g && tg.type == 21 && env_flag("STRATA_HRX_16X16_FAST_IQ3S", false));
+    const char* gu_loom = use_iq3s_16x16_lut ? "prefill_wmma_iq3_lut_gfx12.loom"
+                                              : (use_iq3s_16x16_fast ? "prefill_wmma_16x16_fast_gfx12.loom"
+                                                                     : ((s.max_m == 32 && !rp_g) ? "wmma_32x16_gfx12.loom" : "prefill_wmma_dense_gfx12.loom"));
+    if (!rp_g && tg.type == 16 && s.max_m == 16) {
+      if (!b_iq2xxs_grid) b_iq2xxs_grid = upload_new_vram(kIq2xxsGridU32, sizeof(kIq2xxsGridU32));
+      const bool q2f_gu = env_flag("STRATA_HRX_Q2_GU_SPLIT8", false);
+      const bool q2f_pipe = !q2f_gu && env_flag("STRATA_HRX_Q2_GU_PIPE", true);
+      const char* q2_mod = (q2f_gu || q2f_pipe) ? "prefill_wmma_q2_16x16_fast_gfx12.loom"
+                                              : "prefill_wmma_q2_16x16_gfx12.loom";
+      const char* q2_sym = q2f_gu ? "wmma_gemm_gu_iq2_xxs_16x16_fast_act"
+                                  : (q2f_pipe ? "wmma_gemm_gu_iq2_xxs_16x16_pipe_act" : sym);
+      push(list, get_kernel(q2_mod, c.str(), q2_sym),
+           {wg, wu, b_iq2xxs_grid, s.x_f16, s.ff_f16, s.meta});
+    } else if (!rp_g && tg.type == 21) {
       if (!b_iq3s_grid) b_iq3s_grid = upload_new_vram(kIq3sGridU32, sizeof(kIq3sGridU32));
-      push(list, get_kernel(gu_loom, c.str(), sym), {wg, wu, b_iq3s_grid, s.x_f16, s.ff_f16, s.meta});
+      const char* gsym = use_iq3s_16x16_lut ? "wmma_gemm_gu_iq3_s_16x16_lut_act"
+                                            : (use_iq3s_16x16_fast ? "wmma_gemm_gu_iq3_s_16x16_fast_act" : sym);
+      push(list, get_kernel(gu_loom, c.str(), gsym), {wg, wu, b_iq3s_grid, s.x_f16, s.ff_f16, s.meta});
     } else {
       push(list, get_kernel(gu_loom, c.str(), sym), {wg, wu, s.x_f16, s.ff_f16, s.meta});
     }
@@ -6260,14 +6276,16 @@ struct DenseTransformerEngine {
   }
 
   static bool is_wmma_16x16_opt_type(uint32_t type) {
-    // Upper 6 dominant types verified in prefill_wmma_dense_gfx12.loom (#227/#233):
-    // q4_k(12), q5_k(13), iq3_xxs(18), iq3_s(21), iq2_s(22), bf16(30)
-    return type == 12 || type == 13 || type == 18 || type == 21 || type == 22 || type == 30;
+    // Upper dominant types verified in prefill_wmma_dense_gfx12.loom (#227/#233)
+    // plus q2_k(10), iq2_xxs(16), iq2_xs(17) in prefill_wmma_q2_16x16_gfx12.loom.
+    return type == 10 || type == 12 || type == 13 || type == 16 || type == 17 ||
+           type == 18 || type == 21 || type == 22 || type == 30;
   }
 
   static const char* select_wmma_16xn_suffix_for_req(int req, uint32_t type, uint64_t cols, uint64_t rows, int m_cap,
                                                      bool enable_16x16_opt = false) {
-    bool is_kq = (type == 12 || type == 13 || type == 14 || type == 18 || type == 21 || type == 22 || type == 23);
+    bool is_kq = (type == 10 || type == 12 || type == 13 || type == 14 || type == 16 || type == 17 ||
+                  type == 18 || type == 21 || type == 22 || type == 23);
     if (req == 16 && (m_cap % 16) == 0 && rows >= 16 && (is_kq || (cols % 256) == 0)) {
       return (enable_16x16_opt && is_wmma_16x16_opt_type(type)) ? "_16x16_opt" : "_16x16";
     }
@@ -6519,6 +6537,7 @@ struct DenseTransformerEngine {
       return nullptr;
     }
     if (tg == 12) return "wmma_gemm_gu_q4_k_16x16_opt_act";
+    if (tg == 16) return "wmma_gemm_gu_iq2_xxs_16x16_opt_act";
     if (tg == 21) return "wmma_gemm_gu_iq3_s_16x16_opt_act";
     return nullptr;
   }
@@ -6662,16 +6681,35 @@ struct DenseTransformerEngine {
       std::string sym = std::string("wmma_gemm_q3_k") + (use_128 ? "_128x128" : "_64x64");
       push(list, get_kernel("prefill_wmma_quant_ext_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
     } else if (ti.type == 10) {
-      std::string sym = std::string("wmma_gemm_q2_k") + (use_128 ? "_128x128" : "_64x64");
-      push(list, get_kernel("prefill_wmma_q2_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+      if (suf16 && std::string(suf16) == "_16x16_opt") {
+        const bool q2f = env_flag("STRATA_HRX_Q2_16X16_FAST", true);
+        push(list, get_kernel(q2f ? "prefill_wmma_q2_16x16_fast_gfx12.loom" : "prefill_wmma_q2_16x16_gfx12.loom",
+                              c.str(), q2f ? "wmma_gemm_q2_k_16x16_fast" : "wmma_gemm_q2_k_16x16_opt"),
+             {wb, x_f16, y_f32, meta_buf});
+      } else {
+        std::string sym = std::string("wmma_gemm_q2_k") + (use_128 ? "_128x128" : "_64x64");
+        push(list, get_kernel("prefill_wmma_q2_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+      }
     } else if (ti.type == 16) {
       if (!b_iq2xxs_grid) b_iq2xxs_grid = upload_new_vram(kIq2xxsGridU32, sizeof(kIq2xxsGridU32));
-      std::string sym = std::string("wmma_gemm_iq2_xxs") + (use_128 ? "_128x128" : "_64x64");
-      push(list, get_kernel("prefill_wmma_q2_gfx12.loom", c.str(), sym), {wb, b_iq2xxs_grid, x_f16, y_f32, meta_buf});
+      if (suf16 && std::string(suf16) == "_16x16_opt") {
+        const bool q2f = env_flag("STRATA_HRX_Q2_16X16_FAST", true);
+        push(list, get_kernel(q2f ? "prefill_wmma_q2_16x16_fast_gfx12.loom" : "prefill_wmma_q2_16x16_gfx12.loom",
+                              c.str(), q2f ? "wmma_gemm_iq2_xxs_16x16_fast" : "wmma_gemm_iq2_xxs_16x16_opt"),
+             {wb, b_iq2xxs_grid, x_f16, y_f32, meta_buf});
+      } else {
+        std::string sym = std::string("wmma_gemm_iq2_xxs") + (use_128 ? "_128x128" : "_64x64");
+        push(list, get_kernel("prefill_wmma_q2_gfx12.loom", c.str(), sym), {wb, b_iq2xxs_grid, x_f16, y_f32, meta_buf});
+      }
     } else if (ti.type == 17) {
       if (!b_iq2xs_grid) b_iq2xs_grid = upload_new_vram(kIq2xsGridU32, sizeof(kIq2xsGridU32));
-      std::string sym = std::string("wmma_gemm_iq2_xs") + (use_128 ? "_128x128" : "_64x64");
-      push(list, get_kernel("prefill_wmma_q2_gfx12.loom", c.str(), sym), {wb, b_iq2xs_grid, x_f16, y_f32, meta_buf});
+      if (suf16 && std::string(suf16) == "_16x16_opt") {
+        push(list, get_kernel("prefill_wmma_q2_16x16_gfx12.loom", c.str(), "wmma_gemm_iq2_xs_16x16_opt"),
+             {wb, b_iq2xs_grid, x_f16, y_f32, meta_buf});
+      } else {
+        std::string sym = std::string("wmma_gemm_iq2_xs") + (use_128 ? "_128x128" : "_64x64");
+        push(list, get_kernel("prefill_wmma_q2_gfx12.loom", c.str(), sym), {wb, b_iq2xs_grid, x_f16, y_f32, meta_buf});
+      }
     } else if (ti.type == 1) {
       std::string sym = std::string("wmma_gemm_f16") + suf;
       push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, x_f16, y_f32, meta_buf});
@@ -6688,8 +6726,13 @@ struct DenseTransformerEngine {
         push(list, get_kernel(loom_file, c.str(), sym), {wb, x_f16, y_f32, meta_buf});
       }
     } else if (ti.type == 12) {
-      std::string sym = std::string("wmma_gemm_q4_k") + suf;
-      push(list, get_kernel(loom_file, c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+      if (m_cap <= 16 && suf16 && std::string(suf16) == "_16x16_opt" && env_flag("STRATA_HRX_16X16_FAST", true)) {
+        push(list, get_kernel("prefill_wmma_16x16_fast_gfx12.loom", c.str(), "wmma_gemm_q4_k_16x16_fast"),
+             {wb, x_f16, y_f32, meta_buf});
+      } else {
+        std::string sym = std::string("wmma_gemm_q4_k") + suf;
+        push(list, get_kernel(loom_file, c.str(), sym), {wb, x_f16, y_f32, meta_buf});
+      }
     } else if (ti.type == 13) {
       std::string sym = std::string("wmma_gemm_q5_k") + suf;
       push(list, get_kernel(loom_file, c.str(), sym), {wb, x_f16, y_f32, meta_buf});
@@ -6698,16 +6741,34 @@ struct DenseTransformerEngine {
       push(list, get_kernel(loom_file, c.str(), sym), {wb, x_f16, y_f32, meta_buf});
     } else if (ti.type == 18) {
       if (!b_iq3xxs_grid) b_iq3xxs_grid = upload_new_vram(kIq3xxsGridU32, sizeof(kIq3xxsGridU32));
-      std::string sym = std::string("wmma_gemm_iq3_xxs") + suf;
-      push(list, get_kernel(loom_file, c.str(), sym), {wb, b_iq3xxs_grid, x_f16, y_f32, meta_buf});
+      if (m_cap <= 16 && suf16 && std::string(suf16) == "_16x16_opt" && env_flag("STRATA_HRX_IQ3_LUT", true)) {
+        push(list, get_kernel("prefill_wmma_iq3_lut_gfx12.loom", c.str(), "wmma_gemm_iq3_xxs_16x16_lut"),
+             {wb, b_iq3xxs_grid, x_f16, y_f32, meta_buf});
+      } else {
+        std::string sym = std::string("wmma_gemm_iq3_xxs") + suf;
+        push(list, get_kernel(loom_file, c.str(), sym), {wb, b_iq3xxs_grid, x_f16, y_f32, meta_buf});
+      }
     } else if (ti.type == 21) {
       if (!b_iq3s_grid) b_iq3s_grid = upload_new_vram(kIq3sGridU32, sizeof(kIq3sGridU32));
-      std::string sym = std::string("wmma_gemm_iq3_s") + suf;
-      push(list, get_kernel(loom_file, c.str(), sym), {wb, b_iq3s_grid, x_f16, y_f32, meta_buf});
+      if (m_cap <= 16 && suf16 && std::string(suf16) == "_16x16_opt" && env_flag("STRATA_HRX_IQ3_LUT", true)) {
+        push(list, get_kernel("prefill_wmma_iq3_lut_gfx12.loom", c.str(), "wmma_gemm_iq3_s_16x16_lut"),
+             {wb, b_iq3s_grid, x_f16, y_f32, meta_buf});
+      } else if (m_cap <= 16 && suf16 && std::string(suf16) == "_16x16_opt" && env_flag("STRATA_HRX_16X16_FAST_IQ3S", false)) {
+        push(list, get_kernel("prefill_wmma_16x16_fast_gfx12.loom", c.str(), "wmma_gemm_iq3_s_16x16_fast"),
+             {wb, b_iq3s_grid, x_f16, y_f32, meta_buf});
+      } else {
+        std::string sym = std::string("wmma_gemm_iq3_s") + suf;
+        push(list, get_kernel(loom_file, c.str(), sym), {wb, b_iq3s_grid, x_f16, y_f32, meta_buf});
+      }
     } else if (ti.type == 22) {
       if (!b_iq2s_grid) b_iq2s_grid = upload_new_vram(kIq2sGridU32, sizeof(kIq2sGridU32));
-      std::string sym = std::string("wmma_gemm_iq2_s") + suf;
-      push(list, get_kernel(loom_file, c.str(), sym), {wb, b_iq2s_grid, x_f16, y_f32, meta_buf});
+      if (m_cap <= 16 && suf16 && std::string(suf16) == "_16x16_opt" && env_flag("STRATA_HRX_IQ3_LUT", true)) {
+        push(list, get_kernel("prefill_wmma_iq3_lut_gfx12.loom", c.str(), "wmma_gemm_iq2_s_16x16_lut"),
+             {wb, b_iq2s_grid, x_f16, y_f32, meta_buf});
+      } else {
+        std::string sym = std::string("wmma_gemm_iq2_s") + suf;
+        push(list, get_kernel(loom_file, c.str(), sym), {wb, b_iq2s_grid, x_f16, y_f32, meta_buf});
+      }
     } else if (ti.type == 23) {
       std::string sym = std::string("wmma_gemm_iq4_xs") + suf;
       push(list, get_kernel("prefill_wmma_dense_gfx12.loom", c.str(), sym), {wb, b_iq4xs_pair, x_f16, y_f32, meta_buf});
@@ -7743,7 +7804,9 @@ struct DenseTransformerEngine {
                     (hrx_hal_runtime_is_gfx12(rt) != 0) &&
                     (cfg.head_dim == 128 || cfg.head_dim == 256) &&
                     (df_block_size > 1 && df_block_size <= 32);
-    int M = df_block_size;
+    int M = (!vf_use_dp4a && hrx_hal_runtime_is_gfx12(rt) != 0)
+                ? std::max(16, ((df_block_size + 15) / 16) * 16)
+                : df_block_size;
     if (can_tree && df_block_size == 16) {
       M = dflash_tree_m_env(16);
     }

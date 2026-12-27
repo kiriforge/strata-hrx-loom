@@ -5632,7 +5632,7 @@ static int run_dense_transformer(GgufFile& model,
             strata::dflash::SuffixProposal sprop;
             bool used_suffix = false;
             if (use_df_suffix) {
-              sprop = df_suffix.peek(ct, max_v);
+              sprop = df_suffix.peek_exact(ct, max_v);
               if (sprop.has_draft()) {
                 draft_toks.assign(sprop.ids.begin() + 1, sprop.ids.end());
                 used_suffix = true;
@@ -6059,7 +6059,7 @@ static int run_dense_transformer(GgufFile& model,
             double td_s = now_ms();
             double d_us = 0.0;
             if (use_df_suffix) {
-              sprop = df_suffix.peek(ct, max_v);
+              sprop = df_suffix.peek_exact(ct, max_v);
               if (sprop.has_draft()) {
                 draft_toks.assign(sprop.ids.begin() + 1, sprop.ids.end());
                 used_suffix = true;

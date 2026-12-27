@@ -985,9 +985,7 @@ kernel.def @pq_gdn_chunk_scan() {
   %c32 = index.constant 32 : index
   %c64 = index.constant 64 : index
   %c96 = index.constant 96 : index
-  %lds_kq_b = index.constant 8192 : offset   // 16 x 128 x 4 B
-  %lds_v_b = index.constant 512 : offset     // 16 x 8 x 4 B
-  %lds_bd_b = index.constant 128 : offset    // 16 x 2 x 4 B
+  %lds_kq_b = index.constant 4096 : offset   // 8 x 128 x 4 B (k+q=8192B exact -> occ 100%!)
   %hk = config.get @pq.gdn_hk : index
   %hv = config.get @pq.gdn_hv : index
   %s = config.get @pq.gdn_s : index
@@ -1023,19 +1021,16 @@ kernel.def @pq_gdn_chunk_scan() {
 
   %k_lds = buffer.alloca<workgroup> align(16) %lds_kq_b : buffer
   %q_lds = buffer.alloca<workgroup> align(16) %lds_kq_b : buffer
-  %v_lds = buffer.alloca<workgroup> align(16) %lds_v_b : buffer
-  %bd_lds = buffer.alloca<workgroup> align(16) %lds_bd_b : buffer
-  %klv = buffer.view %k_lds[%base] : buffer -> view<16x128xf32>
-  %qlv = buffer.view %q_lds[%base] : buffer -> view<16x128xf32>
-  %vlv = buffer.view %v_lds[%base] : buffer -> view<16x8xf32>
-  %bdlv = buffer.view %bd_lds[%base] : buffer -> view<16x2xf32>
+  %klv = buffer.view %k_lds[%base] : buffer -> view<8x128xf32>
+  %qlv = buffer.view %q_lds[%base] : buffer -> view<8x128xf32>
 
   %dt_r = view.load %dtv[%h] : view<[%hv]xf32> -> f32
   %sa_r = view.load %sav[%h] : view<[%hv]xf32> -> f32
-  %v_tb = index.div %tid, %c8 : index
-  %v_col = index.rem %tid, %c8 : index
-  %v_j = index.add %j_base, %v_col : index
   %is_l0 = index.cmp eq, %lane, %c0 : index
+  %tb_l0 = index.div %tid, %c32 : index
+  %tb_l1 = index.add %tb_l0, %c4 : index
+  %c32_m = index.rem %tid, %c32 : index
+  %col4 = index.mul %c32_m, %c4 : index
 
   %sg_sz = target.subgroup.size : index
   %is_w32 = index.cmp eq, %sg_sz, %c32 : index
@@ -1059,42 +1054,28 @@ kernel.def @pq_gdn_chunk_scan() {
     %sv12 = view.load %stv[%h, %r2, %j1] : view<[%hv]x[%s]x[%s]xf32> -> f32
     %sv13 = view.load %stv[%h, %r3, %j1] : view<[%hv]x[%s]x[%s]xf32> -> f32
 
-    %fs00, %fs01, %fs02, %fs03, %fs10, %fs11, %fs12, %fs13 = scf.for %t0 = [%c0 to %ma step %c16](
+    %fs00, %fs01, %fs02, %fs03, %fs10, %fs11, %fs12, %fs13 = scf.for %t0 = [%c0 to %ma step %c8](
       %o00 = %sv00 : f32, %o01 = %sv01 : f32, %o02 = %sv02 : f32, %o03 = %sv03 : f32,
       %o10 = %sv10 : f32, %o11 = %sv11 : f32, %o12 = %sv12 : f32, %o13 = %sv13 : f32
     ) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
       %rem = index.sub %ma, %t0 : index
-      %has16 = index.cmp uge, %rem, %c16 : index
-      %tlen = scf.select %has16, %c16, %rem : index
-      scf.for %tb = [%c0 to %tlen step %c1] {
-        %tg = index.add %t0, %tb : index
-        %kv_t = view.load %qcv[%tg, %k_h, %tid] : view<[%m]x[%h_conv]x[%s]xf32> -> f32
-        %qv_t = view.load %qcv[%tg, %q_h, %tid] : view<[%m]x[%h_conv]x[%s]xf32> -> f32
-        view.store %kv_t, %klv[%tb, %tid] : f32, view<16x128xf32>
-        view.store %qv_t, %qlv[%tb, %tid] : f32, view<16x128xf32>
+      %has8 = index.cmp uge, %rem, %c8 : index
+      %tlen = scf.select %has8, %c8, %rem : index
+      %ok_l0 = index.cmp ult, %tb_l0, %tlen : index
+      scf.if %ok_l0 {
+        %tg0 = index.add %t0, %tb_l0 : index
+        %kv0 = vector.load %qcv[%tg0, %k_h, %col4] : view<[%m]x[%h_conv]x[%s]xf32> -> vector<4xf32>
+        %qv0 = vector.load %qcv[%tg0, %q_h, %col4] : view<[%m]x[%h_conv]x[%s]xf32> -> vector<4xf32>
+        vector.store %kv0, %klv[%tb_l0, %col4] : vector<4xf32>, view<8x128xf32>
+        vector.store %qv0, %qlv[%tb_l0, %col4] : vector<4xf32>, view<8x128xf32>
       }
-      %v_ok = index.cmp ult, %v_tb, %tlen : index
-      scf.if %v_ok {
-        %v_tg = index.add %t0, %v_tb : index
-        %vv = view.load %qcv[%v_tg, %v_h, %v_j] : view<[%m]x[%h_conv]x[%s]xf32> -> f32
-        view.store %vv, %vlv[%v_tb, %v_col] : f32, view<16x8xf32>
-      }
-      %bd_ok = index.cmp ult, %tid, %tlen : index
-      scf.if %bd_ok {
-        %bd_tg = index.add %t0, %tid : index
-        %beta_r = view.load %bav[%bd_tg, %h] : view<[%m]x[%ba_len]xf32> -> f32
-        %beta = func.call @pq_sigmoid(%beta_r) : (f32) -> (f32)
-        %alpha_r = view.load %bav[%bd_tg, %alpha_i] : view<[%m]x[%ba_len]xf32> -> f32
-        %ad = scalar.addf %alpha_r, %dt_r : f32
-        %big = scalar.cmpf ogt, %ad, %c20 : f32
-        %ead = scalar.expf<afn> %ad : f32
-        %o_ead = scalar.addf %one, %ead : f32
-        %sp_raw = scalar.logf<afn> %o_ead : f32
-        %sp = scf.select %big, %ad, %sp_raw : f32
-        %g_log = scalar.mulf %sp, %sa_r : f32
-        %dec = scalar.expf<afn> %g_log : f32
-        view.store %beta, %bdlv[%tid, %c0] : f32, view<16x2xf32>
-        view.store %dec, %bdlv[%tid, %c1] : f32, view<16x2xf32>
+      %ok_l1 = index.cmp ult, %tb_l1, %tlen : index
+      scf.if %ok_l1 {
+        %tg1 = index.add %t0, %tb_l1 : index
+        %kv1 = vector.load %qcv[%tg1, %k_h, %col4] : view<[%m]x[%h_conv]x[%s]xf32> -> vector<4xf32>
+        %qv1 = vector.load %qcv[%tg1, %q_h, %col4] : view<[%m]x[%h_conv]x[%s]xf32> -> vector<4xf32>
+        vector.store %kv1, %klv[%tb_l1, %col4] : vector<4xf32>, view<8x128xf32>
+        vector.store %qv1, %qlv[%tb_l1, %col4] : vector<4xf32>, view<8x128xf32>
       }
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
@@ -1104,18 +1085,28 @@ kernel.def @pq_gdn_chunk_scan() {
         %a10 = %o10 : f32, %a11 = %o11 : f32, %a12 = %o12 : f32, %a13 = %o13 : f32
       ) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
         %tg = index.add %t0, %tb : index
-        %k0 = view.load %klv[%tb, %r0] : view<16x128xf32> -> f32
-        %k1 = view.load %klv[%tb, %r1] : view<16x128xf32> -> f32
-        %k2 = view.load %klv[%tb, %r2] : view<16x128xf32> -> f32
-        %k3 = view.load %klv[%tb, %r3] : view<16x128xf32> -> f32
-        %q0 = view.load %qlv[%tb, %r0] : view<16x128xf32> -> f32
-        %q1 = view.load %qlv[%tb, %r1] : view<16x128xf32> -> f32
-        %q2 = view.load %qlv[%tb, %r2] : view<16x128xf32> -> f32
-        %q3 = view.load %qlv[%tb, %r3] : view<16x128xf32> -> f32
-        %beta = view.load %bdlv[%tb, %c0] : view<16x2xf32> -> f32
-        %dec = view.load %bdlv[%tb, %c1] : view<16x2xf32> -> f32
-        %vj0 = view.load %vlv[%tb, %lc0] : view<16x8xf32> -> f32
-        %vj1 = view.load %vlv[%tb, %lc1] : view<16x8xf32> -> f32
+        // Issue global/scalar loads before LDS reads and transcendentals to hide latency.
+        %beta_r = view.load %bav[%tg, %h] : view<[%m]x[%ba_len]xf32> -> f32
+        %alpha_r = view.load %bav[%tg, %alpha_i] : view<[%m]x[%ba_len]xf32> -> f32
+        %vj0 = view.load %qcv[%tg, %v_h, %j0] : view<[%m]x[%h_conv]x[%s]xf32> -> f32
+        %vj1 = view.load %qcv[%tg, %v_h, %j1] : view<[%m]x[%h_conv]x[%s]xf32> -> f32
+        %k0 = view.load %klv[%tb, %r0] : view<8x128xf32> -> f32
+        %k1 = view.load %klv[%tb, %r1] : view<8x128xf32> -> f32
+        %k2 = view.load %klv[%tb, %r2] : view<8x128xf32> -> f32
+        %k3 = view.load %klv[%tb, %r3] : view<8x128xf32> -> f32
+        %q0 = view.load %qlv[%tb, %r0] : view<8x128xf32> -> f32
+        %q1 = view.load %qlv[%tb, %r1] : view<8x128xf32> -> f32
+        %q2 = view.load %qlv[%tb, %r2] : view<8x128xf32> -> f32
+        %q3 = view.load %qlv[%tb, %r3] : view<8x128xf32> -> f32
+        %beta = func.call @pq_sigmoid(%beta_r) : (f32) -> (f32)
+        %ad = scalar.addf %alpha_r, %dt_r : f32
+        %big = scalar.cmpf ogt, %ad, %c20 : f32
+        %ead = scalar.expf<afn> %ad : f32
+        %o_ead = scalar.addf %one, %ead : f32
+        %sp_raw = scalar.logf<afn> %o_ead : f32
+        %sp = scf.select %big, %ad, %sp_raw : f32
+        %g_log = scalar.mulf %sp, %sa_r : f32
+        %dec = scalar.expf<afn> %g_log : f32
 
         // Col 0
         %p00 = scalar.mulf<contract> %a00, %k0 : f32
@@ -1222,42 +1213,28 @@ kernel.def @pq_gdn_chunk_scan() {
     %sv30 = view.load %stv[%h, %r0, %j3] : view<[%hv]x[%s]x[%s]xf32> -> f32
     %sv31 = view.load %stv[%h, %r1, %j3] : view<[%hv]x[%s]x[%s]xf32> -> f32
 
-    %fs00, %fs01, %fs10, %fs11, %fs20, %fs21, %fs30, %fs31 = scf.for %t0 = [%c0 to %ma step %c16](
+    %fs00, %fs01, %fs10, %fs11, %fs20, %fs21, %fs30, %fs31 = scf.for %t0 = [%c0 to %ma step %c8](
       %o00 = %sv00 : f32, %o01 = %sv01 : f32, %o10 = %sv10 : f32, %o11 = %sv11 : f32,
       %o20 = %sv20 : f32, %o21 = %sv21 : f32, %o30 = %sv30 : f32, %o31 = %sv31 : f32
     ) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
       %rem = index.sub %ma, %t0 : index
-      %has16 = index.cmp uge, %rem, %c16 : index
-      %tlen = scf.select %has16, %c16, %rem : index
-      scf.for %tb = [%c0 to %tlen step %c1] {
-        %tg = index.add %t0, %tb : index
-        %kv_t = view.load %qcv[%tg, %k_h, %tid] : view<[%m]x[%h_conv]x[%s]xf32> -> f32
-        %qv_t = view.load %qcv[%tg, %q_h, %tid] : view<[%m]x[%h_conv]x[%s]xf32> -> f32
-        view.store %kv_t, %klv[%tb, %tid] : f32, view<16x128xf32>
-        view.store %qv_t, %qlv[%tb, %tid] : f32, view<16x128xf32>
+      %has8 = index.cmp uge, %rem, %c8 : index
+      %tlen = scf.select %has8, %c8, %rem : index
+      %ok_l0 = index.cmp ult, %tb_l0, %tlen : index
+      scf.if %ok_l0 {
+        %tg0 = index.add %t0, %tb_l0 : index
+        %kv0 = vector.load %qcv[%tg0, %k_h, %col4] : view<[%m]x[%h_conv]x[%s]xf32> -> vector<4xf32>
+        %qv0 = vector.load %qcv[%tg0, %q_h, %col4] : view<[%m]x[%h_conv]x[%s]xf32> -> vector<4xf32>
+        vector.store %kv0, %klv[%tb_l0, %col4] : vector<4xf32>, view<8x128xf32>
+        vector.store %qv0, %qlv[%tb_l0, %col4] : vector<4xf32>, view<8x128xf32>
       }
-      %v_ok = index.cmp ult, %v_tb, %tlen : index
-      scf.if %v_ok {
-        %v_tg = index.add %t0, %v_tb : index
-        %vv = view.load %qcv[%v_tg, %v_h, %v_j] : view<[%m]x[%h_conv]x[%s]xf32> -> f32
-        view.store %vv, %vlv[%v_tb, %v_col] : f32, view<16x8xf32>
-      }
-      %bd_ok = index.cmp ult, %tid, %tlen : index
-      scf.if %bd_ok {
-        %bd_tg = index.add %t0, %tid : index
-        %beta_r = view.load %bav[%bd_tg, %h] : view<[%m]x[%ba_len]xf32> -> f32
-        %beta = func.call @pq_sigmoid(%beta_r) : (f32) -> (f32)
-        %alpha_r = view.load %bav[%bd_tg, %alpha_i] : view<[%m]x[%ba_len]xf32> -> f32
-        %ad = scalar.addf %alpha_r, %dt_r : f32
-        %big = scalar.cmpf ogt, %ad, %c20 : f32
-        %ead = scalar.expf<afn> %ad : f32
-        %o_ead = scalar.addf %one, %ead : f32
-        %sp_raw = scalar.logf<afn> %o_ead : f32
-        %sp = scf.select %big, %ad, %sp_raw : f32
-        %g_log = scalar.mulf %sp, %sa_r : f32
-        %dec = scalar.expf<afn> %g_log : f32
-        view.store %beta, %bdlv[%tid, %c0] : f32, view<16x2xf32>
-        view.store %dec, %bdlv[%tid, %c1] : f32, view<16x2xf32>
+      %ok_l1 = index.cmp ult, %tb_l1, %tlen : index
+      scf.if %ok_l1 {
+        %tg1 = index.add %t0, %tb_l1 : index
+        %kv1 = vector.load %qcv[%tg1, %k_h, %col4] : view<[%m]x[%h_conv]x[%s]xf32> -> vector<4xf32>
+        %qv1 = vector.load %qcv[%tg1, %q_h, %col4] : view<[%m]x[%h_conv]x[%s]xf32> -> vector<4xf32>
+        vector.store %kv1, %klv[%tb_l1, %col4] : vector<4xf32>, view<8x128xf32>
+        vector.store %qv1, %qlv[%tb_l1, %col4] : vector<4xf32>, view<8x128xf32>
       }
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
@@ -1266,16 +1243,25 @@ kernel.def @pq_gdn_chunk_scan() {
         %a20 = %o20 : f32, %a21 = %o21 : f32, %a30 = %o30 : f32, %a31 = %o31 : f32
       ) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
         %tg = index.add %t0, %tb : index
-        %k0 = view.load %klv[%tb, %r0] : view<16x128xf32> -> f32
-        %k1 = view.load %klv[%tb, %r1] : view<16x128xf32> -> f32
-        %q0 = view.load %qlv[%tb, %r0] : view<16x128xf32> -> f32
-        %q1 = view.load %qlv[%tb, %r1] : view<16x128xf32> -> f32
-        %beta = view.load %bdlv[%tb, %c0] : view<16x2xf32> -> f32
-        %dec = view.load %bdlv[%tb, %c1] : view<16x2xf32> -> f32
-        %vj0 = view.load %vlv[%tb, %lc0] : view<16x8xf32> -> f32
-        %vj1 = view.load %vlv[%tb, %lc1] : view<16x8xf32> -> f32
-        %vj2 = view.load %vlv[%tb, %lc2] : view<16x8xf32> -> f32
-        %vj3 = view.load %vlv[%tb, %lc3] : view<16x8xf32> -> f32
+        %beta_r = view.load %bav[%tg, %h] : view<[%m]x[%ba_len]xf32> -> f32
+        %alpha_r = view.load %bav[%tg, %alpha_i] : view<[%m]x[%ba_len]xf32> -> f32
+        %vj0 = view.load %qcv[%tg, %v_h, %j0] : view<[%m]x[%h_conv]x[%s]xf32> -> f32
+        %vj1 = view.load %qcv[%tg, %v_h, %j1] : view<[%m]x[%h_conv]x[%s]xf32> -> f32
+        %vj2 = view.load %qcv[%tg, %v_h, %j2] : view<[%m]x[%h_conv]x[%s]xf32> -> f32
+        %vj3 = view.load %qcv[%tg, %v_h, %j3] : view<[%m]x[%h_conv]x[%s]xf32> -> f32
+        %k0 = view.load %klv[%tb, %r0] : view<8x128xf32> -> f32
+        %k1 = view.load %klv[%tb, %r1] : view<8x128xf32> -> f32
+        %q0 = view.load %qlv[%tb, %r0] : view<8x128xf32> -> f32
+        %q1 = view.load %qlv[%tb, %r1] : view<8x128xf32> -> f32
+        %beta = func.call @pq_sigmoid(%beta_r) : (f32) -> (f32)
+        %ad = scalar.addf %alpha_r, %dt_r : f32
+        %big = scalar.cmpf ogt, %ad, %c20 : f32
+        %ead = scalar.expf<afn> %ad : f32
+        %o_ead = scalar.addf %one, %ead : f32
+        %sp_raw = scalar.logf<afn> %o_ead : f32
+        %sp = scf.select %big, %ad, %sp_raw : f32
+        %g_log = scalar.mulf %sp, %sa_r : f32
+        %dec = scalar.expf<afn> %g_log : f32
 
         %p00 = scalar.mulf<contract> %a00, %k0 : f32
         %p01 = scalar.mulf<contract> %a01, %k1 : f32
