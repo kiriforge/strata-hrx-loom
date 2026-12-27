@@ -32,7 +32,17 @@
 #include <vector>
 #ifndef _WIN32
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <io.h>
+#include <windows.h>
 #endif
 
 namespace strata::dt {
@@ -1847,6 +1857,16 @@ struct DenseTransformerEngine {
   hrx_hal_buffer_t* b_kv_discard = nullptr;
   // Gemma 4 Per-Layer Embeddings (PLE) state (active only when cfg.ple_dim > 0 and PLE tensors exist)
   bool has_ple = false;
+  bool pf_ple_q5k_mode = false;
+  const uint8_t* ple_mmap_base = nullptr;
+  const uint8_t* ple_mmap_data = nullptr;
+  size_t ple_mmap_len = 0;
+  uint64_t ple_row_bytes = 0;
+#ifdef _WIN32
+  void* ple_mmap_obj = nullptr;
+#endif
+  std::vector<uint8_t> h_ple_raw_buf;
+  std::vector<float> h_ple_chunk_buf;
   hrx_hal_buffer_t* b_ple_model_proj = nullptr;
   hrx_hal_buffer_t* b_ple_proj_norm = nullptr;
   hrx_hal_buffer_t* b_params_ple = nullptr;
@@ -2094,6 +2114,18 @@ struct DenseTransformerEngine {
     if (vf_tree_compact_cmd) hrx_hal_cmdbuf_destroy(vf_tree_compact_cmd);
     for (auto& kv : kernels) hrx_hal_kernel_destroy(kv.second);
     for (auto* b : owned_buffers) hrx_hal_buffer_destroy(b);
+    if (ple_mmap_base) {
+#ifdef _WIN32
+      UnmapViewOfFile(ple_mmap_base);
+      if (ple_mmap_obj) CloseHandle((HANDLE)ple_mmap_obj);
+      ple_mmap_obj = nullptr;
+#else
+      munmap((void*)ple_mmap_base, ple_mmap_len);
+#endif
+      ple_mmap_base = nullptr;
+      ple_mmap_data = nullptr;
+      ple_mmap_len = 0;
+    }
   }
 
   hrx_hal_buffer_t* alloc_vram(size_t bytes, bool zero_init = false, bool allow_fail = false) {
@@ -2501,6 +2533,50 @@ struct DenseTransformerEngine {
         layer_ple_idx[l] = upload_new_vram(&li, sizeof(li));
       }
       if (log_fp) std::fprintf(log_fp, "[DT] gemma4 PLE active: ple_dim=%u (host row lookup + GPU gate/proj)\n", cfg.ple_dim);
+      const auto& t_ple_emb = tmeta.at("per_layer_token_embd.weight");
+      size_t ple_tot_elems = (size_t)cfg.n_layer * (size_t)cfg.ple_dim;
+      if (dt_row_bytes(t_ple_emb.type, ple_tot_elems, ple_row_bytes)) {
+        uint64_t ple_file_off = data_offset + t_ple_emb.offset;
+        uint64_t ple_end_off = ple_file_off + t_ple_emb.nbytes;
+#ifdef _WIN32
+        SYSTEM_INFO si; GetSystemInfo(&si);
+        uint64_t gran = (uint64_t)(si.dwAllocationGranularity ? si.dwAllocationGranularity : 65536u);
+        uint64_t map_off = (ple_file_off / gran) * gran;
+        size_t map_len = (size_t)(ple_end_off - map_off);
+        HANDLE fh = (HANDLE)_get_osfhandle(_fileno(model_fp));
+        if (fh != INVALID_HANDLE_VALUE && map_len > 0 && ple_end_off <= model_file_size) {
+          HANDLE hm = CreateFileMappingA(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+          if (hm) {
+            void* p = MapViewOfFile(hm, FILE_MAP_READ, (DWORD)(map_off >> 32), (DWORD)(map_off & 0xFFFFFFFFULL), map_len);
+            if (p) {
+              ple_mmap_obj = (void*)hm;
+              ple_mmap_base = (const uint8_t*)p;
+              ple_mmap_data = ple_mmap_base + (size_t)(ple_file_off - map_off);
+              ple_mmap_len = map_len;
+            } else {
+              CloseHandle(hm);
+            }
+          }
+        }
+#else
+        uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+        uint64_t map_off = (ple_file_off / page) * page;
+        size_t map_len = (size_t)(ple_end_off - map_off);
+        if (map_len > 0 && ple_end_off <= model_file_size) {
+          void* p = ::mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fileno(model_fp), (off_t)map_off);
+          if (p != MAP_FAILED) {
+            ple_mmap_base = (const uint8_t*)p;
+            ple_mmap_data = ple_mmap_base + (size_t)(ple_file_off - map_off);
+            ple_mmap_len = map_len;
+          }
+        }
+#endif
+        pf_ple_q5k_mode = (t_ple_emb.type == 13 && cfg.ple_dim == 256 && env_flag("STRATA_HRX_PLE_Q5K", true));
+        if (log_fp) {
+          std::fprintf(log_fp, "[DT] gemma4 PLE accel: mmap=%d pf_q5k_fused=%d row_bytes=%llu\n",
+                       ple_mmap_data ? 1 : 0, pf_ple_q5k_mode ? 1 : 0, (unsigned long long)ple_row_bytes);
+        }
+      }
     }
     b_attn_out = alloc_vram((size_t)m_qdim * 4, false);
     if (has_attn_gate) b_attn_gate = alloc_vram((size_t)m_qdim * 4, false);
@@ -3836,16 +3912,25 @@ struct DenseTransformerEngine {
       std::fprintf(stderr, "FATAL [DT-PLE] token id %d out of per_layer_token_embd bounds\n", tok);
       std::exit(1);
     }
-    uint64_t rb = 0;
-    if (!dt_row_bytes(ti.type, ple_tot, rb)) {
+    uint64_t rb = ple_row_bytes;
+    if (rb == 0 && !dt_row_bytes(ti.type, ple_tot, rb)) {
       std::fprintf(stderr, "FATAL [DT-PLE] unsupported per_layer_token_embd type %u\n", ti.type);
       std::exit(1);
     }
-    std::vector<uint8_t>& raw = h_embed_row_buf;
-    raw.resize((size_t)rb);
-    uint64_t off = data_offset + ti.offset + (uint64_t)tok * rb;
-    if (!dt_read_at(model_fp, off, raw.data(), raw.size()) ||
-        !decode_quant_row_f32(ti.type, raw.data(), raw.size(), ple_tot, out.data())) {
+    const uint8_t* src_ptr = nullptr;
+    if (ple_mmap_data) {
+      src_ptr = ple_mmap_data + (uint64_t)tok * rb;
+    } else {
+      std::vector<uint8_t>& raw = h_embed_row_buf;
+      raw.resize((size_t)rb);
+      uint64_t off = data_offset + ti.offset + (uint64_t)tok * rb;
+      if (!dt_read_at(model_fp, off, raw.data(), raw.size())) {
+        std::fprintf(stderr, "FATAL [DT-PLE] failed reading per_layer_token_embd row %d\n", tok);
+        std::exit(1);
+      }
+      src_ptr = raw.data();
+    }
+    if (!decode_quant_row_f32(ti.type, src_ptr, (size_t)rb, ple_tot, out.data())) {
       std::fprintf(stderr, "FATAL [DT-PLE] failed decoding per_layer_token_embd row %d\n", tok);
       std::exit(1);
     }
@@ -3853,13 +3938,63 @@ struct DenseTransformerEngine {
     for (size_t i = 0; i < ple_tot; ++i) out[i] *= sc;
   }
 
+  void prepare_chunk_ple_embeds_q5k(const int32_t* tokens, size_t count, std::vector<uint8_t>& out_raw) {
+    const auto& ti = tmeta.at("per_layer_token_embd.weight");
+    const size_t rb = (size_t)cfg.n_layer * 176ULL;
+    out_raw.resize(count * rb);
+    for (size_t t = 0; t < count; ++t) {
+      int32_t tok = tokens[t];
+      if (tok < 0 || (ti.dims.size() >= 2 && (uint64_t)tok >= ti.dims[1])) {
+        std::fprintf(stderr, "FATAL [DT-PLE] token id %d out of per_layer_token_embd bounds\n", tok);
+        std::exit(1);
+      }
+      uint8_t* dst = out_raw.data() + t * rb;
+      if (ple_mmap_data) {
+        std::memcpy(dst, ple_mmap_data + (uint64_t)tok * rb, rb);
+      } else {
+        uint64_t off = data_offset + ti.offset + (uint64_t)tok * rb;
+        if (!dt_read_at(model_fp, off, dst, rb)) {
+          std::fprintf(stderr, "FATAL [DT-PLE] failed reading per_layer_token_embd row %d\n", tok);
+          std::exit(1);
+        }
+      }
+    }
+  }
+
   void prepare_chunk_ple_embeds(const int32_t* tokens, size_t count, std::vector<float>& out_flat) {
     size_t ple_tot = (size_t)cfg.n_layer * (size_t)cfg.ple_dim;
     out_flat.resize(count * ple_tot);
-    std::vector<float> row;
+    const auto& ti = tmeta.at("per_layer_token_embd.weight");
+    uint64_t rb = ple_row_bytes;
+    if (rb == 0 && !dt_row_bytes(ti.type, ple_tot, rb)) {
+      std::fprintf(stderr, "FATAL [DT-PLE] unsupported per_layer_token_embd type %u\n", ti.type);
+      std::exit(1);
+    }
+    const float sc = std::sqrt((float)cfg.ple_dim);
     for (size_t t = 0; t < count; ++t) {
-      read_ple_embed_row(tokens[t], row);
-      std::memcpy(out_flat.data() + t * ple_tot, row.data(), ple_tot * sizeof(float));
+      int32_t tok = tokens[t];
+      if (tok < 0 || (ti.dims.size() >= 2 && (uint64_t)tok >= ti.dims[1])) {
+        std::fprintf(stderr, "FATAL [DT-PLE] token id %d out of per_layer_token_embd bounds\n", tok);
+        std::exit(1);
+      }
+      const uint8_t* src_ptr = nullptr;
+      if (ple_mmap_data) {
+        src_ptr = ple_mmap_data + (uint64_t)tok * rb;
+      } else {
+        h_embed_row_buf.resize((size_t)rb);
+        uint64_t off = data_offset + ti.offset + (uint64_t)tok * rb;
+        if (!dt_read_at(model_fp, off, h_embed_row_buf.data(), (size_t)rb)) {
+          std::fprintf(stderr, "FATAL [DT-PLE] failed reading per_layer_token_embd row %d\n", tok);
+          std::exit(1);
+        }
+        src_ptr = h_embed_row_buf.data();
+      }
+      float* dst = out_flat.data() + t * ple_tot;
+      if (!decode_quant_row_f32(ti.type, src_ptr, (size_t)rb, ple_tot, dst)) {
+        std::fprintf(stderr, "FATAL [DT-PLE] failed decoding per_layer_token_embd row %d\n", tok);
+        std::exit(1);
+      }
+      for (size_t i = 0; i < ple_tot; ++i) dst[i] *= sc;
     }
   }
 
@@ -4095,7 +4230,7 @@ struct DenseTransformerEngine {
     const int max_tiles_bt16 = (max_m * (int)cfg.n_expert_used + 15) / 16 + (int)cfg.n_expert;
     int mxfp4_bt = 16;
     if (pmw_all_mxfp4 && hrx_hal_runtime_is_gfx12(rt) != 0 && max_m >= 32 && pmw_dims_ok) {
-      mxfp4_bt = (max_m >= 1024) ? 64 : 32;
+      mxfp4_bt = env_flag("STRATA_HRX_MOE_MXFP4_FP8", true) ? 32 : ((max_m >= 1024) ? 64 : 32);
       if (const char* eb = std::getenv("STRATA_HRX_MXFP4_BT")) {
         int v = std::atoi(eb);
         if (v == 16 || v == 32 || v == 64) mxfp4_bt = v;
@@ -4140,9 +4275,12 @@ struct DenseTransformerEngine {
     }
     if (use_pf_grouped_wmma) {
       if (use_mxfp4_bt_fast) {
-        std::string psym = (mxfp4_bt == 64) ? "pm_wmma_proj_mxfp4_bt64" : "pm_wmma_proj_mxfp4_bt32";
+        const bool use_mxfp4_fp8 = env_flag("STRATA_HRX_MOE_MXFP4_FP8", true);
+        const char* mod = use_mxfp4_fp8 ? "prefill_moe_mxfp4_fp8_gfx12.loom" : "prefill_moe_mxfp4_bt32_gfx12.loom";
+        std::string psym = use_mxfp4_fp8 ? ((mxfp4_bt == 64) ? "pm_wmma_proj_mxfp4_fp8_bt64" : "pm_wmma_proj_mxfp4_fp8_bt32")
+                                         : ((mxfp4_bt == 64) ? "pm_wmma_proj_mxfp4_bt64" : "pm_wmma_proj_mxfp4_bt32");
         std::string pcfg = make_pm_cfg(cfg.n_embd, m_ff, max_tiles_bt);
-        push(list, get_kernel("prefill_moe_mxfp4_bt32_gfx12.loom", pcfg, psym),
+        push(list, get_kernel(mod, pcfg, psym),
              {wg, x_q8, pf_moe_sorted_slots, pf_moe_tile_e, pf_moe_tile_s, pf_moe_tile_len, pf_moe_tile_count, moe_gate});
       } else {
         std::string psym = std::string("pm_wmma_proj_") + pwmg;
@@ -4174,9 +4312,12 @@ struct DenseTransformerEngine {
     }
     if (use_pf_grouped_wmma) {
       if (use_mxfp4_bt_fast) {
-        std::string psym = (mxfp4_bt == 64) ? "pm_wmma_proj_mxfp4_bt64" : "pm_wmma_proj_mxfp4_bt32";
+        const bool use_mxfp4_fp8 = env_flag("STRATA_HRX_MOE_MXFP4_FP8", true);
+        const char* mod = use_mxfp4_fp8 ? "prefill_moe_mxfp4_fp8_gfx12.loom" : "prefill_moe_mxfp4_bt32_gfx12.loom";
+        std::string psym = use_mxfp4_fp8 ? ((mxfp4_bt == 64) ? "pm_wmma_proj_mxfp4_fp8_bt64" : "pm_wmma_proj_mxfp4_fp8_bt32")
+                                         : ((mxfp4_bt == 64) ? "pm_wmma_proj_mxfp4_bt64" : "pm_wmma_proj_mxfp4_bt32");
         std::string pcfg = make_pm_cfg(cfg.n_embd, m_ff, max_tiles_bt);
-        push(list, get_kernel("prefill_moe_mxfp4_bt32_gfx12.loom", pcfg, psym),
+        push(list, get_kernel(mod, pcfg, psym),
              {wu, x_q8, pf_moe_sorted_slots, pf_moe_tile_e, pf_moe_tile_s, pf_moe_tile_len, pf_moe_tile_count, moe_up});
       } else {
         std::string psym = std::string("pm_wmma_proj_") + pwmu;
@@ -4218,9 +4359,12 @@ struct DenseTransformerEngine {
     }
     if (use_pf_grouped_wmma) {
       if (use_mxfp4_bt_fast) {
-        std::string psym = (mxfp4_bt == 64) ? "pm_wmma_down_mxfp4_bt64" : "pm_wmma_down_mxfp4_bt32";
+        const bool use_mxfp4_fp8 = env_flag("STRATA_HRX_MOE_MXFP4_FP8", true);
+        const char* mod = use_mxfp4_fp8 ? "prefill_moe_mxfp4_fp8_gfx12.loom" : "prefill_moe_mxfp4_bt32_gfx12.loom";
+        std::string psym = use_mxfp4_fp8 ? ((mxfp4_bt == 64) ? "pm_wmma_down_mxfp4_fp8_bt64" : "pm_wmma_down_mxfp4_fp8_bt32")
+                                         : ((mxfp4_bt == 64) ? "pm_wmma_down_mxfp4_bt64" : "pm_wmma_down_mxfp4_bt32");
         std::string pcfg = make_pm_cfg(m_ff, cfg.n_embd, max_tiles_bt);
-        push(list, get_kernel("prefill_moe_mxfp4_bt32_gfx12.loom", pcfg, psym),
+        push(list, get_kernel(mod, pcfg, psym),
              {wd, moe_q8, pf_moe_sorted_slots, pf_moe_tile_e, pf_moe_tile_s, pf_moe_tile_len, pf_moe_tile_count, pf_moe_down_tmp});
         push(list, get_kernel("prefill_moe_grouped_gfx12.loom", pcfg, "dm_moe_combine_f32"),
              {pf_moe_down_tmp, moe_wts, proj_out, meta_buf});
@@ -5896,8 +6040,9 @@ struct DenseTransformerEngine {
            {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
       return;
     }
-    if (l_hd == 512 && layer_kv_type(l) == KV_F16 && env_flag("STRATA_HRX_FA2_HD512", true)) {
-      push(list, get_kernel("prefill_wmma_attn_hd512_gfx12.loom", ac.str(), "wmma_fa2_gqa_hd512_f16kv"),
+    if (l_hd == 512 && (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0) && env_flag("STRATA_HRX_FA2_HD512", true)) {
+      const char* hd512_sym = (layer_kv_type(l) == KV_Q8_0) ? "wmma_fa2_gqa_hd512_q8kv" : "wmma_fa2_gqa_hd512_f16kv";
+      push(list, get_kernel("prefill_wmma_attn_hd512_gfx12.loom", ac.str(), hd512_sym),
            {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
       return;
     }
@@ -7038,7 +7183,8 @@ struct DenseTransformerEngine {
              << "config.def @ple.dim = " << cfg.ple_dim << " : index\n"
              << "config.def @ple.max_m = " << s.max_m << " : index\n"
              << "config.def @ple.wg = 256 : index\n";
-      push(list, get_kernel("gemma4_ple.loom", pc_ple.str(), "pf_ple_prep_batch"),
+      push(list, get_kernel("gemma4_ple.loom", pc_ple.str(),
+                            pf_ple_q5k_mode ? "pf_ple_prep_batch_q5k" : "pf_ple_prep_batch"),
            {s.ple_proj, s.ple_tok, b_ple_proj_norm, s.ple_in, b_params_ple, s.meta});
     }
 
@@ -7155,7 +7301,7 @@ struct DenseTransformerEngine {
                    {s.attn_out, s.q8_qdim, s.meta});
             }
           } else if (hrx_hal_runtime_is_gfx12(rt) != 0 &&
-                     (l_hd == 64 || l_hd == 128 || l_hd == 256 || (l_hd == 512 && layer_kv_type(l) == KV_F16 && env_flag("STRATA_HRX_FA2_HD512", true))) &&
+                     (l_hd == 64 || l_hd == 128 || l_hd == 256 || (l_hd == 512 && (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0) && env_flag("STRATA_HRX_FA2_HD512", true))) &&
                      layer_kv_type(l) != KV_Q4_0) {
             emit_wmma_fa2_attn(list, s, l, pa);
             if (wgate) {
@@ -7196,7 +7342,7 @@ struct DenseTransformerEngine {
             push(list, get_kernel("prefill_wmma_dense_gfx12.loom", wc.str(), "wmma_f32_to_f16_batch"),
                  {s.attn_out, s.qdim_f16, s.meta});
           } else if (hrx_hal_runtime_is_gfx12(rt) != 0 &&
-                     (l_hd == 64 || l_hd == 128 || l_hd == 256 || (l_hd == 512 && layer_kv_type(l) == KV_F16 && env_flag("STRATA_HRX_FA2_HD512", true))) &&
+                     (l_hd == 64 || l_hd == 128 || l_hd == 256 || (l_hd == 512 && (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0) && env_flag("STRATA_HRX_FA2_HD512", true))) &&
                      layer_kv_type(l) != KV_Q4_0) {
             emit_wmma_fa2_attn(list, s, l, pa);
           } else {
@@ -7346,7 +7492,7 @@ struct DenseTransformerEngine {
         push(list, get_kernel("prefill_wmma_dense_gfx12.loom", wc.str(), "wmma_f32_to_f16_batch"),
              {s.attn_out, s.qdim_f16, s.meta});
       } else if (hrx_hal_runtime_is_gfx12(rt) != 0 &&
-                 (l_hd == 64 || l_hd == 128 || l_hd == 256 || (l_hd == 512 && layer_kv_type(l) == KV_F16 && env_flag("STRATA_HRX_FA2_HD512", true))) &&
+                 (l_hd == 64 || l_hd == 128 || l_hd == 256 || (l_hd == 512 && (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0) && env_flag("STRATA_HRX_FA2_HD512", true))) &&
                  layer_kv_type(l) != KV_Q4_0) {
         emit_wmma_fa2_attn(list, s, l, pa);
       } else {
@@ -7698,6 +7844,7 @@ struct DenseTransformerEngine {
           sym == "wmma_fa2_gqa_causal_f16_f16kv" || sym == "wmma_fa2_gqa_causal_f16_q8kv" ||
           sym == "wmma_fa2_gqa_causal_f16_f16kv_hd128" ||
           sym == "wmma_fa2_gqa_hd512_f16kv" ||
+          sym == "wmma_fa2_gqa_hd512_q8kv" ||
           sym == "wmma_fa2_gqa_causal_f16_fp8kv" ||
           sym == "wmma_fa2_gqa_hd64_f16kv" || sym == "wmma_fa2_gqa_hd64_q8kv" ||
           sym == "wmma_fa2_gqa_hd64_fp8kv" || sym == "wmma_fa2_gqa_sinks_hd64_f16kv" ||
@@ -8387,7 +8534,8 @@ struct DenseTransformerEngine {
     }
     if (has_ple) {
       size_t ple_tot = (size_t)cfg.n_layer * (size_t)cfg.ple_dim;
-      pf_ple_tok = alloc_vram(M * ple_tot * 4ULL, true);
+      size_t ple_tok_bytes = pf_ple_q5k_mode ? (M * (size_t)cfg.n_layer * 176ULL) : (M * ple_tot * 4ULL);
+      pf_ple_tok = alloc_vram(ple_tok_bytes, true);
       pf_ple_proj = alloc_vram(M * ple_tot * 4ULL, false);
       pf_ple_in = alloc_vram(M * ple_tot * 4ULL, false);
       pf_ple_gate = alloc_vram(M * (size_t)cfg.ple_dim * 4ULL, false);
@@ -8501,11 +8649,18 @@ struct DenseTransformerEngine {
         std::exit(1);
       }
       if (has_ple) {
-        std::vector<float> h_ple;
-        prepare_chunk_ple_embeds(tokens + off, chunk, h_ple);
-        if (hrx_hal_buffer_upload_slice(rt, pf_ple_tok, 0, h_ple.data(), h_ple.size() * sizeof(float), err, sizeof(err)) != 0) {
-          std::fprintf(stderr, "FATAL [DT-PF] upload pf_ple_tok: %s\n", err);
-          std::exit(1);
+        if (pf_ple_q5k_mode) {
+          prepare_chunk_ple_embeds_q5k(tokens + off, chunk, h_ple_raw_buf);
+          if (hrx_hal_buffer_upload_slice(rt, pf_ple_tok, 0, h_ple_raw_buf.data(), h_ple_raw_buf.size(), err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL [DT-PF] upload pf_ple_tok (q5k): %s\n", err);
+            std::exit(1);
+          }
+        } else {
+          prepare_chunk_ple_embeds(tokens + off, chunk, h_ple_chunk_buf);
+          if (hrx_hal_buffer_upload_slice(rt, pf_ple_tok, 0, h_ple_chunk_buf.data(), h_ple_chunk_buf.size() * sizeof(float), err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL [DT-PF] upload pf_ple_tok: %s\n", err);
+            std::exit(1);
+          }
         }
       }
       int32_t meta[4] = {(int32_t)chunk, start_pos + (int32_t)off, cfg.max_seq, 0};
@@ -8625,10 +8780,18 @@ struct DenseTransformerEngine {
         std::exit(1);
       }
       if (has_ple) {
-        std::vector<float> h_ple(chunk * (size_t)cfg.n_layer * (size_t)cfg.ple_dim, 0.0f);
-        if (hrx_hal_buffer_upload_slice(rt, pf_ple_tok, 0, h_ple.data(), h_ple.size() * sizeof(float), err, sizeof(err)) != 0) {
-          std::fprintf(stderr, "FATAL [DT-PF] upload pf_ple_tok (emb): %s\n", err);
-          std::exit(1);
+        if (pf_ple_q5k_mode) {
+          h_ple_raw_buf.assign(chunk * (size_t)cfg.n_layer * 176ULL, 0);
+          if (hrx_hal_buffer_upload_slice(rt, pf_ple_tok, 0, h_ple_raw_buf.data(), h_ple_raw_buf.size(), err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL [DT-PF] upload pf_ple_tok (emb q5k): %s\n", err);
+            std::exit(1);
+          }
+        } else {
+          h_ple_chunk_buf.assign(chunk * (size_t)cfg.n_layer * (size_t)cfg.ple_dim, 0.0f);
+          if (hrx_hal_buffer_upload_slice(rt, pf_ple_tok, 0, h_ple_chunk_buf.data(), h_ple_chunk_buf.size() * sizeof(float), err, sizeof(err)) != 0) {
+            std::fprintf(stderr, "FATAL [DT-PF] upload pf_ple_tok (emb): %s\n", err);
+            std::exit(1);
+          }
         }
       }
       int32_t meta[4] = {(int32_t)chunk, start_pos + (int32_t)off, cfg.max_seq, 0};

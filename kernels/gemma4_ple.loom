@@ -457,3 +457,146 @@ kernel.def @dt_ple_res_rn_inp_gate_act_f32() {
   }
   kernel.return
 }
+
+// Fused Q5_K PLE token embedding dequant + RMSNorm + add + scale for prefill (dim == 256).
+// Eliminates CPU Q5_K decode and cuts H2D/VRAM traffic by 5.8x (176 B vs 1024 B per (tok, layer)).
+kernel.def @pf_ple_prep_batch_q5k() {
+  %u = index.constant 1 : index
+  %nl = config.get @ple.n_layer : index
+  %max_m = config.get @ple.max_m : index
+  %wg = config.get @ple.wg : index
+  kernel.launch.config workgroups(%nl, %max_m, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%proj: buffer, %tok_q5k: buffer, %norm_w: buffer, %out: buffer, %params: buffer, %meta: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %c176_o = index.constant 176 : offset
+  %qh_o = index.constant 16 : offset
+  %ql_o = index.constant 48 : offset
+  %c3_i = scalar.constant 3 : i32
+  %c4_i = scalar.constant 4 : i32
+  %c6_i = scalar.constant 6 : i32
+  %c8_i = scalar.constant 8 : i32
+  %c15_i = scalar.constant 15 : i32
+  %c16_i = scalar.constant 16 : i32
+  %c63_i = scalar.constant 63 : i32
+  %c1_i = scalar.constant 1 : i32
+  %zero = scalar.constant 0.0 : f32
+  %one = scalar.constant 1.0 : f32
+  %k_ple_sc = scalar.constant 16.0 : f32
+  %nl = config.get @ple.n_layer : index
+  %dim = config.get @ple.dim : index
+  %max_m = config.get @ple.max_m : index
+  %wg = config.get @ple.wg : index
+  %l = kernel.workgroup.id<x> : index
+  %t = kernel.workgroup.id<y> : index
+  %tid = kernel.workitem.id<x> : index
+  %mv = buffer.view %meta[%base] : buffer -> view<4xi32>
+  %m_i = view.load %mv[%c0] : view<4xi32> -> i32
+  %m_actual = index.cast %m_i : i32 to index
+  %t_ok = index.cmp ult, %t, %m_actual : index
+  %tot_rows = index.mul %max_m, %nl : index
+  %row0 = index.mul %t, %nl : index
+  %row = index.add %row0, %l : index
+  %pv = buffer.view %proj[%base] : buffer -> view<[%tot_rows]x[%dim]xf32>
+  %wv = buffer.view %norm_w[%base] : buffer -> view<[%dim]xf32>
+  %ov = buffer.view %out[%base] : buffer -> view<[%tot_rows]x[%dim]xf32>
+  %prm = buffer.view %params[%base] : buffer -> view<4xf32>
+  %eps = view.load %prm[%c0] : view<4xf32> -> f32
+  %inv_embd = view.load %prm[%c1] : view<4xf32> -> f32
+  %inv_s2 = view.load %prm[%c2] : view<4xf32> -> f32
+  scf.if %t_ok {
+    %ss = scf.for %i = [%tid to %dim step %wg](%acc = %zero : f32) -> (f32) {
+      %raw = view.load %pv[%row, %i] : view<[%tot_rows]x[%dim]xf32> -> f32
+      %vs = scalar.mulf %raw, %inv_embd : f32
+      %sq = scalar.mulf<contract> %vs, %vs : f32
+      %na = scalar.addf<reassoc|contract> %acc, %sq : f32
+      scf.yield %na : f32
+    }
+    %tot = kernel.workgroup.reduce<addf> %ss : f32
+    %dim_i = index.cast %dim : index to i32
+    %dim_f = scalar.sitofp %dim_i : i32 to f32
+    %mean = scalar.divf %tot, %dim_f : f32
+    %ve = scalar.addf %mean, %eps : f32
+    %rms = scalar.sqrtf %ve : f32
+    %inv = scalar.divf %one, %rms : f32
+    %boff = index.scale %row, %c176_o : index, offset -> offset
+    %hdrv = buffer.view %tok_q5k[%boff] : buffer -> view<4xi32>
+    %h0 = view.load %hdrv[%c0] : view<4xi32> -> i32
+    %h1 = view.load %hdrv[%c1] : view<4xi32> -> i32
+    %h2 = view.load %hdrv[%c2] : view<4xi32> -> i32
+    %h3 = view.load %hdrv[%c3] : view<4xi32> -> i32
+    %d_i16 = scalar.trunci %h0 : i32 to i16
+    %d_f16 = scalar.bitcast %d_i16 : i16 to f16
+    %d = scalar.extf %d_f16 : f16 to f32
+    %dm_s = scalar.shrui %h0, %c16_i : i32
+    %dm_i16 = scalar.trunci %dm_s : i32 to i16
+    %dm_f16 = scalar.bitcast %dm_i16 : i16 to f16
+    %dm = scalar.extf %dm_f16 : f16 to f32
+    %qha = index.add %boff, %qh_o : offset
+    %qla = index.add %boff, %ql_o : offset
+    %qhv = buffer.view %tok_q5k[%qha] : buffer -> view<32xi8>
+    %qlv = buffer.view %tok_q5k[%qla] : buffer -> view<128xi8>
+    %j = index.div %tid, %c32 : index
+    %u = index.rem %tid, %c32 : index
+    %ji = index.cast %j : index to i32
+    %is_low = scalar.cmpi slt, %ji, %c4_i : i32
+    %jloc = scalar.andi %ji, %c3_i : i32
+    %sh8 = scalar.muli %jloc, %c8_i : i32
+    %b0 = scalar.shrui %h1, %sh8 : i32
+    %b4 = scalar.shrui %h2, %sh8 : i32
+    %b8 = scalar.shrui %h3, %sh8 : i32
+    %sc_lo = scalar.andi %b0, %c63_i : i32
+    %mn_lo = scalar.andi %b4, %c63_i : i32
+    %sc_h0 = scalar.andi %b8, %c15_i : i32
+    %sc_h1t = scalar.shrui %b0, %c6_i : i32
+    %sc_h1 = scalar.shli %sc_h1t, %c4_i : i32
+    %sc_h1m = scalar.andi %sc_h1, %c63_i : i32
+    %sc_hi = scalar.ori %sc_h0, %sc_h1m : i32
+    %mn_h0 = scalar.shrui %b8, %c4_i : i32
+    %mn_h0m = scalar.andi %mn_h0, %c15_i : i32
+    %mn_h1t = scalar.shrui %b4, %c6_i : i32
+    %mn_h1 = scalar.shli %mn_h1t, %c4_i : i32
+    %mn_h1m = scalar.andi %mn_h1, %c63_i : i32
+    %mn_hi = scalar.ori %mn_h0m, %mn_h1m : i32
+    %sc_i = scf.select %is_low, %sc_lo, %sc_hi : i32
+    %mn_i = scf.select %is_low, %mn_lo, %mn_hi : i32
+    %sc_f = scalar.sitofp %sc_i : i32 to f32
+    %mn_f = scalar.sitofp %mn_i : i32 to f32
+    %dsc = scalar.mulf<reassoc|contract> %d, %sc_f : f32
+    %dmn = scalar.mulf<reassoc|contract> %dm, %mn_f : f32
+    %qh_r = view.load %qhv[%u] : view<32xi8> -> i8
+    %qh_u = scalar.extui %qh_r : i8 to i32
+    %qh_sh = scalar.shrui %qh_u, %ji : i32
+    %qh_b = scalar.andi %qh_sh, %c1_i : i32
+    %qh_16 = scalar.shli %qh_b, %c4_i : i32
+    %half = index.div %j, %c2 : index
+    %q_hi = index.rem %j, %c2 : index
+    %ql_idx0 = index.mul %half, %c32 : index
+    %ql_idx = index.add %ql_idx0, %u : index
+    %ql_r = view.load %qlv[%ql_idx] : view<128xi8> -> i8
+    %ql_u = scalar.extui %ql_r : i8 to i32
+    %ql_sh_idx = index.mul %q_hi, %c4 : index
+    %ql_sh = index.cast %ql_sh_idx : index to i32
+    %ql_s = scalar.shrui %ql_u, %ql_sh : i32
+    %q4 = scalar.andi %ql_s, %c15_i : i32
+    %q5 = scalar.ori %q4, %qh_16 : i32
+    %q5_f = scalar.sitofp %q5 : i32 to f32
+    %neg_dmn = scalar.negf %dmn : f32
+    %tk_raw = scalar.fmaf<reassoc|contract> %q5_f, %dsc, %neg_dmn : f32
+    %tk = scalar.mulf %tk_raw, %k_ple_sc : f32
+    %raw2 = view.load %pv[%row, %tid] : view<[%tot_rows]x[%dim]xf32> -> f32
+    %vs2 = scalar.mulf %raw2, %inv_embd : f32
+    %nw = view.load %wv[%tid] : view<[%dim]xf32> -> f32
+    %pn = scalar.mulf %vs2, %inv : f32
+    %pnw = scalar.mulf %pn, %nw : f32
+    %sm = scalar.addf %tk, %pnw : f32
+    %y = scalar.mulf %sm, %inv_s2 : f32
+    view.store %y, %ov[%row, %tid] : f32, view<[%tot_rows]x[%dim]xf32>
+  }
+  kernel.return
+}

@@ -7,6 +7,7 @@
 //   - Reuses dense_transformer.hpp helpers and kernels/dflash_ops.loom + 16x64 WMMA when wired.
 
 #include "dense_transformer.hpp"
+#include "draft_vocab_map.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -847,6 +848,9 @@ struct DFlashDrafter {
   hrx_hal_buffer_t* b_enc_output_norm = nullptr;
   hrx_hal_buffer_t* b_output_norm = nullptr;
   hrx_hal_buffer_t* b_selector_hidden = nullptr;
+  hrx_hal_buffer_t* b_draft_lm_head = nullptr;
+  std::vector<int32_t> draft_vocab_map;
+  const std::vector<std::string>* target_vocab_ptr = nullptr;
 
   struct Layer {
     hrx_hal_buffer_t* attn_norm = nullptr;
@@ -902,6 +906,74 @@ struct DFlashDrafter {
     std::exit(1);
   }
 
+  static bool quantize_bf16_to_q8_0(const uint8_t* src_bf16, size_t nelems, std::vector<uint8_t>& dst) {
+    if (!src_bf16 || nelems == 0 || (nelems % 32u) != 0u) return false;
+    const size_t nblk = nelems / 32u;
+    dst.resize(nblk * 34u);
+    const uint16_t* bf = reinterpret_cast<const uint16_t*>(src_bf16);
+    for (size_t b = 0; b < nblk; ++b) {
+      float buf[32];
+      float amax = 0.0f;
+      for (int j = 0; j < 32; ++j) {
+        float v = dt::dt_bf16_to_f32(bf[b * 32u + (size_t)j]);
+        buf[j] = v;
+        float av = std::fabs(v);
+        if (av > amax) amax = av;
+      }
+      float d_f32 = amax / 127.0f;
+      uint16_t dh = dt::dt_f32_to_fp16(d_f32);
+      float d = dt::dt_fp16_to_f32(dh);
+      float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+      uint8_t* out = dst.data() + b * 34u;
+      std::memcpy(out, &dh, 2);
+      int8_t* qs = reinterpret_cast<int8_t*>(out + 2);
+      for (int j = 0; j < 32; ++j) {
+        int qi = (int)std::lround(buf[j] * inv_d);
+        if (qi < -127) qi = -127;
+        else if (qi > 127) qi = 127;
+        qs[j] = (int8_t)qi;
+      }
+    }
+    return true;
+  }
+
+  hrx_hal_buffer_t* upload_conv_proj_maybe_q8(const std::string& name, std::vector<uint8_t>& chunk,
+                                              bool force_gtt, bool conv_q8_on) {
+    auto it = gguf.tensors.find(name);
+    if (!conv_q8_on || it == gguf.tensors.end() || it->second.type != 30 ||
+        it->second.dims.size() < 2 || (it->second.dims[0] % 32u) != 0u) {
+      return upload_tensor(name, chunk, force_gtt);
+    }
+    auto& td = it->second;
+    std::vector<uint8_t> raw((size_t)td.nbytes);
+    uint64_t pos = gguf.data_offset + td.offset;
+    if (dt::dt_fseek64(gguf.fp, (int64_t)pos, SEEK_SET) != 0 ||
+        std::fread(raw.data(), 1, raw.size(), gguf.fp) != raw.size()) {
+      std::fprintf(stderr, "FATAL [DFLASH] read failed for conv_q8: %s\n", name.c_str());
+      std::exit(1);
+    }
+    std::vector<uint8_t> q8;
+    if (!quantize_bf16_to_q8_0(raw.data(), raw.size() / 2u, q8)) {
+      return upload_tensor(name, chunk, force_gtt);
+    }
+    hrx_hal_buffer_t* b = nullptr;
+    char err[512] = {};
+    if (force_gtt && hrx_hal_buffer_create_spill(rt, q8.size(), &b, err, sizeof(err)) == 0) {
+      owned_bufs.push_back(b);
+      gtt_bytes += q8.size();
+    } else {
+      bool g = false;
+      b = alloc_pref_vram(q8.size(), g);
+    }
+    if (hrx_hal_buffer_upload(rt, b, q8.data(), q8.size(), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DFLASH] upload failed for conv_q8 %s: %s\n", name.c_str(), err);
+      std::exit(1);
+    }
+    td.type = 8;
+    td.nbytes = (uint64_t)q8.size();
+    return b;
+  }
+
   hrx_hal_buffer_t* upload_tensor(const std::string& name, std::vector<uint8_t>& chunk, bool force_gtt = false) {
     auto it = gguf.tensors.find(name);
     if (it == gguf.tensors.end()) {
@@ -945,7 +1017,9 @@ struct DFlashDrafter {
             int block_override,
             uint64_t max_seq,
             FILE* log_fp,
-            uint64_t vram_budget_bytes = UINT64_MAX) {
+            uint64_t vram_budget_bytes = UINT64_MAX,
+            const std::vector<std::string>* target_vocab = nullptr) {
+    target_vocab_ptr = target_vocab;
     if (kvt == dt::KV_Q4_0) {
       std::fprintf(stderr, "FATAL [DFLASH] --kv-type %s is not supported with --dflash (use f32|f16|q8_0|fp8)\n",
                    dt::kv_type_name(kvt));
@@ -1023,6 +1097,15 @@ struct DFlashDrafter {
                            tensor_nbytes("selector_hidden.weight");
     std::vector<uint64_t> large_weight_sizes;
     large_weight_sizes.reserve(1u + (size_t)cfg.n_layer * 9u);
+    const bool df_conv_q8 = dt::DenseTransformerEngine::env_flag("STRATA_HRX_DF_CONV_Q8", true);
+    auto conv_proj_nbytes = [&](const std::string& name) -> uint64_t {
+      auto it = gguf.tensors.find(name);
+      if (it == gguf.tensors.end()) return 0ULL;
+      if (df_conv_q8 && it->second.type == 30 && it->second.dims.size() >= 2 && (it->second.dims[0] % 32u) == 0u) {
+        return (it->second.nbytes / 64ULL) * 34ULL;
+      }
+      return it->second.nbytes;
+    };
     large_weight_sizes.push_back(tensor_nbytes("fc.weight"));
     for (uint32_t l = 0; l < cfg.n_layer; ++l) {
       std::string pfx = "blk." + std::to_string(l) + ".";
@@ -1032,8 +1115,8 @@ struct DFlashDrafter {
                      tensor_nbytes(pfx + "attn_k_norm.weight") +
                      tensor_nbytes(pfx + "attn_conv_base") +
                      tensor_nbytes(pfx + "ffn_conv_base");
-      large_weight_sizes.push_back(tensor_nbytes(pfx + "attn_conv_proj.weight"));
-      large_weight_sizes.push_back(tensor_nbytes(pfx + "ffn_conv_proj.weight"));
+      large_weight_sizes.push_back(conv_proj_nbytes(pfx + "attn_conv_proj.weight"));
+      large_weight_sizes.push_back(conv_proj_nbytes(pfx + "ffn_conv_proj.weight"));
       large_weight_sizes.push_back(tensor_nbytes(pfx + "attn_q.weight"));
       large_weight_sizes.push_back(tensor_nbytes(pfx + "attn_k.weight"));
       large_weight_sizes.push_back(tensor_nbytes(pfx + "attn_v.weight"));
@@ -1070,9 +1153,9 @@ struct DFlashDrafter {
       lw.q_norm = upload_tensor(pfx + "attn_q_norm.weight", chunk, small_gtt);
       lw.k_norm = upload_tensor(pfx + "attn_k_norm.weight", chunk, small_gtt);
       lw.attn_conv_base = upload_tensor(pfx + "attn_conv_base", chunk, small_gtt);
-      lw.attn_conv_proj = upload_tensor(pfx + "attn_conv_proj.weight", chunk, next_w_gtt());
+      lw.attn_conv_proj = upload_conv_proj_maybe_q8(pfx + "attn_conv_proj.weight", chunk, next_w_gtt(), df_conv_q8);
       lw.ffn_conv_base = upload_tensor(pfx + "ffn_conv_base", chunk, small_gtt);
-      lw.ffn_conv_proj = upload_tensor(pfx + "ffn_conv_proj.weight", chunk, next_w_gtt());
+      lw.ffn_conv_proj = upload_conv_proj_maybe_q8(pfx + "ffn_conv_proj.weight", chunk, next_w_gtt(), df_conv_q8);
       lw.wq = upload_tensor(pfx + "attn_q.weight", chunk, next_w_gtt());
       lw.wk = upload_tensor(pfx + "attn_k.weight", chunk, next_w_gtt());
       lw.wv = upload_tensor(pfx + "attn_v.weight", chunk, next_w_gtt());
@@ -1660,36 +1743,73 @@ struct DFlashDrafter {
     }
 
     // Final norm + shared LM head + selector_hidden gate + deterministic Top-16
-    // Optional draft-only head-row slice (STRATA_HRX_DF_DRAFT_VOCAB, default 0 = full vocab, 0 extra VRAM).
+    // Optional draft-only head reduction (STRATA_HRX_DF_DRAFT_VOCAB, default 0 = full vocab).
+    // Mode: "prefix" (0 extra VRAM, slice 0..dv-1), or "bilingual" / STRATA_HRX_DF_DRAFT_VOCAB_FILE (packed id_map).
     // Target model always verifies against full vocab, so greedy output remains 100% lossless.
     const auto& lm_ti_full = target_eng.tmeta.at(target_eng.lm_head_name);
     uint32_t lm_vocab = cfg.vocab_size;
+    draft_vocab_map.clear();
+    if (b_draft_lm_head) { hrx_hal_buffer_destroy(b_draft_lm_head); b_draft_lm_head = nullptr; }
+    std::string dv_mode = "prefix";
+    std::string dv_file;
+    if (const char* em = std::getenv("STRATA_HRX_DF_DRAFT_VOCAB_MODE")) { if (em[0] != '\0') dv_mode = em; }
+    if (const char* ef = std::getenv("STRATA_HRX_DF_DRAFT_VOCAB_FILE")) { if (ef[0] != '\0') dv_file = ef; }
+    uint32_t req_dv = 0;
     if (const char* edv = std::getenv("STRATA_HRX_DF_DRAFT_VOCAB")) {
       int req = std::atoi(edv);
-      if (req > 0) {
-        uint32_t dv = std::min<uint32_t>((uint32_t)req, cfg.vocab_size);
-        if (dv > 0 && dv < cfg.vocab_size && dv >= (uint32_t)cfg.selector_top_k) {
-          lm_vocab = dv;
+      if (req > 0) req_dv = std::min<uint32_t>((uint32_t)req, cfg.vocab_size);
+    }
+    if ((dv_mode != "prefix" || !dv_file.empty()) && target_vocab_ptr && !target_vocab_ptr->empty() &&
+        (req_dv > 0 || !dv_file.empty())) {
+      std::string derr;
+      std::vector<int32_t> id_map;
+      if (!strata::dv::build_draft_vocab_id_map(*target_vocab_ptr, req_dv, dv_mode, dv_file, id_map, derr)) {
+        std::fprintf(stderr, "FATAL [DFLASH2] draft_vocab_map: %s\n", derr.c_str());
+        std::exit(1);
+      }
+      if (!id_map.empty() && id_map.size() < cfg.vocab_size && id_map.size() >= (size_t)cfg.selector_top_k) {
+        uint64_t rb = 0;
+        if (dt::dt_row_bytes(lm_ti_full.type, lm_ti_full.dims[0], rb) && rb > 0) {
+          uint64_t full_bytes = lm_ti_full.dims[1] * rb;
+          std::vector<uint8_t> full_buf((size_t)full_bytes);
+          char err_dv[512] = {};
+          if (hrx_hal_buffer_download(rt, target_eng.b_lm_head, full_buf.data(), (size_t)full_bytes, err_dv, sizeof(err_dv)) != 0) {
+            std::fprintf(stderr, "FATAL [DFLASH2] download b_lm_head: %s\n", err_dv);
+            std::exit(1);
+          }
+          std::vector<uint8_t> packed;
+          strata::dv::pack_rows_from_buf(full_buf.data(), rb, lm_ti_full.dims[1], id_map, packed);
+          b_draft_lm_head = alloc_pref_vram(packed.size(), g);
+          if (hrx_hal_buffer_upload(rt, b_draft_lm_head, packed.data(), packed.size(), err_dv, sizeof(err_dv)) != 0) {
+            std::fprintf(stderr, "FATAL [DFLASH2] upload b_draft_lm_head: %s\n", err_dv);
+            std::exit(1);
+          }
+          draft_vocab_map = std::move(id_map);
+          lm_vocab = (uint32_t)draft_vocab_map.size();
         }
       }
+    } else if (req_dv > 0 && req_dv < cfg.vocab_size && req_dv >= (uint32_t)cfg.selector_top_k) {
+      lm_vocab = req_dv;
     }
+    hrx_hal_buffer_t* lm_w_buf = b_draft_lm_head ? b_draft_lm_head : target_eng.b_lm_head;
     dt::DenseTensorDesc lm_ti = lm_ti_full;
     lm_ti.dims[1] = (uint64_t)lm_vocab;
     if ((draft_use_dp4a && dt::DenseTransformerEngine::is_dp4a_gemm16_type(lm_ti.type)) ||
         (draft_use_i8 && dt::DenseTransformerEngine::is_wmma_i8_16x16_type(lm_ti.type, lm_ti.dims[0], lm_ti.dims[1], B))) {
       push_item(draft_items, k_norm_q8_f16, {dr_x, b_output_norm, dr_q8_embd, dr_x_f16, b_params_norm, dr_meta});
-      emit_df_q8_gemm(lm_ti, target_eng.b_lm_head, dr_q8_embd, dr_logits, dr_xn);
+      emit_df_q8_gemm(lm_ti, lm_w_buf, dr_q8_embd, dr_logits, dr_xn);
     } else {
       push_item(draft_items, k_norm_f16, {dr_x, b_output_norm, dr_x_f16, b_params_norm, dr_meta});
-      emit_wmma(draft_items, lm_ti, target_eng.b_lm_head, dr_x_f16, dr_logits, dr_meta, B, target_eng);
+      emit_wmma(draft_items, lm_ti, lm_w_buf, dr_x_f16, dr_logits, dr_meta, B, target_eng);
     }
     emit_wmma(draft_items, gguf.tensors.at("selector_hidden.weight"), b_selector_hidden, dr_x_f16, dr_gate, dr_meta, B, target_eng);
     std::string topk_dbc = (lm_vocab < cfg.vocab_size) ? df_cfg(B, lm_vocab) : dbc;
     push_item(draft_items, get_kernel("dflash_ops.loom", topk_dbc, "df_topk16_rows"), {dr_logits, dr_cand_ids, dr_unary_vals, dr_meta});
     if (log_fp) {
-      std::fprintf(log_fp, "[DFLASH2] opt: norm_fused=%d gu_fused=%d(%d/%u) draft_vocab=%u/%u\n",
+      std::fprintf(log_fp, "[DFLASH2] opt: norm_fused=%d gu_fused=%d(%d/%u) draft_vocab=%u/%u mode=%s\n",
                    k_norm_f32_f16 ? 1 : 0, use_df_gu_fused ? 1 : 0, df_gu_fused_layers, cfg.n_layer,
-                   lm_vocab, cfg.vocab_size);
+                   lm_vocab, cfg.vocab_size,
+                   !draft_vocab_map.empty() ? (!dv_file.empty() ? "file" : dv_mode.c_str()) : "prefix");
     }
     draft_cmd = compile_minbar(draft_items, draft_descs,
                                draft_use_i8 ? "DF-DRAFT-B16-WMMA-I8" : (draft_use_dp4a ? "DF-DRAFT-B16-DP4A" : "DF-DRAFT-B16"),
@@ -1881,6 +2001,13 @@ struct DFlashDrafter {
         hrx_hal_buffer_download(rt, dr_gate, h_dr_gates_buf.data(), h_dr_gates_buf.size() * 4ULL, err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL [DFLASH] download selector inputs: %s\n", err);
       std::exit(1);
+    }
+    if (!draft_vocab_map.empty()) {
+      for (int32_t& cid : h_dr_cands_buf) {
+        if (cid >= 0 && (size_t)cid < draft_vocab_map.size()) {
+          cid = draft_vocab_map[(size_t)cid];
+        }
+      }
     }
 
     // Apply target output transforms (logit_scale + pre-softcap) strictly on the 256 Top-K values!

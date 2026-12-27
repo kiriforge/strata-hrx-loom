@@ -95,21 +95,84 @@ func.def inline @wa512_stage_kv64x64_f16(
   func.return
 }
 
-func.def inline @wa512_phase_c_step64_f16(
+func.def inline @wa512_stage_kv64x64_q8(
+    %kv_na: buffer, %max_seq: index, %kv_cap: index, %nkv: index, %hd: index,
+    %kh: index, %kv_base: index, %kv_limit: index, %d0: index,
+    %kv_lds: view<64x72xf16>, %tid: index) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %blk_b = index.constant 34 : offset
+  %qs_off = index.constant 2 : offset
+  %zf4 = vector.splatf 0.0 : vector<4xf16>
+  %hd_b = index.div %hd, %c32 : index
+  %r0 = index.div %tid, %c16 : index
+  %cg = index.rem %tid, %c16 : index
+  %col = index.mul %cg, %c4 : index
+  %gcol = index.add %d0, %col : index
+  %b_in_h = index.div %gcol, %c32 : index
+  %l32 = index.rem %gcol, %c32 : index
+  scf.for %it = [%c0 to %c4 step %c1] unroll {
+    %r_add = index.mul %it, %c16 : index
+    %lr = index.add %r0, %r_add : index
+    %gr = index.add %kv_base, %lr : index
+    %gr_ok = index.cmp ult, %gr, %kv_limit : index
+    %vh = scf.if %gr_ok -> (vector<4xf16>) {
+      %sl_r = index.rem %gr, %kv_cap : index
+      %sl = index.assume %sl_r [ge(%sl_r, 0), lt(%sl_r, %max_seq)] : index
+      %sk = index.madd %sl, %nkv, %kh : index
+      %blk = index.madd %sk, %hd_b, %b_in_h : index
+      %bo = index.scale %blk, %blk_b : index, offset -> offset
+      %qa = index.add %bo, %qs_off : offset
+      %dv = buffer.view %kv_na[%bo] : buffer -> view<1xf16>
+      %qv = buffer.view %kv_na[%qa] : buffer -> view<32xi8>
+      %dh = view.load %dv[%c0] : view<1xf16> -> f16
+      %df = scalar.extf %dh : f16 to f32
+      %df_v = vector.splat %df : vector<4xf32>
+      %qb4 = vector.load %qv[%l32] : view<32xi8> -> vector<4xi8>
+      %qi4 = vector.extsi %qb4 : vector<4xi8> to vector<4xi32>
+      %qf4 = vector.sitofp %qi4 : vector<4xi32> to vector<4xf32>
+      %qf_s = vector.mulf %qf4, %df_v : vector<4xf32>
+      %hf = vector.fptrunc %qf_s : vector<4xf32> to vector<4xf16>
+      scf.yield %hf : vector<4xf16>
+    } else {
+      scf.yield %zf4 : vector<4xf16>
+    }
+    vector.store %vh, %kv_lds[%lr, %col] : vector<4xf16>, view<64x72xf16>
+  }
+  func.return
+}
+
+func.def inline @wa512_stage_kv64x64_typed(
+    %kv_na: buffer, %max_seq: index, %kv_cap: index, %nkv: index, %hd: index,
+    %kh: index, %kv_base: index, %kv_limit: index, %d0: index,
+    %kv_lds: view<64x72xf16>, %tid: index, %is_q8: i1) {
+  scf.if %is_q8 {
+    func.call @wa512_stage_kv64x64_q8(%kv_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_limit, %d0, %kv_lds, %tid) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, index) -> ()
+  } else {
+    func.call @wa512_stage_kv64x64_f16(%kv_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_limit, %d0, %kv_lds, %tid) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, index) -> ()
+  }
+  func.return
+}
+
+func.def inline @wa512_phase_c_step64_typed(
     %vc_na: buffer, %max_seq: index, %kv_cap: index, %nkv: index, %hd: index,
     %kh: index, %kv_base: index, %kv_end: index, %d0: index,
     %kv_lv: view<64x72xf16>, %my_tv: view<16x16xf32>,
     %tid: index, %wn16: index, %lr0: index, %lr1: index, %lc4: index,
     %pa0: vector<8xf16>, %pa1: vector<8xf16>, %pa2: vector<8xf16>, %pa3: vector<8xf16>,
     %al0_v: vector<4xf32>, %al1_v: vector<4xf32>,
-    %oa_in: vector<4xf32>, %ob_in: vector<4xf32>) -> (vector<4xf32>, vector<4xf32>) {
+    %oa_in: vector<4xf32>, %ob_in: vector<4xf32>, %is_q8: i1) -> (vector<4xf32>, vector<4xf32>) {
   %c0 = index.constant 0 : index
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
   %c48 = index.constant 48 : index
   %z8 = vector.splatf 0.0 : vector<8xf32>
 
-  func.call @wa512_stage_kv64x64_f16(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %d0, %kv_lv, %tid) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, index) -> ()
+  func.call @wa512_stage_kv64x64_typed(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %d0, %kv_lv, %tid, %is_q8) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, index, i1) -> ()
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
   %pv_init = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
@@ -147,17 +210,7 @@ func.def inline @wa512_store_slice(%o_na: buffer, %max_m: index, %nh: index, %hd
   func.return
 }
 
-kernel.def target(@rdna4_w32) @wmma_fa2_gqa_hd512_f16kv() {
-  %u = index.constant 1 : index
-  %c31 = index.constant 31 : index
-  %c32 = index.constant 32 : index
-  %c256 = index.constant 256 : index
-  %nh = config.get @wa.n_head : index
-  %max_m = config.get @wa.max_m : index
-  %mp31 = index.add %max_m, %c31 : index
-  %gy = index.div %mp31, %c32 : index
-  kernel.launch.config workgroups(%nh, %gy, %u) workgroup_size(%c256, %u, %u) : index
-} launch(%q: buffer, %k_cache: buffer, %v_cache: buffer, %out_f16: buffer, %params4: buffer, %meta: buffer) {
+func.def inline @wa512_fa2_gqa_core(%q: buffer, %k_cache: buffer, %v_cache: buffer, %out_f16: buffer, %params4: buffer, %meta: buffer, %is_q8: i1) {
   %base = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -301,7 +354,7 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_hd512_f16kv() {
       %s_init = vector.fragment<init> %z8 shape [%c16, %c16] : vector<8xf32>
       %s_acc = scf.for %d0 = [%c0 to %hd step %c64](%sa = %s_init : vector<8xf32>) -> (vector<8xf32>) {
         func.call @wa512_stage_q32x64(%q_na, %max_m, %nh, %hd, %h, %q_base, %ma, %d0, %qp_lv, %tid) : (buffer, index, index, index, index, index, index, index, view<32x72xf16>, index) -> ()
-        func.call @wa512_stage_kv64x64_f16(%kc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %d0, %kv_lv, %tid) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, index) -> ()
+        func.call @wa512_stage_kv64x64_typed(%kc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %d0, %kv_lv, %tid, %is_q8) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, index, i1) -> ()
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         %qa0 = vector.fragment.load<lhs> %qp_lv[%wm16, %c0] shape [%c16, %c16] : view<32x72xf16> -> vector<8xf16>
         %kb0 = vector.fragment.load<rhs> %kt_lv[%c0, %wn16] shape [%c16, %c16] : view<72x64xf16, %kt_layout> -> vector<8xf16>
@@ -401,14 +454,14 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_hd512_f16kv() {
       %al0_v = vector.splat %al0 : vector<4xf32>
       %al1_v = vector.splat %al1 : vector<4xf32>
 
-      %n0a, %n0b = func.call @wa512_phase_c_step64_f16(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c0,   %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o0a, %o0b) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>, vector<4xf32>)
-      %n1a, %n1b = func.call @wa512_phase_c_step64_f16(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c64,  %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o1a, %o1b) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>, vector<4xf32>)
-      %n2a, %n2b = func.call @wa512_phase_c_step64_f16(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c128, %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o2a, %o2b) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>, vector<4xf32>)
-      %n3a, %n3b = func.call @wa512_phase_c_step64_f16(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c192, %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o3a, %o3b) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>, vector<4xf32>)
-      %n4a, %n4b = func.call @wa512_phase_c_step64_f16(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c256, %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o4a, %o4b) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>, vector<4xf32>)
-      %n5a, %n5b = func.call @wa512_phase_c_step64_f16(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c320, %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o5a, %o5b) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>, vector<4xf32>)
-      %n6a, %n6b = func.call @wa512_phase_c_step64_f16(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c384, %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o6a, %o6b) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>, vector<4xf32>)
-      %n7a, %n7b = func.call @wa512_phase_c_step64_f16(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c448, %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o7a, %o7b) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>, vector<4xf32>)
+      %n0a, %n0b = func.call @wa512_phase_c_step64_typed(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c0,   %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o0a, %o0b, %is_q8) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, i1) -> (vector<4xf32>, vector<4xf32>)
+      %n1a, %n1b = func.call @wa512_phase_c_step64_typed(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c64,  %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o1a, %o1b, %is_q8) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, i1) -> (vector<4xf32>, vector<4xf32>)
+      %n2a, %n2b = func.call @wa512_phase_c_step64_typed(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c128, %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o2a, %o2b, %is_q8) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, i1) -> (vector<4xf32>, vector<4xf32>)
+      %n3a, %n3b = func.call @wa512_phase_c_step64_typed(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c192, %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o3a, %o3b, %is_q8) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, i1) -> (vector<4xf32>, vector<4xf32>)
+      %n4a, %n4b = func.call @wa512_phase_c_step64_typed(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c256, %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o4a, %o4b, %is_q8) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, i1) -> (vector<4xf32>, vector<4xf32>)
+      %n5a, %n5b = func.call @wa512_phase_c_step64_typed(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c320, %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o5a, %o5b, %is_q8) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, i1) -> (vector<4xf32>, vector<4xf32>)
+      %n6a, %n6b = func.call @wa512_phase_c_step64_typed(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c384, %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o6a, %o6b, %is_q8) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, i1) -> (vector<4xf32>, vector<4xf32>)
+      %n7a, %n7b = func.call @wa512_phase_c_step64_typed(%vc_na, %max_seq, %kv_cap, %nkv, %hd, %kh, %kv_base, %kv_end, %c448, %kv_lv, %my_tv, %tid, %wn16, %lr0, %lr1, %lc4, %pa0, %pa1, %pa2, %pa3, %al0_v, %al1_v, %o7a, %o7b, %is_q8) : (buffer, index, index, index, index, index, index, index, index, view<64x72xf16>, view<16x16xf32>, index, index, index, index, index, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<8xf16>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, i1) -> (vector<4xf32>, vector<4xf32>)
       scf.yield %n0a, %n0b, %n1a, %n1b, %n2a, %n2b, %n3a, %n3b, %n4a, %n4b, %n5a, %n5b, %n6a, %n6b, %n7a, %n7b :
         vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>,
         vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>,
@@ -456,5 +509,37 @@ kernel.def target(@rdna4_w32) @wmma_fa2_gqa_hd512_f16kv() {
       func.call @wa512_store_slice(%o_na, %max_m, %nh, %hd, %gr1, %h, %col7, %f7b, %inv1_v) : (buffer, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>) -> ()
     }
   }
+  func.return
+}
+
+kernel.def target(@rdna4_w32) @wmma_fa2_gqa_hd512_f16kv() {
+  %u = index.constant 1 : index
+  %c31 = index.constant 31 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %nh = config.get @wa.n_head : index
+  %max_m = config.get @wa.max_m : index
+  %mp31 = index.add %max_m, %c31 : index
+  %gy = index.div %mp31, %c32 : index
+  kernel.launch.config workgroups(%nh, %gy, %u) workgroup_size(%c256, %u, %u) : index
+} launch(%q: buffer, %k_cache: buffer, %v_cache: buffer, %out_f16: buffer, %params4: buffer, %meta: buffer) {
+  %is_q8 = scalar.constant false : i1
+  func.call @wa512_fa2_gqa_core(%q, %k_cache, %v_cache, %out_f16, %params4, %meta, %is_q8) : (buffer, buffer, buffer, buffer, buffer, buffer, i1) -> ()
+  kernel.return
+}
+
+kernel.def target(@rdna4_w32) @wmma_fa2_gqa_hd512_q8kv() {
+  %u = index.constant 1 : index
+  %c31 = index.constant 31 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %nh = config.get @wa.n_head : index
+  %max_m = config.get @wa.max_m : index
+  %mp31 = index.add %max_m, %c31 : index
+  %gy = index.div %mp31, %c32 : index
+  kernel.launch.config workgroups(%nh, %gy, %u) workgroup_size(%c256, %u, %u) : index
+} launch(%q: buffer, %k_cache: buffer, %v_cache: buffer, %out_f16: buffer, %params4: buffer, %meta: buffer) {
+  %is_q8 = scalar.constant true : i1
+  func.call @wa512_fa2_gqa_core(%q, %k_cache, %v_cache, %out_f16, %params4, %meta, %is_q8) : (buffer, buffer, buffer, buffer, buffer, buffer, i1) -> ()
   kernel.return
 }

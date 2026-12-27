@@ -9,6 +9,7 @@
 #include "vision_mmproj.hpp"
 #include "dflash_drafter.hpp"
 #include "suffix_drafter.hpp"
+#include "draft_vocab_map.hpp"
 #include "stream_text_filter.hpp"
 #include "repack_r4.hpp"
 #include "ggml_quant_tables_all.h"
@@ -1233,7 +1234,11 @@ struct Engine {
   bool use_mtp3 = false;
   bool mtp_exact_kv = false;
   bool mtp_hnorm_pooled = false;
-  int draft_vocab = 0; // 0 = full vocab; >0 = BPE-prefix fast draft LM head (target always verifies full vocab!)
+  int draft_vocab = 0; // 0 = full vocab; >0 = fast draft LM head (target always verifies full vocab!)
+  std::string draft_vocab_mode = "prefix"; // "prefix" | "bilingual"
+  std::string draft_vocab_file;
+  std::vector<int32_t> draft_vocab_map;
+  hrx_hal_buffer_t* b_draft_lm_head = nullptr;
   int max_seq = 4096;  // Dynamic KV cache / RoPE capacity (--max-seq / STRATA_HRX_MAX_SEQ)
   hrx_hal_buffer_t* b_n_acc = nullptr;        // [1] i32 (1..4)
   hrx_hal_buffer_t* b_pred4 = nullptr;        // [4] i32
@@ -2906,6 +2911,7 @@ struct Engine {
       if (sym.find("hc_rmsnorm_q8_1") != std::string::npos) return {it.bufs[2], it.bufs[3]};
       if (sym.find("hc_down_silu_split") != std::string::npos) return {it.bufs[it.bufs.size()-2], it.bufs.back()};
       if (sym.find("hc_mix_q8_1") != std::string::npos) return {it.bufs[2], it.bufs[3]};
+      if (sym == "fused_hc_up_mix_q6k_q8_1_t4") return {it.bufs[3], it.bufs[4]};
       if (sym == "ple_conv_verify_bf16_t4" || sym == "ple_conv_verify_f16_t4") return {it.bufs[0]};
       if (sym == "ple_conv_add_update_f32" || sym == "ple_conv_add_update_f16_f32") return {it.bufs[0], it.bufs[4]};
       if (sym == "fused_gdn_conv_l2norm_verify_t4") return {it.bufs[3]};
@@ -2962,6 +2968,12 @@ struct Engine {
     auto* k_wr_norm_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "fused_hc_write_rmsnorm_q8_1_t4");
     auto* k_norm_q8_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "hc_rmsnorm_q8_1_t4");
     auto* k_mix_q8_t4 = get_kernel("qwen4_layer_ops_t4.loom", "", "fused_hc_mix_q8_1_t4");
+    const bool allow_hc_up_q6k_t4 =
+        (hrx_hal_runtime_is_gfx12(rt) != 0) &&
+        (!std::getenv("STRATA_HRX_HC_UP_Q6K_T4") || std::string(std::getenv("STRATA_HRX_HC_UP_Q6K_T4")) != "0");
+    auto* k_hc_up_mix_q6k_t4 = allow_hc_up_q6k_t4
+                                   ? get_kernel("qwen4_layer_ops_t4.loom", "", "fused_hc_up_mix_q6k_q8_1_t4")
+                                   : nullptr;
     auto* k_hc_dn_t4 = get_kernel("dense_gemvs_t4.loom", "config.def @t4.bpr = 256 : index\n", "fused_hc_down_silu_split_q8_dp4a_t4");
     auto* k_qlo_t4 = get_kernel("dense_gemvs_t4.loom", "config.def @t4.cols = 256 : index\n", "quantize_f32_to_q8_1_t4");
     auto* k_q4k_t4 = get_kernel("dense_gemvs_t4.loom", "config.def @t4.cols = 4096 : index\n", "quantize_f32_to_q8_1_t4");
@@ -3007,9 +3019,15 @@ struct Engine {
         std::exit(1);
       }
       push(verify_items, k_hc_dn_t4, {weights.at(pfx + "hc_attn_down_inject.weight"), b_q8_xn_t4, b_hc_lo_t4, b_hc_inj_t4});
-      push(verify_items, k_qlo_t4, {b_hc_lo_t4, b_q8_hclo_t4});
-      emit_dense_t4(verify_items, pfx + "hc_attn_up.weight", b_hc_lo_t4, b_hc_up_t4, b_q8_hclo_t4, true);
-      push(verify_items, k_mix_q8_t4, {b_xn_t4, b_hc_up_t4, b_mixed_t4, b_q8_mixed_t4});
+      if (k_hc_up_mix_q6k_t4 && wmeta.at(pfx + "hc_attn_up.weight").type == GGML_Q6_K &&
+          wmeta.at(pfx + "hc_attn_up.weight").dims[0] == 256) {
+        push(verify_items, k_hc_up_mix_q6k_t4,
+             {weights.at(pfx + "hc_attn_up.weight"), b_hc_lo_t4, b_xn_t4, b_mixed_t4, b_q8_mixed_t4});
+      } else {
+        push(verify_items, k_qlo_t4, {b_hc_lo_t4, b_q8_hclo_t4});
+        emit_dense_t4(verify_items, pfx + "hc_attn_up.weight", b_hc_lo_t4, b_hc_up_t4, b_q8_hclo_t4, true);
+        push(verify_items, k_mix_q8_t4, {b_xn_t4, b_hc_up_t4, b_mixed_t4, b_q8_mixed_t4});
+      }
       if (l % 4 == 3) {
         emit_dense_t4(verify_items, pfx + "attn_q.weight", b_mixed_t4, b_q_full_t4, b_q8_mixed_t4, true);
         emit_dense_t4(verify_items, pfx + "attn_k.weight", b_mixed_t4, b_k_raw_t4, b_q8_mixed_t4, true);
@@ -3035,9 +3053,15 @@ struct Engine {
         std::exit(1);
       }
       push(verify_items, k_hc_dn_t4, {weights.at(pfx + "hc_ffn_down_inject.weight"), b_q8_xn_t4, b_hc_lo_t4, b_hc_inj_t4});
-      push(verify_items, k_qlo_t4, {b_hc_lo_t4, b_q8_hclo_t4});
-      emit_dense_t4(verify_items, pfx + "hc_ffn_up.weight", b_hc_lo_t4, b_hc_up_t4, b_q8_hclo_t4, true);
-      push(verify_items, k_mix_q8_t4, {b_xn_t4, b_hc_up_t4, b_mixed_t4, b_q8_mixed_t4});
+      if (k_hc_up_mix_q6k_t4 && wmeta.at(pfx + "hc_ffn_up.weight").type == GGML_Q6_K &&
+          wmeta.at(pfx + "hc_ffn_up.weight").dims[0] == 256) {
+        push(verify_items, k_hc_up_mix_q6k_t4,
+             {weights.at(pfx + "hc_ffn_up.weight"), b_hc_lo_t4, b_xn_t4, b_mixed_t4, b_q8_mixed_t4});
+      } else {
+        push(verify_items, k_qlo_t4, {b_hc_lo_t4, b_q8_hclo_t4});
+        emit_dense_t4(verify_items, pfx + "hc_ffn_up.weight", b_hc_lo_t4, b_hc_up_t4, b_q8_hclo_t4, true);
+        push(verify_items, k_mix_q8_t4, {b_xn_t4, b_hc_up_t4, b_mixed_t4, b_q8_mixed_t4});
+      }
 
       bool shexp_q8 = (wmeta.at(pfx + "ffn_gate_shexp.weight").type == GGML_Q8_0 &&
                        wmeta.at(pfx + "ffn_up_shexp.weight").type == GGML_Q8_0 &&
@@ -3073,9 +3097,15 @@ struct Engine {
     push(verify_items, k_wr_norm_t4, {b_R_t4, b_block_out_t4, b_hc_inj_t4, weights.at("output_hc_norm.weight"), b_xn_t4, b_q8_xn_t4});
     emit_dense_t4(verify_items, "output_hc_down.weight", b_xn_t4, b_hc_v_t4, b_q8_xn_t4, true);
     push(verify_items, get_kernel("qwen4_layer_ops_t4.loom", "", "hc_down_silu_only_t4"), {b_hc_v_t4, b_hc_lo_t4});
-    push(verify_items, k_qlo_t4, {b_hc_lo_t4, b_q8_hclo_t4});
-    emit_dense_t4(verify_items, "output_hc_up.weight", b_hc_lo_t4, b_hc_up_t4, b_q8_hclo_t4, true);
-    push(verify_items, k_mix_q8_t4, {b_xn_t4, b_hc_up_t4, b_mixed_t4, b_q8_mixed_t4});
+    if (k_hc_up_mix_q6k_t4 && wmeta.at("output_hc_up.weight").type == GGML_Q6_K &&
+        wmeta.at("output_hc_up.weight").dims[0] == 256) {
+      push(verify_items, k_hc_up_mix_q6k_t4,
+           {weights.at("output_hc_up.weight"), b_hc_lo_t4, b_xn_t4, b_mixed_t4, b_q8_mixed_t4});
+    } else {
+      push(verify_items, k_qlo_t4, {b_hc_lo_t4, b_q8_hclo_t4});
+      emit_dense_t4(verify_items, "output_hc_up.weight", b_hc_lo_t4, b_hc_up_t4, b_q8_hclo_t4, true);
+      push(verify_items, k_mix_q8_t4, {b_xn_t4, b_hc_up_t4, b_mixed_t4, b_q8_mixed_t4});
+    }
     emit_dense_t4(verify_items, "output.weight", b_mixed_t4, b_logits_t4, b_q8_mixed_t4, true);
     push(verify_items, get_kernel("qwen4_layer_ops_t4.loom", "", "argmax_stage1_t4"), {b_logits_t4, b_arg_val_t4, b_arg_idx_t4});
     push(verify_items, get_kernel("qwen4_layer_ops_t4.loom", "", "argmax_stage2_t4"), {b_arg_val_t4, b_arg_idx_t4, b_pred4});
@@ -3193,8 +3223,9 @@ struct Engine {
     push(draft_items, k_hcm, {b_xn, b_hc_up, b_mixed});
     if (draft_vocab > 0 && draft_vocab < (int)wmeta.at("output.weight").dims[1]) {
       const auto& oti = wmeta.at("output.weight");
-      uint64_t dv = (uint64_t)draft_vocab;
+      uint64_t dv = draft_vocab_map.empty() ? (uint64_t)draft_vocab : (uint64_t)draft_vocab_map.size();
       uint64_t cols = oti.dims[0];
+      hrx_hal_buffer_t* lm_w = b_draft_lm_head ? b_draft_lm_head : weights.at("output.weight");
       std::ostringstream q2; q2 << "config.def @dg.cols = " << cols << " : index\n";
       push(draft_items, get_kernel("dense_gemvs.loom", q2.str(), "quantize_f32_to_q8_1"), {b_mixed, b_q8_mixed});
       std::ostringstream cfg;
@@ -3204,7 +3235,7 @@ struct Engine {
                        : (oti.type == GGML_Q4_K) ? "gemv_q4_k_dp4a"
                        : nullptr;
       if (dsym) {
-        push(draft_items, get_kernel("dense_gemvs_dp4a.loom", cfg.str(), dsym), {weights.at("output.weight"), b_q8_mixed, b_logits});
+        push(draft_items, get_kernel("dense_gemvs_dp4a.loom", cfg.str(), dsym), {lm_w, b_q8_mixed, b_logits});
         std::ostringstream acfg; acfg << "config.def @q4.vocab = " << dv << " : index\n";
         push(draft_items, get_kernel("qwen4_layer_ops.loom", acfg.str(), "argmax_stage1_f32"), {b_logits, b_arg_val, b_arg_idx});
         push(draft_items, get_kernel("qwen4_layer_ops.loom", "", "argmax_stage2_f32"), {b_arg_val, b_arg_idx, b_draft_id});
@@ -4102,6 +4133,52 @@ struct Engine {
     }
   }
 
+  void init_draft_vocab_map(const std::vector<std::string>& vocab, FILE* log_fp) {
+    draft_vocab_map.clear();
+    if (b_draft_lm_head) { hrx_hal_buffer_destroy(b_draft_lm_head); b_draft_lm_head = nullptr; }
+    if (!use_mtp3 || (draft_vocab <= 0 && draft_vocab_file.empty())) return;
+    auto oit = wmeta.find("output.weight");
+    if (oit == wmeta.end() || weights.find("output.weight") == weights.end()) return;
+    const auto& oti = oit->second;
+    if (oti.dims.size() < 2) return;
+    if (draft_vocab_mode == "prefix" && draft_vocab_file.empty()) return;
+    std::string derr;
+    std::vector<int32_t> id_map;
+    uint32_t req = (draft_vocab > 0) ? (uint32_t)draft_vocab : 0u;
+    if (!strata::dv::build_draft_vocab_id_map(vocab, req, draft_vocab_mode, draft_vocab_file, id_map, derr)) {
+      std::fprintf(stderr, "FATAL [DRAFT-VOCAB] %s\n", derr.c_str());
+      std::exit(1);
+    }
+    if (id_map.empty() || id_map.size() >= oti.dims[1]) return;
+    uint64_t rb = 0;
+    if (!strata::dt::dt_row_bytes(oti.type, oti.dims[0], rb) || rb == 0) {
+      std::fprintf(stderr, "[WARN] [DRAFT-VOCAB] unsupported output.weight type %u for packing; using prefix.\n", oti.type);
+      return;
+    }
+    uint64_t full_bytes = oti.dims[1] * rb;
+    std::vector<uint8_t> full_buf((size_t)full_bytes);
+    char err[512] = {};
+    if (hrx_hal_buffer_download(rt, weights.at("output.weight"), full_buf.data(), (size_t)full_bytes, err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DRAFT-VOCAB] download output.weight: %s\n", err);
+      std::exit(1);
+    }
+    std::vector<uint8_t> packed;
+    strata::dv::pack_rows_from_buf(full_buf.data(), rb, oti.dims[1], id_map, packed);
+    b_draft_lm_head = alloc_buf(packed.size(), true);
+    if (hrx_hal_buffer_upload(rt, b_draft_lm_head, packed.data(), packed.size(), err, sizeof(err)) != 0) {
+      std::fprintf(stderr, "FATAL [DRAFT-VOCAB] upload b_draft_lm_head: %s\n", err);
+      std::exit(1);
+    }
+    draft_vocab_map = std::move(id_map);
+    draft_vocab = (int)draft_vocab_map.size();
+    if (log_fp) {
+      std::fprintf(log_fp, "[MTP] draft_vocab_map mode=%s size=%zu/%llu (+%.1f MiB VRAM)\n",
+                   !draft_vocab_file.empty() ? "file" : draft_vocab_mode.c_str(),
+                   draft_vocab_map.size(), (unsigned long long)oti.dims[1],
+                   packed.size() / (1024.0 * 1024.0));
+    }
+  }
+
   int32_t draft_mtp_one(GgufFile& model, int32_t tok, int32_t pos, double* out_gpu_us = nullptr) {
     char err[512] = {};
     static float emb_f32[2048];
@@ -4117,6 +4194,9 @@ struct Engine {
                                   &io_us, err, sizeof(err)) != 0) {
       std::fprintf(stderr, "FATAL draft_mtp_one execute_io: %s\n", err);
       std::exit(1);
+    }
+    if (!draft_vocab_map.empty() && did >= 0 && (size_t)did < draft_vocab_map.size()) {
+      did = draft_vocab_map[(size_t)did];
     }
     if (out_gpu_us) *out_gpu_us = io_us;
     return did;
@@ -5130,7 +5210,7 @@ static int run_dense_transformer(GgufFile& model,
                        eng.total_vram_bytes / (1024.0 * 1024.0 * 1024.0),
                        cap_buf);
         }
-        if (!drafter->load(rt, kernel_dir, dflash_path, dc, eng.kv_type, dflash_block, (uint64_t)dc.max_seq, log_fp, df_vram_cap)) {
+        if (!drafter->load(rt, kernel_dir, dflash_path, dc, eng.kv_type, dflash_block, (uint64_t)dc.max_seq, log_fp, df_vram_cap, &model.vocab)) {
           return 1;
         }
         eng.enable_dflash_hooks(drafter->cfg.target_layers, (int)drafter->cfg.block_size, log_fp);
@@ -6359,6 +6439,8 @@ int main(int argc, char** argv) {
   bool debug_layers = false;
   int mtp_k = 0;
   int draft_vocab = 0;
+  std::string draft_vocab_mode = "prefix";
+  std::string draft_vocab_file;
   bool mtp_exact_kv = false;
   bool mtp_hnorm_pooled = false;
   bool use_suffix = true;
@@ -6445,6 +6527,8 @@ int main(int argc, char** argv) {
   if (const char* eh = std::getenv("STRATA_HRX_MTP_HNORM")) { if (std::string(eh) == "pooled") mtp_hnorm_pooled = true; }
   if (const char* es = std::getenv("STRATA_HRX_SUFFIX")) { if (std::string(es) == "0") use_suffix = false; }
   if (const char* edv = std::getenv("STRATA_HRX_DRAFT_VOCAB")) draft_vocab = std::atoi(edv);
+  if (const char* edvm = std::getenv("STRATA_HRX_DRAFT_VOCAB_MODE")) { if (edvm[0] != '\0') draft_vocab_mode = edvm; }
+  if (const char* edvf = std::getenv("STRATA_HRX_DRAFT_VOCAB_FILE")) { if (edvf[0] != '\0') draft_vocab_file = edvf; }
 
   for (size_t i = 1; i < args.size(); ++i) {
     const std::string& a = args[i];
@@ -6536,6 +6620,8 @@ int main(int argc, char** argv) {
     else if (a == "--debug-layers") debug_layers = true;
     else if (a == "--mtp" && i + 1 < args.size()) mtp_k = std::atoi(args[++i].c_str());
     else if (a == "--draft-vocab" && i + 1 < args.size()) draft_vocab = std::atoi(args[++i].c_str());
+    else if (a == "--draft-vocab-mode" && i + 1 < args.size()) draft_vocab_mode = args[++i];
+    else if (a == "--draft-vocab-file" && i + 1 < args.size()) draft_vocab_file = args[++i];
     else if (a == "--mtp-hnorm" && i + 1 < args.size()) { std::string hm = args[++i]; mtp_hnorm_pooled = (hm == "pooled"); }
     else if (a == "--suffix") {
       if (i + 1 < args.size()) {
@@ -6808,7 +6894,7 @@ int main(int argc, char** argv) {
                      "[WARN] non-Q8_0 hc_*_down_inject.weight detected (T=4 fused kernel requires Q8_0); safely falling back to T=1 decode.\n");
         mtp_k = 0;
       } else {
-        eng.load_mtp = true; eng.use_mtp3 = true; eng.mtp_exact_kv = mtp_exact_kv; eng.mtp_hnorm_pooled = mtp_hnorm_pooled; eng.draft_vocab = draft_vocab;
+        eng.load_mtp = true; eng.use_mtp3 = true; eng.mtp_exact_kv = mtp_exact_kv; eng.mtp_hnorm_pooled = mtp_hnorm_pooled; eng.draft_vocab = draft_vocab; eng.draft_vocab_mode = draft_vocab_mode; eng.draft_vocab_file = draft_vocab_file;
         if (!eng.use_dp4a_all) { eng.use_dp4a = eng.use_dp4a_all = eng.use_fuse_v2 = eng.use_fuse_v3 = true; }
       }
     }
@@ -6870,6 +6956,7 @@ int main(int argc, char** argv) {
   }
   eng.init_luts_and_scratch();
   eng.load_weights(model);
+  eng.init_draft_vocab_map(model.vocab, log_fp);
   int q4_offloaded = (int)(eng.n_moe_gtt + eng.n_moe_staging);
   bool is_q4_offloaded = q4_offloaded > 0;
   eng.use_pf_wmma = resolve_use_pf_wmma(eng.rt, prefill_wmma_mode, log_fp);

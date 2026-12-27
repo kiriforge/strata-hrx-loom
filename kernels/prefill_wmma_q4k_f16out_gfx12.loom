@@ -91,6 +91,7 @@ func.def inline @f16o_load_x8(%x_na: buffer, %max_m: index, %k: index, %m_actual
 }
 
 func.def inline @f16o_kq_sc_from_hdr16(%h: vector<4xi32>, %j: index) -> (f32, f32) {
+  %c3_i = scalar.constant 3 : i32
   %c4_i = scalar.constant 4 : i32
   %c6_i = scalar.constant 6 : i32
   %c8_i = scalar.constant 8 : i32
@@ -110,32 +111,26 @@ func.def inline @f16o_kq_sc_from_hdr16(%h: vector<4xi32>, %j: index) -> (f32, f3
   %dm = scalar.extf %dm_f16 : f16 to f32
   %ji = index.cast %j : index to i32
   %is_low = scalar.cmpi slt, %ji, %c4_i : i32
-  %sc_i, %mn_i = scf.if %is_low -> (i32, i32) {
-    %sh8_lo = scalar.muli %ji, %c8_i : i32
-    %b0_lo = scalar.shrui %h1, %sh8_lo : i32
-    %b4_lo = scalar.shrui %h2, %sh8_lo : i32
-    %sc_lo = scalar.andi %b0_lo, %c63_i : i32
-    %mn_lo = scalar.andi %b4_lo, %c63_i : i32
-    scf.yield %sc_lo, %mn_lo : i32, i32
-  } else {
-    %jm4 = scalar.subi %ji, %c4_i : i32
-    %sh8_hi = scalar.muli %jm4, %c8_i : i32
-    %b0_hi = scalar.shrui %h1, %sh8_hi : i32
-    %b4_hi = scalar.shrui %h2, %sh8_hi : i32
-    %b8_hi = scalar.shrui %h3, %sh8_hi : i32
-    %sc_h0 = scalar.andi %b8_hi, %c15_i : i32
-    %sc_h1t = scalar.shrui %b0_hi, %c6_i : i32
-    %sc_h1 = scalar.shli %sc_h1t, %c4_i : i32
-    %sc_h1m = scalar.andi %sc_h1, %c63_i : i32
-    %sc_hi = scalar.ori %sc_h0, %sc_h1m : i32
-    %mn_h0 = scalar.shrui %b8_hi, %c4_i : i32
-    %mn_h0m = scalar.andi %mn_h0, %c15_i : i32
-    %mn_h1t = scalar.shrui %b4_hi, %c6_i : i32
-    %mn_h1 = scalar.shli %mn_h1t, %c4_i : i32
-    %mn_h1m = scalar.andi %mn_h1, %c63_i : i32
-    %mn_hi = scalar.ori %mn_h0m, %mn_h1m : i32
-    scf.yield %sc_hi, %mn_hi : i32, i32
-  }
+  %jloc = scalar.andi %ji, %c3_i : i32
+  %sh8 = scalar.muli %jloc, %c8_i : i32
+  %b0 = scalar.shrui %h1, %sh8 : i32
+  %b4 = scalar.shrui %h2, %sh8 : i32
+  %b8 = scalar.shrui %h3, %sh8 : i32
+  %sc_lo = scalar.andi %b0, %c63_i : i32
+  %mn_lo = scalar.andi %b4, %c63_i : i32
+  %sc_h0 = scalar.andi %b8, %c15_i : i32
+  %sc_h1t = scalar.shrui %b0, %c6_i : i32
+  %sc_h1 = scalar.shli %sc_h1t, %c4_i : i32
+  %sc_h1m = scalar.andi %sc_h1, %c63_i : i32
+  %sc_hi = scalar.ori %sc_h0, %sc_h1m : i32
+  %mn_h0 = scalar.shrui %b8, %c4_i : i32
+  %mn_h0m = scalar.andi %mn_h0, %c15_i : i32
+  %mn_h1t = scalar.shrui %b4, %c6_i : i32
+  %mn_h1 = scalar.shli %mn_h1t, %c4_i : i32
+  %mn_h1m = scalar.andi %mn_h1, %c63_i : i32
+  %mn_hi = scalar.ori %mn_h0m, %mn_h1m : i32
+  %sc_i = scf.select %is_low, %sc_lo, %sc_hi : i32
+  %mn_i = scf.select %is_low, %mn_lo, %mn_hi : i32
   %sc_f = scalar.sitofp %sc_i : i32 to f32
   %mn_f = scalar.sitofp %mn_i : i32 to f32
   %dsc = scalar.mulf<reassoc|contract> %d, %sc_f : f32
@@ -166,8 +161,9 @@ func.def inline @f16o_q4_k_w8_h16(%w_na: buffer, %lin_blk: index, %hdr: vector<4
   %j0 = index.mul %quarter, %c2 : index
   %j = index.add %j0, %q_half : index
   %dsc, %dmn = func.call @f16o_kq_sc_from_hdr16(%hdr, %j) : (vector<4xi32>, index) -> (f32, f32)
+  %neg_dmn = scalar.negf %dmn : f32
   %dsc_v = vector.splat %dsc : vector<4xf32>
-  %dmn_v = vector.splat %dmn : vector<4xf32>
+  %ndmn_v = vector.splat %neg_dmn : vector<4xf32>
   %bo = index.scale %lin_blk, %blk_b : index, offset -> offset
   %qsa = index.add %bo, %qs_off : offset
   %qsv = buffer.view %w_na[%qsa] : buffer -> view<32xi32>
@@ -189,10 +185,8 @@ func.def inline @f16o_q4_k_w8_h16(%w_na: buffer, %lin_blk: index, %hdr: vector<4
   %n1 = vector.andi %s1, %m_0f : vector<4xi32>
   %f0 = vector.sitofp %n0 : vector<4xi32> to vector<4xf32>
   %f1 = vector.sitofp %n1 : vector<4xi32> to vector<4xf32>
-  %p0 = vector.mulf<reassoc|contract> %f0, %dsc_v : vector<4xf32>
-  %p1 = vector.mulf<reassoc|contract> %f1, %dsc_v : vector<4xf32>
-  %v0 = vector.subf<reassoc|contract> %p0, %dmn_v : vector<4xf32>
-  %v1 = vector.subf<reassoc|contract> %p1, %dmn_v : vector<4xf32>
+  %v0 = vector.fmaf<reassoc|contract> %f0, %dsc_v, %ndmn_v : vector<4xf32>
+  %v1 = vector.fmaf<reassoc|contract> %f1, %dsc_v, %ndmn_v : vector<4xf32>
   %o0 = vector.fptrunc %v0 : vector<4xf32> to vector<4xf16>
   %o1 = vector.fptrunc %v1 : vector<4xf32> to vector<4xf16>
   func.return %o0, %o1 : vector<4xf16>, vector<4xf16>
