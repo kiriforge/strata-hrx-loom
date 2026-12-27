@@ -278,6 +278,7 @@ enum GgmlType : uint32_t {
   GGML_Q5_0 = 6,
   GGML_Q5_1 = 7,
   GGML_Q8_0 = 8,
+  GGML_Q2_K = 10,
   GGML_Q3_K = 11,
   GGML_Q4_K = 12,
   GGML_Q5_K = 13,
@@ -330,7 +331,7 @@ static size_t ggml_type_block_elems(uint32_t t) {
   switch (t) {
     case GGML_F32: case GGML_F16: case GGML_BF16: return 1;
     case GGML_Q4_0: case GGML_Q4_1: case GGML_Q5_0: case GGML_Q5_1: case GGML_Q8_0: case GGML_IQ4_NL: case GGML_MXFP4: return 32;
-    case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+    case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
     case GGML_IQ2_XXS: case GGML_IQ2_XS: case GGML_IQ3_XXS:
     case GGML_IQ1_S: case GGML_IQ1_M: case GGML_IQ3_S: case GGML_IQ2_S: case GGML_IQ4_XS: return 256;
     default: return 0;
@@ -347,6 +348,7 @@ static size_t ggml_type_block_bytes(uint32_t t) {
     case GGML_Q5_1: return 24;
     case GGML_Q8_0: return 34;
     case GGML_IQ4_NL: return 18;
+    case GGML_Q2_K: return 84;
     case GGML_Q3_K: return 110;
     case GGML_Q4_K: return 144;
     case GGML_Q5_K: return 176;
@@ -1672,6 +1674,33 @@ struct Engine {
             << "config.def @diq.bpr = " << (cols / 256) << " : index\n";
         push(list, get_kernel("dense_gemvs_iq.loom", cfg.str(), sym), {wb, iq_grid_buf(ti.type), q8b, y});
         return;
+      } else if (ti.type == GGML_Q2_K || ti.type == GGML_IQ2_XXS || ti.type == GGML_IQ2_XS) {
+        hrx_hal_buffer_t* q8b = ensure_q8();
+        if (!q8b) {
+          if (cols == 2048) q8b = b_q8_mixed;
+          else if (cols == 4096) q8b = b_q8_4096;
+          else if (cols == 8192) q8b = b_q8_xn;
+          else if (cols == 256) q8b = b_q8_hclo;
+          else if (cols == 512) q8b = b_q8_sh;
+          if (!q8b) {
+            std::fprintf(stderr, "FATAL emit_dense_gemv no q8 scratch for %s (type=%s, cols=%llu)\n",
+                         tname.c_str(), ggml_type_name(ti.type), (unsigned long long)cols);
+            std::exit(1);
+          }
+          std::ostringstream qcfg;
+          qcfg << "config.def @dg.cols = " << cols << " : index\n";
+          push(list, get_kernel("dense_gemvs.loom", qcfg.str(), "quantize_f32_to_q8_1"), {x, q8b});
+        }
+        cfg << "config.def @dq2.rows = " << rows << " : index\n"
+            << "config.def @dq2.bpr = " << (cols / 256) << " : index\n"
+            << "config.def @dq2.wg = 256 : index\n";
+        if (ti.type == GGML_Q2_K) {
+          push(list, get_kernel("dense_gemvs_q2.loom", cfg.str(), "gemv_q2_k_dp4a"), {wb, q8b, y});
+        } else {
+          const char* sym = (ti.type == GGML_IQ2_XXS) ? "gemv_iq2_xxs_dp4a" : "gemv_iq2_xs_dp4a";
+          push(list, get_kernel("dense_gemvs_q2.loom", cfg.str(), sym), {wb, iq_grid_buf(ti.type), q8b, y});
+        }
+        return;
       }
     }
     if (ti.type == GGML_F32) {
@@ -1998,8 +2027,9 @@ struct Engine {
 
     // Pass 1.5: Allocate Full-Attention (QSA) KV caches (10 main layers + optional blk.40 MTP)
     // BEFORE routed MoE experts so --kv-offload auto evicts KV to GTT before any MoE weights.
-    if (kv_type == strata::dt::KV_Q4_0) {
-      std::fprintf(stderr, "FATAL --kv-type q4_0 is not supported for qwen4 (QSA) models (use f32|f16|q8_0)\n");
+    if (kv_type == strata::dt::KV_Q4_0 || kv_type == strata::dt::KV_FP8) {
+      std::fprintf(stderr, "FATAL --kv-type %s is not supported for qwen4 (QSA) models (use f32|f16|q8_0)\n",
+                   strata::dt::kv_type_name(kv_type));
       std::exit(1);
     }
     qsa_kv_half_bytes = (size_t)max_seq * 2ULL * strata::dt::kv_row_bytes(kv_type, 256);
@@ -3299,6 +3329,19 @@ struct Engine {
                                                   : "pf_gemm_iq2_s_dp4a";
       c << "config.def @pfd.bpr = " << (cols / 256) << " : index\n";
       push(list, get_kernel("prefill_dense_dp4a.loom", c.str(), sym), {wb, iq_grid_buf(ti.type), q8_buf, y, pf_meta});
+    } else if (ti.type == GGML_Q2_K || ti.type == GGML_IQ2_XXS || ti.type == GGML_IQ2_XS) {
+      ensure_q8();
+      std::ostringstream dq2;
+      dq2 << "config.def @dq2.rows = " << rows << " : index\n"
+          << "config.def @dq2.bpr = " << (cols / 256) << " : index\n"
+          << "config.def @dq2.max_m = " << pf_max_m << " : index\n"
+          << "config.def @dq2.wg = 256 : index\n";
+      if (ti.type == GGML_Q2_K) {
+        push(list, get_kernel("dense_gemvs_q2.loom", dq2.str(), "pf_gemm_q2_k_dp4a"), {wb, q8_buf, y, pf_meta});
+      } else {
+        const char* sym = (ti.type == GGML_IQ2_XXS) ? "pf_gemm_iq2_xxs_dp4a" : "pf_gemm_iq2_xs_dp4a";
+        push(list, get_kernel("dense_gemvs_q2.loom", dq2.str(), sym), {wb, iq_grid_buf(ti.type), q8_buf, y, pf_meta});
+      }
     } else {
       std::fprintf(stderr, "FATAL [PF] unsupported dense type %s (id=%u) for %s\n",
                    ggml_type_name(ti.type), ti.type, tname.c_str());
@@ -4860,7 +4903,7 @@ static int run_dense_transformer(GgufFile& model,
     if (!kv_type_str.empty()) {
       strata::dt::KvType kvt = strata::dt::KV_F32;
       if (!strata::dt::parse_kv_type(kv_type_str, kvt)) {
-        std::fprintf(stderr, "FATAL [DT] invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0)\n", kv_type_str.c_str());
+        std::fprintf(stderr, "FATAL [DT] invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0|fp8)\n", kv_type_str.c_str());
         return 1;
       }
       eng.kv_type = kvt;
@@ -6248,7 +6291,7 @@ int main(int argc, char** argv) {
           "  --bench-pp-iters <N>    Warm median iterations for --bench-pp (default: 5, env: STRATA_HRX_BENCH_PP_ITERS)\n"
           "  --vram-budget-mb <N>    VRAM budget in MiB (0 = auto from HAL free VRAM - 1536 MiB, env: STRATA_HRX_VRAM_BUDGET_MB)\n"
           "  --offload <mode>        Weight offload policy: auto|gtt|staging|none (default: auto, env: STRATA_HRX_OFFLOAD)\n"
-          "  --kv-type <type>        Dense KV cache type: f32|f16|q8_0|q4_0 (env: STRATA_HRX_KV_TYPE)\n"
+          "  --kv-type <type>        Dense KV cache type: f32|f16|q8_0|q4_0|fp8 (env: STRATA_HRX_KV_TYPE)\n"
           "  --kv-offload <mode>     Dense KV cache placement: auto|vram|gtt (default: auto, env: STRATA_HRX_KV_OFFLOAD)\n"
           "  --dflash <path.gguf>    DFlash-2 block-diffusion drafter GGUF (env: STRATA_HRX_DFLASH)\n"
           "  --dflash-block <N>      Override DFlash-2 block size (default: GGUF dflash.block_size, env: STRATA_HRX_DFLASH_BLOCK)\n"
@@ -6604,6 +6647,7 @@ int main(int argc, char** argv) {
     for (const auto& kv : model.tensors) {
       const auto& ti = kv.second;
       if ((ti.name.find("_exps.weight") != std::string::npos && Engine::is_kquant_moe(ti.type)) ||
+          ti.type == GGML_Q2_K || ti.type == GGML_IQ2_XXS || ti.type == GGML_IQ2_XS ||
           ti.type == GGML_IQ3_XXS || ti.type == GGML_IQ3_S || ti.type == GGML_IQ2_S) {
         need_dp4a_all = true;
         break;
@@ -6625,11 +6669,12 @@ int main(int argc, char** argv) {
   if (!kv_type_str.empty()) {
     strata::dt::KvType kvt = strata::dt::KV_F32;
     if (!strata::dt::parse_kv_type(kv_type_str, kvt)) {
-      std::fprintf(stderr, "FATAL invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0)\n", kv_type_str.c_str());
+      std::fprintf(stderr, "FATAL invalid --kv-type '%s' (expected f32|f16|q8_0|q4_0|fp8)\n", kv_type_str.c_str());
       return 1;
     }
-    if (kvt == strata::dt::KV_Q4_0) {
-      std::fprintf(stderr, "FATAL --kv-type q4_0 is not supported for qwen4 (QSA) models (use f32|f16|q8_0)\n");
+    if (kvt == strata::dt::KV_Q4_0 || kvt == strata::dt::KV_FP8) {
+      std::fprintf(stderr, "FATAL --kv-type %s is not supported for qwen4 (QSA) models (use f32|f16|q8_0)\n",
+                   strata::dt::kv_type_name(kvt));
       return 1;
     }
     eng.kv_type = kvt;

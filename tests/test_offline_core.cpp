@@ -540,7 +540,8 @@ static void test_kv_cache_helpers() {
   assert(parse_kv_type("f32", kvt) && kvt == KV_F32);
   assert(parse_kv_type("F16", kvt) && kvt == KV_F16);
   assert(parse_kv_type("q8_0", kvt) && kvt == KV_Q8_0);
-  assert(!parse_kv_type("fp8", kvt));
+  assert(parse_kv_type("fp8", kvt) && kvt == KV_FP8);
+  assert(!parse_kv_type("fp4", kvt));
 
   KvOffloadMode kvm = KV_OFFLOAD_AUTO;
   assert(parse_kv_offload_mode("auto", kvm) && kvm == KV_OFFLOAD_AUTO);
@@ -2549,6 +2550,26 @@ int main() {
     assert(!strata::dt::kv_type_supports_head_dim(strata::dt::KV_Q8_0, 80));
     assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_F16, 80));
     assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_F32, 80));
+    assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_FP8, 80));
+    assert(strata::dt::kv_type_supports_head_dim(strata::dt::KV_FP8, 512));
+    {
+      strata::dt::KvType kvt = strata::dt::KV_F32;
+      assert(strata::dt::parse_kv_type("fp8", kvt) && kvt == strata::dt::KV_FP8);
+      assert(strata::dt::parse_kv_type("e4m3fn", kvt) && kvt == strata::dt::KV_FP8);
+      assert(strata::dt::parse_kv_type("F8", kvt) && kvt == strata::dt::KV_FP8);
+      assert(std::string(strata::dt::kv_type_name(strata::dt::KV_FP8)) == "fp8");
+      assert(strata::dt::kv_row_bytes(strata::dt::KV_FP8, 128) == 128);
+      assert(strata::dt::kv_row_bytes(strata::dt::KV_FP8, 1024) == 1024);
+      assert(strata::dt::kv_type_has_gpu_kernels(strata::dt::KV_FP8));
+      // PrefixFingerprint rejects mixing KV_FP8 (4) with KV_F16 (1) or KV_Q8_0 (2)
+      strata::cache::PrefixFingerprint fp_fp8{}, fp_f16{};
+      strata::cache::init_fingerprint_magic(fp_fp8);
+      strata::cache::init_fingerprint_magic(fp_f16);
+      fp_fp8.kv_type = (uint32_t)strata::dt::KV_FP8;
+      fp_f16.kv_type = (uint32_t)strata::dt::KV_F16;
+      assert(strata::cache::fingerprint_matches_env(fp_fp8, fp_fp8));
+      assert(!strata::cache::fingerprint_matches_env(fp_fp8, fp_f16));
+    }
     std::printf("[PASS] test_kv_type_head_dim_alignment\n");
   }
   {

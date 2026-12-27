@@ -72,7 +72,8 @@ enum KvType : int {
   KV_F32 = 0,
   KV_F16 = 1,
   KV_Q8_0 = 2,
-  KV_Q4_0 = 3
+  KV_Q4_0 = 3,
+  KV_FP8 = 4
 };
 
 enum KvOffloadMode : int {
@@ -89,6 +90,7 @@ inline bool parse_kv_type(const std::string& s, KvType& out) {
   if (lo == "f16" || lo == "fp16") { out = KV_F16; return true; }
   if (lo == "q8_0" || lo == "q8") { out = KV_Q8_0; return true; }
   if (lo == "q4_0" || lo == "q4") { out = KV_Q4_0; return true; }
+  if (lo == "fp8" || lo == "f8" || lo == "e4m3" || lo == "e4m3fn") { out = KV_FP8; return true; }
   return false;
 }
 
@@ -98,6 +100,7 @@ inline const char* kv_type_name(KvType t) {
     case KV_F16: return "f16";
     case KV_Q8_0: return "q8_0";
     case KV_Q4_0: return "q4_0";
+    case KV_FP8: return "fp8";
     default: return "unknown";
   }
 }
@@ -127,18 +130,19 @@ inline size_t kv_row_bytes(KvType t, uint32_t kv_dim) {
     case KV_F16: return (size_t)kv_dim * 2ULL;
     case KV_Q8_0: return ((kv_dim % 32u) == 0u) ? ((size_t)kv_dim / 32ULL) * 34ULL : 0ULL;
     case KV_Q4_0: return ((kv_dim % 32u) == 0u) ? ((size_t)kv_dim / 32ULL) * 18ULL : 0ULL;
+    case KV_FP8: return (size_t)kv_dim;
     default: return 0ULL;
   }
 }
 
 inline bool kv_type_has_gpu_kernels(KvType t) {
-  return t == KV_F32 || t == KV_F16 || t == KV_Q8_0 || t == KV_Q4_0;
+  return t == KV_F32 || t == KV_F16 || t == KV_Q8_0 || t == KV_Q4_0 || t == KV_FP8;
 }
 
 inline bool kv_type_supports_head_dim(KvType t, uint32_t head_dim) {
   if (head_dim == 0u) return false;
   if (t == KV_Q8_0 || t == KV_Q4_0) return (head_dim % 32u) == 0u;
-  return t == KV_F32 || t == KV_F16;
+  return t == KV_F32 || t == KV_F16 || t == KV_FP8;
 }
 
 inline uint32_t next_pow2_u32(uint32_t v) {
@@ -2161,6 +2165,25 @@ struct DenseTransformerEngine {
         << "config.def @qe.bpr = " << (cols / 256) << " : index\n"
         << "config.def @qe.wg = 256 : index\n";
       push(list, get_kernel("dense_quant_ext.loom", c.str(), "gemv_q3_k_dp4a"), {wb, x_q8, y});
+    } else if (ti.type == 10) { // Q2_K
+      c << "config.def @dq2.rows = " << rows << " : index\n"
+        << "config.def @dq2.bpr = " << (cols / 256) << " : index\n"
+        << "config.def @dq2.wg = 256 : index\n";
+      push(list, get_kernel("dense_gemvs_q2.loom", c.str(), "gemv_q2_k_dp4a"), {wb, x_q8, y});
+    } else if (ti.type == 16 || ti.type == 17) { // IQ2_XXS, IQ2_XS
+      hrx_hal_buffer_t* grid = nullptr;
+      const char* sym = nullptr;
+      if (ti.type == 16) {
+        if (!b_iq2xxs_grid) b_iq2xxs_grid = upload_new_vram(kIq2xxsGridU32, sizeof(kIq2xxsGridU32));
+        grid = b_iq2xxs_grid; sym = "gemv_iq2_xxs_dp4a";
+      } else {
+        if (!b_iq2xs_grid) b_iq2xs_grid = upload_new_vram(kIq2xsGridU32, sizeof(kIq2xsGridU32));
+        grid = b_iq2xs_grid; sym = "gemv_iq2_xs_dp4a";
+      }
+      c << "config.def @dq2.rows = " << rows << " : index\n"
+        << "config.def @dq2.bpr = " << (cols / 256) << " : index\n"
+        << "config.def @dq2.wg = 256 : index\n";
+      push(list, get_kernel("dense_gemvs_q2.loom", c.str(), sym), {wb, grid, x_q8, y});
     } else if (ti.type == 8) { // Q8_0
       c << "config.def @dp.rows = " << rows << " : index\nconfig.def @dp.bpr = " << (cols / 32) << " : index\n";
       push(list, get_kernel("dense_gemvs_dp4a.loom", c.str(), "gemv_q8_0_dp4a"), {wb, x_q8, y});
@@ -2339,7 +2362,7 @@ struct DenseTransformerEngine {
     b_arg_idx = alloc_vram(256 * 4, false);
     b_out_id = alloc_vram(4, false);
     b_pos = alloc_vram(4, true);
-    dec_kv_split = (kv_type == KV_F16 || kv_type == KV_Q8_0 || kv_type == KV_Q4_0) ? decode_kv_split_for(cfg.n_head, cfg.max_seq) : 1;
+    dec_kv_split = (kv_type == KV_F16 || kv_type == KV_Q8_0 || kv_type == KV_Q4_0 || kv_type == KV_FP8) ? decode_kv_split_for(cfg.n_head, cfg.max_seq) : 1;
     if (dec_kv_split > 1) {
       b_kv_part = alloc_vram((size_t)cfg.n_head * (size_t)dec_kv_split * ((size_t)m_hd + 2ULL) * 4ULL, false);
     }
@@ -2673,8 +2696,8 @@ struct DenseTransformerEngine {
       lw.attn_sinks = upload_small_f32_opt(pfx + "attn_sinks.weight", 1u, cfg.n_head);
       if (lw.attn_sinks) {
         has_attn_sinks = true;
-        if (kv_type == KV_Q4_0) {
-          std::fprintf(stderr, "FATAL [DT] --kv-type q4_0 is not supported with attn_sinks models (use f32|f16|q8_0)\n");
+        if (kv_type == KV_Q4_0 || kv_type == KV_FP8) {
+          std::fprintf(stderr, "FATAL [DT] --kv-type %s is not supported with attn_sinks models (use f32|f16|q8_0)\n", kv_type_name(kv_type));
           std::exit(1);
         }
       }
@@ -3892,16 +3915,20 @@ struct DenseTransformerEngine {
     uint32_t l_kvdim = cfg.layer_kv_dim((int)l);
     std::string dc = base_dt_cfg_for_layer(l);
     auto* k_norm_q8 = get_kernel("dense_transformer_ops.loom", dc, "dt_rmsnorm_q8_1");
-    const char* kv_wr_sym = (layer_kv_type(l) == KV_F16) ? "dt_qknorm_rope_kv_write_f16"
-                          : (layer_kv_type(l) == KV_Q8_0) ? "dt_qknorm_rope_kv_write_q8_0"
-                          : (layer_kv_type(l) == KV_Q4_0) ? "dt_qknorm_rope_kv_write_q4_0"
+    const KvType l_kvt = layer_kv_type(l);
+    const char* kv_wr_mod = (l_kvt == KV_FP8) ? "dense_kv_fp8.loom" : "dense_transformer_ops.loom";
+    const char* kv_wr_sym = (l_kvt == KV_F16) ? "dt_qknorm_rope_kv_write_f16"
+                          : (l_kvt == KV_Q8_0) ? "dt_qknorm_rope_kv_write_q8_0"
+                          : (l_kvt == KV_Q4_0) ? "dt_qknorm_rope_kv_write_q4_0"
+                          : (l_kvt == KV_FP8) ? "fp8kv_qknorm_rope_write"
                           : "dt_qknorm_rope_kv_write_f32_ring";
-    const char* gqa_sym = (layer_kv_type(l) == KV_F16) ? "dt_gqa_attn_f16kv"
-                        : (layer_kv_type(l) == KV_Q8_0) ? "dt_gqa_attn_q8kv"
-                        : (layer_kv_type(l) == KV_Q4_0) ? "dt_gqa_attn_q4kv"
+    const char* gqa_sym = (l_kvt == KV_F16) ? "dt_gqa_attn_f16kv"
+                        : (l_kvt == KV_Q8_0) ? "dt_gqa_attn_q8kv"
+                        : (l_kvt == KV_Q4_0) ? "dt_gqa_attn_q4kv"
+                        : (l_kvt == KV_FP8) ? "fp8kv_gqa_attn"
                         : "dt_gqa_attn_f32kv_ring";
-    auto* k_qknorm_rope = get_kernel("dense_transformer_ops.loom", dc, kv_wr_sym);
-    auto* k_gqa = get_kernel("dense_transformer_ops.loom", dc, gqa_sym);
+    auto* k_qknorm_rope = get_kernel(kv_wr_mod, dc, kv_wr_sym);
+    auto* k_gqa = get_kernel(kv_wr_mod, dc, gqa_sym);
     auto* k_q_qdim = get_kernel("dense_gemvs.loom", "config.def @dg.cols = " + std::to_string(l_qdim) + " : index\n", "quantize_f32_to_q8_1");
     auto* k_res_add = get_kernel("dense_transformer_ops.loom", dc, "dt_residual_add_f32");
     hrx_hal_kernel_t* k_res_add_scaled = nullptr;
@@ -3991,17 +4018,19 @@ struct DenseTransformerEngine {
     bool gqa_fused_q8 = false;
     if (lw.attn_sinks) {
       emit_gqa_sinks_decode(list, l, b_q, lw.kcache, lw.vcache, b_attn_out, lw.attn_sinks, b_pos, layer_attn_params4[l]);
-    } else if (dec_kv_split > 1 && b_kv_part && (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0 || layer_kv_type(l) == KV_Q4_0)) {
+    } else if (dec_kv_split > 1 && b_kv_part && (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0 || layer_kv_type(l) == KV_Q4_0 || layer_kv_type(l) == KV_FP8)) {
       std::string dcs = dc + "config.def @dt.kv_split = " + std::to_string(dec_kv_split) + " : index\n";
+      const char* sp_mod = (layer_kv_type(l) == KV_FP8) ? "dense_kv_fp8.loom" : "dense_transformer_ops.loom";
       const char* sp_sym = (layer_kv_type(l) == KV_F16) ? "dt_gqa_attn_f16kv_split"
                          : (layer_kv_type(l) == KV_Q8_0) ? "dt_gqa_attn_q8kv_split"
+                         : (layer_kv_type(l) == KV_FP8) ? "fp8kv_gqa_attn_split"
                          : "dt_gqa_attn_q4kv_split";
       const bool fast_attn = use_fast_split_attn(hrx_hal_runtime_is_gfx12(rt) != 0, layer_kv_type(l) == KV_F16, l_hd, (uint32_t)layer_kv_cap[l],
                                                  layer_kv_loc[l] == LOC_VRAM, std::getenv("STRATA_HRX_FAST_ATTN"));
       std::string ac = "config.def @dt.n_head = " + std::to_string(cfg.n_head) + " : index\nconfig.def @dt.n_kv = " + std::to_string(l_nkv) +
                        " : index\nconfig.def @dt.head_dim = " + std::to_string(l_hd) + " : index\nconfig.def @dt.max_seq = " + std::to_string(cfg.max_seq) +
                        " : index\nconfig.def @dt.kv_split = " + std::to_string(dec_kv_split) + " : index\n";
-      push(list, fast_attn ? get_kernel("dense_decode_attn_gfx12.loom", ac, sp_sym) : get_kernel("dense_transformer_ops.loom", dcs, sp_sym),
+      push(list, fast_attn ? get_kernel("dense_decode_attn_gfx12.loom", ac, sp_sym) : get_kernel(sp_mod, dcs, sp_sym),
            {b_q, lw.kcache, lw.vcache, b_kv_part, b_pos, layer_attn_params4[l]});
       if (use_gqa_combine_q8() && (l_hd % 32) == 0 &&
           is_quant_type(tmeta.at(pfx + "attn_output.weight").type)) {
@@ -4280,8 +4309,8 @@ struct DenseTransformerEngine {
     if (want.size() != 6) return -1;
     auto role = [&](const DispatchItem& it) -> int {
       const std::string& sym = kernel_sym[it.kernel];
-      if (sym.rfind("dt_qknorm_rope_kv_write_", 0) == 0) return 3;
-      if (sym.rfind("dt_gqa_attn_", 0) == 0) return 5;
+      if (sym.rfind("dt_qknorm_rope_kv_write_", 0) == 0 || sym == "fp8kv_qknorm_rope_write") return 3;
+      if (sym.rfind("dt_gqa_attn_", 0) == 0 || sym.rfind("fp8kv_gqa_attn", 0) == 0) return 5;
       if (sym.rfind("gemv_", 0) != 0 || it.bufs.empty()) return -1;
       hrx_hal_buffer_t* y = it.bufs.back();
       return y == b_q ? 0 : y == b_k ? 1 : y == b_v ? 2 : (b_attn_gate && y == b_attn_gate) ? 4 : -1;
@@ -4432,12 +4461,15 @@ struct DenseTransformerEngine {
       if (sym == "dt_rmsnorm_unit_f32") return {it.bufs[1]};
       if (sym == "dt_add_bias_f32") return {it.bufs[0]};
       if (sym == "dt_qknorm_rope_kv_write_f32" || sym == "dt_qknorm_rope_kv_write_f32_ring" ||
-          sym == "dt_qknorm_rope_kv_write_f16" || sym == "dt_qknorm_rope_kv_write_q8_0")
+          sym == "dt_qknorm_rope_kv_write_f16" || sym == "dt_qknorm_rope_kv_write_q8_0" ||
+          sym == "dt_qknorm_rope_kv_write_q4_0" || sym == "fp8kv_qknorm_rope_write")
         return {it.bufs[0], it.bufs[1], it.bufs[6], it.bufs[7]};
       if (sym == "dt_gqa_decode_attn_f32" || sym == "dt_gqa_attn_f32kv_ring" ||
-          sym == "dt_gqa_attn_f16kv" || sym == "dt_gqa_attn_q8kv")
+          sym == "dt_gqa_attn_f16kv" || sym == "dt_gqa_attn_q8kv" ||
+          sym == "dt_gqa_attn_q4kv" || sym == "fp8kv_gqa_attn")
         return {it.bufs[3]};
-      if (sym == "dt_gqa_attn_f16kv_split" || sym == "dt_gqa_attn_q8kv_split") return {it.bufs[3]};
+      if (sym == "dt_gqa_attn_f16kv_split" || sym == "dt_gqa_attn_q8kv_split" ||
+          sym == "dt_gqa_attn_q4kv_split" || sym == "fp8kv_gqa_attn_split") return {it.bufs[3]};
       if (sym == "dt_gqa_split_combine") return {it.bufs[1]};
       if (sym == "dt_gqa_split_combine_q8_1") return {it.bufs[1]};
       if (sym == "dt_gqa_split_combine_gated_q8_1") return {it.bufs[2]};
@@ -5173,6 +5205,29 @@ struct DenseTransformerEngine {
          << "config.def @qe.max_m = " << m_cap << " : index\n"
          << "config.def @qe.wg = 256 : index\n";
       push(list, get_kernel("dense_quant_ext.loom", qe.str(), "pf_gemm_q3_k_dp4a"), {wb, x_q8, y, meta_buf});
+    } else if (ti.type == 10) { // Q2_K
+      std::ostringstream dq2;
+      dq2 << "config.def @dq2.rows = " << rows << " : index\n"
+          << "config.def @dq2.bpr = " << (cols / 256) << " : index\n"
+          << "config.def @dq2.max_m = " << m_cap << " : index\n"
+          << "config.def @dq2.wg = 256 : index\n";
+      push(list, get_kernel("dense_gemvs_q2.loom", dq2.str(), "pf_gemm_q2_k_dp4a"), {wb, x_q8, y, meta_buf});
+    } else if (ti.type == 16 || ti.type == 17) { // IQ2_XXS, IQ2_XS
+      hrx_hal_buffer_t* grid = nullptr;
+      const char* sym = nullptr;
+      if (ti.type == 16) {
+        if (!b_iq2xxs_grid) b_iq2xxs_grid = upload_new_vram(kIq2xxsGridU32, sizeof(kIq2xxsGridU32));
+        grid = b_iq2xxs_grid; sym = "pf_gemm_iq2_xxs_dp4a";
+      } else {
+        if (!b_iq2xs_grid) b_iq2xs_grid = upload_new_vram(kIq2xsGridU32, sizeof(kIq2xsGridU32));
+        grid = b_iq2xs_grid; sym = "pf_gemm_iq2_xs_dp4a";
+      }
+      std::ostringstream dq2;
+      dq2 << "config.def @dq2.rows = " << rows << " : index\n"
+          << "config.def @dq2.bpr = " << (cols / 256) << " : index\n"
+          << "config.def @dq2.max_m = " << m_cap << " : index\n"
+          << "config.def @dq2.wg = 256 : index\n";
+      push(list, get_kernel("dense_gemvs_q2.loom", dq2.str(), sym), {wb, grid, x_q8, y, meta_buf});
     } else if (ti.type == 8) {
       c << "config.def @pfd.bpr = " << (cols / 32) << " : index\n";
       push(list, get_kernel("prefill_dense_dp4a.loom", c.str(), std::string(pfx) + "q8_0_dp4a"), {wb, x_q8, y, meta_buf});
@@ -5901,11 +5956,14 @@ struct DenseTransformerEngine {
     const auto& tu = tmeta.at(fu_nm);
     const auto& td = tmeta.at(fd_nm);
     bool wmma_layer = (!s.force_dp4a) && is_wmma_pf_layer(l);
-    const char* pf_kv_wr_sym = (layer_kv_type(l) == KV_F16) ? "pd_qknorm_rope_kv_write_batch_f16"
-                             : (layer_kv_type(l) == KV_Q8_0) ? "pd_qknorm_rope_kv_write_batch_q8_0"
-                             : (layer_kv_type(l) == KV_Q4_0) ? "pd_qknorm_rope_kv_write_batch_q4_0"
+    const KvType pf_kvt = layer_kv_type(l);
+    const char* pf_kv_mod = (pf_kvt == KV_FP8) ? "dense_kv_fp8.loom" : "prefill_dense_ops.loom";
+    const char* pf_kv_wr_sym = (pf_kvt == KV_F16) ? "pd_qknorm_rope_kv_write_batch_f16"
+                             : (pf_kvt == KV_Q8_0) ? "pd_qknorm_rope_kv_write_batch_q8_0"
+                             : (pf_kvt == KV_Q4_0) ? "pd_qknorm_rope_kv_write_batch_q4_0"
+                             : (pf_kvt == KV_FP8) ? "fp8kv_qknorm_rope_write_batch"
                              : "pd_qknorm_rope_kv_write_batch_f32_ring";
-    auto* k_qknorm_rope = get_kernel("prefill_dense_ops.loom", pc, pf_kv_wr_sym);
+    auto* k_qknorm_rope = get_kernel(pf_kv_mod, pc, pf_kv_wr_sym);
     auto emit_pf_vnorm = [&]() {
       if (lw.kv_donor >= 0) return;
       if (lw.k_eq_v || cfg.use_v_norm()) {
@@ -6114,7 +6172,7 @@ struct DenseTransformerEngine {
               push(list, get_kernel("prefill_dense_dp4a.loom", qc.str(), "pf_quantize_f32_to_q8_1_batch"),
                    {s.attn_out, s.q8_qdim, s.meta});
             }
-          } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0) {
+          } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0 && layer_kv_type(l) != KV_FP8) {
             emit_wmma_fa2_attn(list, s, l, pa);
             if (wgate) {
               push(list, get_kernel("prefill_dense_ops.loom", pc, "pd_apply_attn_gate_f16_to_q8_1_batch"),
@@ -6127,8 +6185,9 @@ struct DenseTransformerEngine {
             const char* gqa_f32_sym = (layer_kv_type(l) == KV_F16) ? "pd_gqa_prefill_causal_f32_f16kv"
                                   : (layer_kv_type(l) == KV_Q8_0) ? "pd_gqa_prefill_causal_f32_q8kv"
                                   : (layer_kv_type(l) == KV_Q4_0) ? "pd_gqa_prefill_causal_f32_q4kv"
+                                  : (layer_kv_type(l) == KV_FP8) ? "fp8kv_gqa_prefill_causal_f32"
                                   : "pd_gqa_prefill_causal_f32_f32kv_ring";
-            push(list, get_kernel("prefill_dense_ops.loom", pc, gqa_f32_sym),
+            push(list, get_kernel(pf_kv_mod, pc, gqa_f32_sym),
                  {s.q, lw.kcache, lw.vcache, s.attn_out, pa, s.meta});
             if (wgate) {
               push(list, get_kernel("prefill_dense_ops.loom", pc, "pd_apply_attn_gate_q8_1_batch"),
@@ -6152,14 +6211,15 @@ struct DenseTransformerEngine {
                << "config.def @wd.wg = 256 : index\n";
             push(list, get_kernel("prefill_wmma_dense_gfx12.loom", wc.str(), "wmma_f32_to_f16_batch"),
                  {s.attn_out, s.qdim_f16, s.meta});
-          } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0) {
+          } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0 && layer_kv_type(l) != KV_FP8) {
             emit_wmma_fa2_attn(list, s, l, pa);
           } else {
             const char* gqa_f16_sym = (layer_kv_type(l) == KV_F16) ? "pd_gqa_prefill_causal_f16_f16kv"
                                     : (layer_kv_type(l) == KV_Q8_0) ? "pd_gqa_prefill_causal_f16_q8kv"
                                     : (layer_kv_type(l) == KV_Q4_0) ? "pd_gqa_prefill_causal_f16_q4kv"
+                                    : (layer_kv_type(l) == KV_FP8) ? "fp8kv_gqa_prefill_causal_f16"
                                     : "pd_gqa_prefill_causal_f16_f32kv_ring";
-            push(list, get_kernel("prefill_dense_ops.loom", pc, gqa_f16_sym),
+            push(list, get_kernel(pf_kv_mod, pc, gqa_f16_sym),
                  {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
           }
           if (wgate) {
@@ -6299,14 +6359,15 @@ struct DenseTransformerEngine {
            << "config.def @wd.wg = 256 : index\n";
         push(list, get_kernel("prefill_wmma_dense_gfx12.loom", wc.str(), "wmma_f32_to_f16_batch"),
              {s.attn_out, s.qdim_f16, s.meta});
-      } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0) {
+      } else if (hrx_hal_runtime_is_gfx12(rt) != 0 && (l_hd == 128 || l_hd == 256) && layer_kv_type(l) != KV_Q4_0 && layer_kv_type(l) != KV_FP8) {
         emit_wmma_fa2_attn(list, s, l, pa);
       } else {
         const char* gqa_f16_sym = (layer_kv_type(l) == KV_F16) ? "pd_gqa_prefill_causal_f16_f16kv"
                                 : (layer_kv_type(l) == KV_Q8_0) ? "pd_gqa_prefill_causal_f16_q8kv"
                                 : (layer_kv_type(l) == KV_Q4_0) ? "pd_gqa_prefill_causal_f16_q4kv"
+                                : (layer_kv_type(l) == KV_FP8) ? "fp8kv_gqa_prefill_causal_f16"
                                 : "pd_gqa_prefill_causal_f16_f32kv_ring";
-        push(list, get_kernel("prefill_dense_ops.loom", pc, gqa_f16_sym),
+        push(list, get_kernel(pf_kv_mod, pc, gqa_f16_sym),
              {s.q, lw.kcache, lw.vcache, s.qdim_f16, pa, s.meta});
       }
       if (wgate) {
@@ -6475,12 +6536,13 @@ struct DenseTransformerEngine {
         push(list, get_kernel("prefill_dense_dp4a.loom", qc.str(), "pf_quantize_f32_to_q8_1_batch"),
              {s.attn_out, s.q8_qdim, s.meta});
       }
-    } else if (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0 || layer_kv_type(l) == KV_Q4_0 || use_g16 || layer_kv_cap[l] < cfg.max_seq) {
+    } else if (layer_kv_type(l) == KV_F16 || layer_kv_type(l) == KV_Q8_0 || layer_kv_type(l) == KV_Q4_0 || layer_kv_type(l) == KV_FP8 || use_g16 || layer_kv_cap[l] < cfg.max_seq) {
       const char* gqa_f32_sym = (layer_kv_type(l) == KV_F16) ? "pd_gqa_prefill_causal_f32_f16kv"
                             : (layer_kv_type(l) == KV_Q8_0) ? "pd_gqa_prefill_causal_f32_q8kv"
                             : (layer_kv_type(l) == KV_Q4_0) ? "pd_gqa_prefill_causal_f32_q4kv"
+                            : (layer_kv_type(l) == KV_FP8) ? "fp8kv_gqa_prefill_causal_f32"
                             : "pd_gqa_prefill_causal_f32_f32kv_ring";
-      push(list, get_kernel("prefill_dense_ops.loom", pc, gqa_f32_sym),
+      push(list, get_kernel(pf_kv_mod, pc, gqa_f32_sym),
            {s.q, lw.kcache, lw.vcache, s.attn_out, pa, s.meta});
       if (wgate) {
         push(list, get_kernel("prefill_dense_ops.loom", pc, "pd_apply_attn_gate_q8_1_batch"),
@@ -6595,6 +6657,7 @@ struct DenseTransformerEngine {
       if (sym == "pd_splitk_reduce_f32") return {it.bufs[1]};
       if (sym == "pd_qknorm_rope_kv_write_batch" || sym == "pd_qknorm_rope_kv_write_batch_f32_ring" ||
           sym == "pd_qknorm_rope_kv_write_batch_f16" || sym == "pd_qknorm_rope_kv_write_batch_q8_0" ||
+          sym == "pd_qknorm_rope_kv_write_batch_q4_0" || sym == "fp8kv_qknorm_rope_write_batch" ||
           sym == "dt_tree_qknorm_rope_kv_write_f32_ring" || sym == "dt_tree_qknorm_rope_kv_write_f16" ||
           sym == "dt_tree_qknorm_rope_kv_write_q8_0")
         return {it.bufs[0], it.bufs[1], it.bufs[6], it.bufs[7]};
@@ -6612,8 +6675,10 @@ struct DenseTransformerEngine {
           sym == "wmma_fa2_gqa_causal_f16_f16kv" || sym == "wmma_fa2_gqa_causal_f16_q8kv" ||
           sym == "pd_gqa_prefill_causal_f16" || sym == "pd_gqa_prefill_causal_f16_f32kv_ring" ||
           sym == "pd_gqa_prefill_causal_f16_f16kv" || sym == "pd_gqa_prefill_causal_f16_q8kv" ||
+          sym == "pd_gqa_prefill_causal_f16_q4kv" || sym == "fp8kv_gqa_prefill_causal_f16" ||
           sym == "pd_gqa_prefill_causal_f32" || sym == "pd_gqa_prefill_causal_f32_f32kv_ring" ||
-          sym == "pd_gqa_prefill_causal_f32_f16kv" || sym == "pd_gqa_prefill_causal_f32_q8kv")
+          sym == "pd_gqa_prefill_causal_f32_f16kv" || sym == "pd_gqa_prefill_causal_f32_q8kv" ||
+          sym == "pd_gqa_prefill_causal_f32_q4kv" || sym == "fp8kv_gqa_prefill_causal_f32")
         return {it.bufs[3]};
       if (sym == "pd_gqa_prefill_causal_q8_1") return {it.bufs[3], it.bufs[4]};
       if (sym == "pd_apply_attn_gate_f16_batch") return {it.bufs[0]};
@@ -6725,7 +6790,7 @@ struct DenseTransformerEngine {
       else if (sm == "dp4a") vf_use_dp4a = (df_block_size <= 16);
     }
     bool can_tree = use_dflash_tree_env() && !vf_use_dp4a &&
-                    (kv_type != KV_Q4_0) &&
+                    (kv_type != KV_Q4_0 && kv_type != KV_FP8) &&
                     (hrx_hal_runtime_is_gfx12(rt) != 0) &&
                     (cfg.head_dim == 128 || cfg.head_dim == 256) &&
                     (df_block_size > 1 && df_block_size <= 32);
