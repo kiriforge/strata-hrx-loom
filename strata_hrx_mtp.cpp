@@ -2442,27 +2442,36 @@ struct Engine {
       hrx_hal_buffer_t* wu = stg ? b_moe_stg_up : weights.at(pfx + "ffn_up_exps.weight");
       hrx_hal_buffer_t* wd = stg ? b_moe_stg_down : weights.at(pfx + "ffn_down_exps.weight");
       hrx_hal_buffer_t* kids = stg ? b_topk_ids_0_7 : b_topk_ids;
-      push_moe_gu(ml, gu_type, false, wg, wu, kids, b_q8_mixed, b_moe_inter);
+      const bool use_moe_gu_q8 = use_fuse_v3 && (hrx_hal_runtime_is_gfx12(rt) != 0) &&
+                                 (gu_type == GGML_IQ2_XS || gu_type == GGML_IQ2_S) &&
+                                 (!std::getenv("STRATA_HRX_MOE_GU_Q8") || std::string(std::getenv("STRATA_HRX_MOE_GU_Q8")) != "0");
+      if (use_moe_gu_q8) {
+        std::string sym = "fused_moe_gu_swiglu_" + iq_suffix(gu_type) + "_dp4a_q8_1";
+        push(ml, get_kernel("moe_experts_q8_gfx12.loom", "", sym),
+             {wg, wu, iq_grid_buf(gu_type), kids, b_q8_mixed, b_q8_4096});
+      } else {
+        push_moe_gu(ml, gu_type, false, wg, wu, kids, b_q8_mixed, b_moe_inter);
+      }
       if (use_fuse_v3 && shexp_q8) {
         auto* k_sh_dn_out = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_down_q8_f32_out");
         push(ml, k_sh_dn_out, {weights.at(pfx + "ffn_down_shexp.weight"),
                                b_sh_inter, b_shexp_gate, b_hc_up});
-        push(ml, k_q4k, {b_moe_inter, b_q8_4096});
+        if (!use_moe_gu_q8) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
         push_moe_dn_addsh(ml, dn_type, false, wd, kids, b_topk_w, b_q8_4096, b_hc_up, b_block_out);
       } else if (!shexp_q8) {
         push(ml, k_qsh, {b_sh_inter, b_q8_sh});
         emit_dense_gemv(ml, pfx + "ffn_down_shexp.weight", b_sh_inter, b_ple_val, b_q8_sh, true);
         push(ml, get_kernel("qwen4_layer_ops_fast.loom", "", "scale_vec2048_f32"), {b_ple_val, b_shexp_gate, b_hc_up});
-        push(ml, k_q4k, {b_moe_inter, b_q8_4096});
+        if (!use_moe_gu_q8) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
         push_moe_dn_addsh(ml, dn_type, false, wd, kids, b_topk_w, b_q8_4096, b_hc_up, b_block_out);
       } else if (is_kquant_moe(dn_type)) {
         auto* k_sh_dn_out = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_down_q8_f32_out");
         push(ml, k_sh_dn_out, {weights.at(pfx + "ffn_down_shexp.weight"),
                                b_sh_inter, b_shexp_gate, b_hc_up});
-        push(ml, k_q4k, {b_moe_inter, b_q8_4096});
+        if (!use_moe_gu_q8) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
         push_moe_dn_addsh(ml, dn_type, false, wd, kids, b_topk_w, b_q8_4096, b_hc_up, b_block_out);
       } else {
-        push(ml, k_q4k, {b_moe_inter, b_q8_4096});
+        if (!use_moe_gu_q8) push(ml, k_q4k, {b_moe_inter, b_q8_4096});
         auto* k_moe_dn = get_kernel("moe_experts_dp4a.loom", "", "fused_moe_down_combine_" + iq_suffix(dn_type) + "_dp4a");
         push(ml, k_moe_dn, {wd, iq_grid_buf(dn_type), kids, b_topk_w, b_q8_4096, b_moe_out});
         if (use_fuse_v2) {
