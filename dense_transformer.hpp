@@ -3871,12 +3871,31 @@ struct DenseTransformerEngine {
     uint32_t m_ff = cfg.eff_moe_ff();
     std::string cfg_gu = base_dm_cfg(cfg.n_embd, m_ff, max_m);
     std::string cfg_dn = base_dm_cfg(m_ff, cfg.n_embd, max_m);
-    if (lw.b_router || cfg.softmax_after_topk()) {
-      push(list, get_kernel("dense_moe_ops.loom", cfg_gu, "dm_router_topk_bias_f32"),
-           {x_norm, lw.w_router, lw.b_router ? lw.b_router : b_moe_zero_router, moe_ids, moe_wts, meta_buf});
+    const bool use_fast_moe = (hrx_hal_runtime_is_gfx12(rt) != 0) && env_flag("STRATA_HRX_FAST_MOE", true);
+    const bool use_split_router = use_fast_moe && (cfg.n_embd % 4 == 0) && (cfg.n_expert <= 512) &&
+                                  ((uint64_t)cfg.n_expert_used * m_ff >= cfg.n_expert) &&
+                                  env_flag("STRATA_HRX_SPLIT_ROUTER", true);
+    if (use_split_router) {
+      if (lw.b_router || cfg.softmax_after_topk()) {
+        push(list, get_kernel("dense_moe_fast_gfx12.loom", cfg_gu, "dm_router_gemv_bias_f32"),
+             {x_norm, lw.w_router, lw.b_router ? lw.b_router : b_moe_zero_router, moe_gate, meta_buf});
+      } else {
+        push(list, get_kernel("dense_moe_fast_gfx12.loom", cfg_gu, "dm_router_gemv_f32"),
+             {x_norm, lw.w_router, moe_gate, meta_buf});
+      }
+      push(list, get_kernel("dense_moe_fast_gfx12.loom", cfg_gu, "dm_router_select_topk"),
+           {moe_gate, moe_ids, moe_wts, meta_buf});
     } else {
-      push(list, get_kernel("dense_moe_ops.loom", cfg_gu, "dm_router_topk_f32"),
-           {x_norm, lw.w_router, moe_ids, moe_wts, meta_buf});
+      const char* router_mod = (use_fast_moe && (cfg.n_embd % 4 == 0) && (cfg.n_expert <= 512))
+                                   ? "dense_moe_fast_gfx12.loom"
+                                   : "dense_moe_ops.loom";
+      if (lw.b_router || cfg.softmax_after_topk()) {
+        push(list, get_kernel(router_mod, cfg_gu, "dm_router_topk_bias_f32"),
+             {x_norm, lw.w_router, lw.b_router ? lw.b_router : b_moe_zero_router, moe_ids, moe_wts, meta_buf});
+      } else {
+        push(list, get_kernel(router_mod, cfg_gu, "dm_router_topk_f32"),
+             {x_norm, lw.w_router, moe_ids, moe_wts, meta_buf});
+      }
     }
     auto ensure_moe_grid = [&](uint32_t type) -> hrx_hal_buffer_t* {
       if (type == 16) {
@@ -3904,18 +3923,27 @@ struct DenseTransformerEngine {
       }
       return nullptr;
     };
-    if (auto* gg = ensure_moe_grid(tg.type)) {
-      push(list, get_kernel("dense_moe_ops.loom", cfg_gu, sg),
+    auto moe_mod = [&](uint32_t type) -> const char* {
+      if (use_fast_moe && (type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 || type == 39)) {
+        return "dense_moe_fast_gfx12.loom";
+      }
+      return "dense_moe_ops.loom";
+    };
+    auto fast_iq4xs = [&](uint32_t type) -> bool {
+      return use_fast_moe && type == 23;
+    };
+    if (auto* gg = fast_iq4xs(tg.type) ? nullptr : ensure_moe_grid(tg.type)) {
+      push(list, get_kernel(moe_mod(tg.type), cfg_gu, sg),
            {wg, gg, x_q8, moe_ids, moe_gate, meta_buf});
     } else {
-      push(list, get_kernel("dense_moe_ops.loom", cfg_gu, sg),
+      push(list, get_kernel(moe_mod(tg.type), cfg_gu, sg),
            {wg, is_quant_type(tg.type) ? x_q8 : x_norm, moe_ids, moe_gate, meta_buf});
     }
-    if (auto* gu = ensure_moe_grid(tu.type)) {
-      push(list, get_kernel("dense_moe_ops.loom", cfg_gu, su),
+    if (auto* gu = fast_iq4xs(tu.type) ? nullptr : ensure_moe_grid(tu.type)) {
+      push(list, get_kernel(moe_mod(tu.type), cfg_gu, su),
            {wu, gu, x_q8, moe_ids, moe_up, meta_buf});
     } else {
-      push(list, get_kernel("dense_moe_ops.loom", cfg_gu, su),
+      push(list, get_kernel(moe_mod(tu.type), cfg_gu, su),
            {wu, is_quant_type(tu.type) ? x_q8 : x_norm, moe_ids, moe_up, meta_buf});
     }
     if (cfg.use_swiglu_oai()) {
@@ -3927,11 +3955,11 @@ struct DenseTransformerEngine {
       push(list, get_kernel("dense_moe_ops.loom", cfg_gu, "dm_moe_swiglu_q8_1"),
            {moe_gate, moe_up, moe_inter, moe_q8, meta_buf});
     }
-    if (auto* gd = ensure_moe_grid(td.type)) {
-      push(list, get_kernel("dense_moe_ops.loom", cfg_dn, sd),
+    if (auto* gd = fast_iq4xs(td.type) ? nullptr : ensure_moe_grid(td.type)) {
+      push(list, get_kernel(moe_mod(td.type), cfg_dn, sd),
            {wd, gd, moe_q8, moe_ids, moe_wts, proj_out, meta_buf});
     } else {
-      push(list, get_kernel("dense_moe_ops.loom", cfg_dn, sd),
+      push(list, get_kernel(moe_mod(td.type), cfg_dn, sd),
            {wd, is_quant_type(td.type) ? moe_q8 : moe_inter, moe_ids, moe_wts, proj_out, meta_buf});
     }
     if (lw.bd_exps) {
@@ -4213,6 +4241,12 @@ struct DenseTransformerEngine {
         } else if (!rp_g && tgd.type == 22) {
           if (!b_iq2s_grid) b_iq2s_grid = upload_new_vram(kIq2sGridU32, sizeof(kIq2sGridU32));
           grid = b_iq2s_grid;
+        } else if (!rp_g && tgd.type == 16) {
+          if (!b_iq2xxs_grid) b_iq2xxs_grid = upload_new_vram(kIq2xxsGridU32, sizeof(kIq2xxsGridU32));
+          grid = b_iq2xxs_grid;
+        } else if (!rp_g && tgd.type == 17) {
+          if (!b_iq2xs_grid) b_iq2xs_grid = upload_new_vram(kIq2xsGridU32, sizeof(kIq2xsGridU32));
+          grid = b_iq2xs_grid;
         } else if (!rp_g && tgd.type == 20) {
           grid = b_iq4xs_pair;
         }
@@ -4220,7 +4254,9 @@ struct DenseTransformerEngine {
                                  ? "repack_vperm_gfx12.loom"
                                  : ((!rp_g && (tgd.type == 2 || tgd.type == 20 || tgd.type == 11))
                                         ? "dense_perf_ext.loom"
-                                        : "dense_ffn_fused.loom");
+                                        : ((!rp_g && (tgd.type == 10 || tgd.type == 16 || tgd.type == 17))
+                                               ? "dense_gemvs_q2.loom"
+                                               : "dense_ffn_fused.loom"));
         const FastGemv* fast_gu = select_fast_gemv(tgd.type, tgd.dims[0], tgd.dims[1], /*gu=*/true,
                                                    gu_q8_sym && !rp_g && fast_gemv_enabled() &&
                                                    (tgd.type != 12 || use_fast_q4k_gu()), fast_gemv_skip());
@@ -4669,6 +4705,31 @@ struct DenseTransformerEngine {
       }
       emit_head(full_items);
       full_cmd = compile_decode_minbar(full_items, full_descs, "FULL-DENSE", log_fp);
+      if (env_flag("STRATA_HRX_PROFILE_DT", false) && !full_descs.empty()) {
+        std::unordered_map<std::string, std::pair<int, double>> stats;
+        for (size_t i = 0; i < full_descs.size(); ++i) {
+          double rec = 0.0, ex = 0.0;
+          char perr[256] = {};
+          hrx_hal_dispatch_desc_t d = full_descs[i];
+          d.barrier_after = 1;
+          (void)hrx_hal_run_command_buffer(rt, &d, 1, 1, &rec, &ex, perr, sizeof(perr));
+          (void)hrx_hal_run_command_buffer(rt, &d, 1, 1, &rec, &ex, perr, sizeof(perr));
+          auto& st = stats[kernel_sym[full_items[i].kernel]];
+          st.first += 1;
+          st.second += ex;
+        }
+        std::vector<std::pair<std::string, std::pair<int, double>>> rows(stats.begin(), stats.end());
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
+        double tot_us = 0.0;
+        for (const auto& r : rows) tot_us += r.second.second;
+        std::fprintf(stderr, "[PROF-DT] total(serialized)=%.2f ms across %zu dispatches:\n", tot_us / 1000.0, full_descs.size());
+        for (size_t i = 0; i < std::min<size_t>(12, rows.size()); ++i) {
+          const auto& r = rows[i];
+          std::fprintf(stderr, "  %-36s x%3d : %7.2f ms (%6.1f us/op, %4.1f%%)\n",
+                       r.first.c_str(), r.second.first, r.second.second / 1000.0,
+                       r.second.second / r.second.first, tot_us > 0 ? 100.0 * r.second.second / tot_us : 0.0);
+        }
+      }
       return;
     }
 
@@ -5722,8 +5783,11 @@ struct DenseTransformerEngine {
       return nullptr;
     }
     if (tg == 2) return "gemv_gu_act_q4_0_q8_1";
+    if (tg == 10) return "gemv_gu_act_q2_k_q8_1";
     if (tg == 11) return "gemv_gu_act_q3_k_q8_1";
     if (tg == 12) return "gemv_gu_act_q4_k_q8_1";
+    if (tg == 16) return "gemv_gu_act_iq2_xxs_q8_1";
+    if (tg == 17) return "gemv_gu_act_iq2_xs_q8_1";
     if (tg == 20) return "gemv_gu_act_iq4_nl_q8_1";
     if (tg == 21) return "gemv_gu_act_iq3_s_q8_1";
     if (tg == 18) return "gemv_gu_act_iq3_xxs_q8_1";
