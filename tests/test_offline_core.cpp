@@ -436,6 +436,36 @@ static void test_decode_quant_row_f32() {
   std::vector<float> out(256, 0.0f);
   constexpr uint16_t kFp16One = 0x3C00u;
 
+  // Q2_K: d=1.0, dmin=1.0, sc[0]=0x12 (sc=2,m=1), qs[0]=0x03 -> elem0=2*3-1=5.0, elem16=0
+  {
+    std::vector<uint8_t> blk(84, 0);
+    blk[0] = 0x12;
+    blk[16] = 0x03;
+    std::memcpy(blk.data() + 80, &kFp16One, 2);
+    std::memcpy(blk.data() + 82, &kFp16One, 2);
+    assert(!decode_quant_row_f32(10, blk.data(), 83, 256, out.data()));
+    assert(decode_quant_row_f32(10, blk.data(), blk.size(), 256, out.data()));
+    assert(std::abs(out[0] - 5.0f) < 1e-5f);
+    assert(std::abs(out[16] - 0.0f) < 1e-5f);
+  }
+  // IQ2_XXS / IQ2_XS bounds & exact first-grid checks
+  {
+    std::vector<uint8_t> blk(66, 0);
+    std::memcpy(blk.data(), &kFp16One, 2);
+    assert(!decode_quant_row_f32(16, blk.data(), 65, 256, out.data()));
+    assert(decode_quant_row_f32(16, blk.data(), blk.size(), 256, out.data()));
+    float expected0 = 0.125f * (float)(int8_t)(kIq2xxsGridU32[0] & 0xFFu);
+    assert(std::abs(out[0] - expected0) < 1e-5f);
+  }
+  {
+    std::vector<uint8_t> blk(74, 0);
+    std::memcpy(blk.data(), &kFp16One, 2);
+    assert(!decode_quant_row_f32(17, blk.data(), 73, 256, out.data()));
+    assert(decode_quant_row_f32(17, blk.data(), blk.size(), 256, out.data()));
+    float expected0 = 0.125f * (float)(int8_t)(kIq2xsGridU32[0] & 0xFFu);
+    assert(std::abs(out[0] - expected0) < 1e-5f);
+  }
+
   // Q5_K: d=1.0, dmin=0.0, scales[0]=1, qh[0]=1 (+16), ql[0]=3 -> (3+16)*1 = 19.0; out[32] = 0
   {
     std::vector<uint8_t> blk(176, 0);

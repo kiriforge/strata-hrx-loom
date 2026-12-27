@@ -635,6 +635,98 @@ inline bool decode_quant_row_f32(uint32_t type, const uint8_t* src, size_t src_l
     }
     return true;
   }
+  if (type == 10) { // Q2_K (84 B / 256)
+    size_t nblk = cols / 256;
+    for (size_t b = 0; b < nblk; ++b) {
+      const uint8_t* blk = src + b * 84;
+      const uint8_t* sc = blk;
+      const uint8_t* q = blk + 16;
+      uint16_t d_u = 0, dm_u = 0;
+      std::memcpy(&d_u, blk + 80, 2);
+      std::memcpy(&dm_u, blk + 82, 2);
+      float d = dt_fp16_to_f32(d_u);
+      float dm = dt_fp16_to_f32(dm_u);
+      float* y = out + b * 256;
+      int is = 0;
+      for (int n = 0; n < 256; n += 128) {
+        int shift = 0;
+        for (int j = 0; j < 4; ++j) {
+          uint8_t s0 = sc[is++];
+          float dl = d * (float)(s0 & 0xF), ml = dm * (float)(s0 >> 4);
+          for (int l = 0; l < 16; ++l) *y++ = dl * (float)((q[l] >> shift) & 3) - ml;
+          uint8_t s1 = sc[is++];
+          dl = d * (float)(s1 & 0xF); ml = dm * (float)(s1 >> 4);
+          for (int l = 0; l < 16; ++l) *y++ = dl * (float)((q[l + 16] >> shift) & 3) - ml;
+          shift += 2;
+        }
+        q += 32;
+      }
+    }
+    return true;
+  }
+  if (type == 16) { // IQ2_XXS (66 B / 256)
+    size_t nblk = cols / 256;
+    for (size_t b = 0; b < nblk; ++b) {
+      const uint8_t* blk = src + b * 66;
+      uint16_t d_u = 0; std::memcpy(&d_u, blk, 2);
+      float d = dt_fp16_to_f32(d_u);
+      const uint8_t* qs = blk + 2;
+      float* y = out + b * 256;
+      for (int ib32 = 0; ib32 < 8; ++ib32) {
+        uint32_t q_idx = 0, aux = 0;
+        std::memcpy(&q_idx, qs + ib32 * 8, 4);
+        std::memcpy(&aux, qs + ib32 * 8 + 4, 4);
+        float db = d * 0.125f * (float)(2 * (int)(aux >> 28) + 1);
+        for (int l = 0; l < 4; ++l) {
+          uint32_t gi = (q_idx >> (8 * l)) & 0xFFu;
+          uint32_t s7 = (aux >> (7 * l)) & 0x7Fu;
+          uint32_t p = s7 ^ (s7 >> 4); p ^= (p >> 2); p ^= (p >> 1);
+          uint32_t s8 = s7 | ((p & 1u) << 7);
+          for (int k = 0; k < 2; ++k) {
+            uint32_t gw = kIq2xxsGridU32[gi * 2 + k];
+            for (int c = 0; c < 4; ++c) {
+              int8_t v = (int8_t)((gw >> (8 * c)) & 0xFFu);
+              if ((s8 >> (k * 4 + c)) & 1u) v = (int8_t)-v;
+              *y++ = db * (float)v;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
+  if (type == 17) { // IQ2_XS (74 B / 256)
+    size_t nblk = cols / 256;
+    for (size_t b = 0; b < nblk; ++b) {
+      const uint8_t* blk = src + b * 74;
+      uint16_t d_u = 0; std::memcpy(&d_u, blk, 2);
+      float d = dt_fp16_to_f32(d_u);
+      const uint8_t* sc = blk + 66;
+      float* y = out + b * 256;
+      for (int ib32 = 0; ib32 < 8; ++ib32) {
+        float db0 = d * 0.125f * (float)(2 * (int)(sc[ib32] & 0xF) + 1);
+        float db1 = d * 0.125f * (float)(2 * (int)(sc[ib32] >> 4) + 1);
+        for (int l = 0; l < 4; ++l) {
+          uint16_t q = 0;
+          std::memcpy(&q, blk + 2 + (ib32 * 4 + l) * 2, 2);
+          uint32_t gi = q & 511u;
+          uint32_t s7 = q >> 9;
+          uint32_t p = s7 ^ (s7 >> 4); p ^= (p >> 2); p ^= (p >> 1);
+          uint32_t s8 = s7 | ((p & 1u) << 7);
+          float db = (l < 2) ? db0 : db1;
+          for (int k = 0; k < 2; ++k) {
+            uint32_t gw = kIq2xsGridU32[gi * 2 + k];
+            for (int c = 0; c < 4; ++c) {
+              int8_t v = (int8_t)((gw >> (8 * c)) & 0xFFu);
+              if ((s8 >> (k * 4 + c)) & 1u) v = (int8_t)-v;
+              *y++ = db * (float)v;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
   if (type == 14) { // Q6_K (210 B / 256)
     size_t nblk = cols / 256;
     for (size_t b = 0; b < nblk; ++b) {
