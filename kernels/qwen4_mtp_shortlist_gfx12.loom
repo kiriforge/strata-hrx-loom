@@ -1,5 +1,6 @@
 // Qwen4 MTP 1-bit Sign Shortlist Kernels (Lossless 248K Vocab Draft lm_head Acceleration)
 // Ported from 9070XT-Qwen4-35B-A3B-EXL3 src/kernels/mtp_shortlist.hip for HRX-Loom (gfx12 / RDNA4 Wave32).
+// Upstream license: Apache-2.0 (Copyright 2026 hibobmaster); modified for HRX-Loom IR. See THIRD_PARTY_NOTICES.md.
 //
 // Kernels (5 entries, target(@rdna4_w32)):
 //   1. @mtp_sl_wht_quant_x(%x, %xq, %xsum)

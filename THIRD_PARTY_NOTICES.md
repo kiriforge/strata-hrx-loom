@@ -37,5 +37,31 @@ This project interacts with or references the following third-party software and
    SOFTWARE.
    ```
 
-3. **Benchmark reference engines**
+3. **Ported kernel component (`kernels/qwen4_mtp_shortlist_gfx12.loom`)**
+   - `kernels/qwen4_mtp_shortlist_gfx12.loom` is ported to HRX-Loom IR from `src/kernels/mtp_shortlist.hip` in **`hibobmaster/9070XT-Qwen4-35B-A3B-EXL3`** (modified for Loom IR and `gfx12` Wave32 target; no upstream `NOTICE` file).
+   - Upstream: `https://github.com/hibobmaster/9070XT-Qwen4-35B-A3B-EXL3`
+   - License: **`Apache-2.0`** (`Copyright 2026 hibobmaster`).
+
+   ```text
+   Copyright 2026 hibobmaster
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+   ```
+
+4. **Technique references / acknowledgements (reimplemented in Loom IR / C++; no upstream source code bundled)**
+   - **`Chromadera/nib`** (`https://github.com/Chromadera/nib`) — **`Apache-2.0`** (`Copyright 2026 Nib Contributors`). Referenced for per-expert `exp_amax[e]` FP8 MoE scaling and minimum finite `amax` threshold in `kernels/prefill_moe_fp8_iq_gfx12.loom`.
+   - **`yassinsolim/caldera`** (`https://github.com/yassinsolim/caldera`) — **`MIT`** (`Copyright (c) 2026 Jesús Gulfo`). Referenced for direct `E2M1 -> FP8 E4M3` single `v_perm_b32` decode idea in `kernels/prefill_moe_mxfp4_fp8_gfx12.loom`.
+   - **`jarojarojaro-jaro/enigma-labz`** (`https://github.com/jarojarojaro-jaro/enigma-labz`) — **`MIT`** (`Copyright (c) 2026 jarojarojaro-jaro`). Referenced for draft-tree likeliest-first reordering (`dflash_drafter.hpp`) and adjacent-position weight-sharing pair concept (`kernels/moe_experts_t4.loom`).
+
+5. **Benchmark reference engines**
    - `Niko1221/Strata` (MIT) and `RustingStudio/RustingStrata` are referenced only as external comparison baselines and are not bundled here.
