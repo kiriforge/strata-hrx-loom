@@ -2385,23 +2385,43 @@ struct Engine {
       bool shexp_q8 = (wmeta.at(pfx + "ffn_gate_shexp.weight").type == GGML_Q8_0 &&
                        wmeta.at(pfx + "ffn_up_shexp.weight").type == GGML_Q8_0 &&
                        wmeta.at(pfx + "ffn_down_shexp.weight").type == GGML_Q8_0);
-      emit_dense_gemv(list, pfx + "ffn_gate_inp.weight", b_mixed, b_router_logits, b_q8_mixed, true);
-      if (shexp_q8) {
-        auto* k_sh_gu = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_gu_swiglu_q8_dp4a");
-        push(list, k_sh_gu, {weights.at(pfx + "ffn_gate_shexp.weight"),
-                             weights.at(pfx + "ffn_up_shexp.weight"), b_q8_mixed, b_sh_inter});
+      const auto& t_router_w = wmeta.at(pfx + "ffn_gate_inp.weight");
+      const bool use_fused_router = use_fuse_v2 && (t_router_w.type == GGML_F32) && (t_router_w.dims[0] == 2048) &&
+                                    (t_router_w.dims[1] == 256) &&
+                                    (std::getenv("STRATA_HRX_FUSED_ROUTER") && std::string(std::getenv("STRATA_HRX_FUSED_ROUTER")) == "1");
+      if (use_fused_router) {
+        auto* k_fr = get_kernel("qwen4_layer_ops_fast.loom", "", "fused_router_gemv_topk8_shexp_f32");
+        push(list, k_fr, {weights.at(pfx + "ffn_gate_inp.weight"),
+                          weights.at(pfx + "ffn_gate_inp_shexp.weight"),
+                          b_mixed, b_topk_ids, b_topk_w, b_shexp_gate});
+        if (shexp_q8) {
+          auto* k_sh_gu = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_gu_swiglu_q8_dp4a");
+          push(list, k_sh_gu, {weights.at(pfx + "ffn_gate_shexp.weight"),
+                               weights.at(pfx + "ffn_up_shexp.weight"), b_q8_mixed, b_sh_inter});
+        } else {
+          emit_dense_gemv(list, pfx + "ffn_gate_shexp.weight", b_mixed, b_ple_val, b_q8_mixed, true);
+          emit_dense_gemv(list, pfx + "ffn_up_shexp.weight", b_mixed, b_moe_out, b_q8_mixed, true);
+          push(list, get_kernel("qwen4_layer_ops_fast.loom", "", "swiglu_f32_512"), {b_ple_val, b_moe_out, b_sh_inter});
+        }
       } else {
-        emit_dense_gemv(list, pfx + "ffn_gate_shexp.weight", b_mixed, b_ple_val, b_q8_mixed, true);
-        emit_dense_gemv(list, pfx + "ffn_up_shexp.weight", b_mixed, b_moe_out, b_q8_mixed, true);
-        push(list, get_kernel("qwen4_layer_ops_fast.loom", "", "swiglu_f32_512"), {b_ple_val, b_moe_out, b_sh_inter});
+        emit_dense_gemv(list, pfx + "ffn_gate_inp.weight", b_mixed, b_router_logits, b_q8_mixed, true);
+        if (shexp_q8) {
+          auto* k_sh_gu = get_kernel("dense_gemvs_dp4a.loom", "", "fused_shared_gu_swiglu_q8_dp4a");
+          push(list, k_sh_gu, {weights.at(pfx + "ffn_gate_shexp.weight"),
+                               weights.at(pfx + "ffn_up_shexp.weight"), b_q8_mixed, b_sh_inter});
+        } else {
+          emit_dense_gemv(list, pfx + "ffn_gate_shexp.weight", b_mixed, b_ple_val, b_q8_mixed, true);
+          emit_dense_gemv(list, pfx + "ffn_up_shexp.weight", b_mixed, b_moe_out, b_q8_mixed, true);
+          push(list, get_kernel("qwen4_layer_ops_fast.loom", "", "swiglu_f32_512"), {b_ple_val, b_moe_out, b_sh_inter});
+        }
+        const bool use_router_warp = use_fuse_v2 && hrx_hal_runtime_is_gfx12(rt) != 0 &&
+                                     (!std::getenv("STRATA_HRX_ROUTER_WARP") || std::string(std::getenv("STRATA_HRX_ROUTER_WARP")) != "0");
+        auto* k_router = use_router_warp
+                             ? get_kernel("qwen4_layer_ops_fast.loom", "", "router_topk8_shexp_warp_f32")
+                             : get_kernel("qwen4_layer_ops.loom", "", "router_topk8_shexp_f32");
+        push(list, k_router, {b_router_logits, weights.at(pfx + "ffn_gate_inp_shexp.weight"),
+                              b_mixed, b_topk_ids, b_topk_w, b_shexp_gate});
       }
-      const bool use_router_warp = use_fuse_v2 && hrx_hal_runtime_is_gfx12(rt) != 0 &&
-                                   (!std::getenv("STRATA_HRX_ROUTER_WARP") || std::string(std::getenv("STRATA_HRX_ROUTER_WARP")) != "0");
-      auto* k_router = use_router_warp
-                           ? get_kernel("qwen4_layer_ops_fast.loom", "", "router_topk8_shexp_warp_f32")
-                           : get_kernel("qwen4_layer_ops.loom", "", "router_topk8_shexp_f32");
-      push(list, k_router, {b_router_logits, weights.at(pfx + "ffn_gate_inp_shexp.weight"),
-                            b_mixed, b_topk_ids, b_topk_w, b_shexp_gate});
       if (!use_fuse_v2 && shexp_q8) push(list, k_qsh, {b_sh_inter, b_q8_sh});
 
       uint32_t gu_type = wmeta.at(pfx + "ffn_gate_exps.weight").type;
@@ -2663,7 +2683,7 @@ struct Engine {
       if (sym == "gdn_out_norm_gate_q8_1_f32") return {it.bufs[2], it.bufs[3]};
       if (sym.rfind("qsa_prep_rope_kv", 0) == 0) return {it.bufs[7], it.bufs[8], it.bufs[9]};
       if (sym.rfind("qsa_decode_attn_gate_q8_1", 0) == 0) return {it.bufs[5], it.bufs[6]};
-      if (sym == "router_topk8_shexp_f32" || sym == "router_topk8_shexp_warp_f32") return {it.bufs[3], it.bufs[4], it.bufs[5]};
+      if (sym == "router_topk8_shexp_f32" || sym == "router_topk8_shexp_warp_f32" || sym == "fused_router_gemv_topk8_shexp_f32") return {it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym == "argmax_stage1_f32") return {it.bufs[1], it.bufs[2]};
       if (sym == "hc_write_f32") return {it.bufs[0]};
       if (sym == "mtp_eh_norm_per_hc_f32" || sym == "mtp_eh_norm_pooled_f32") return {it.bufs[4], it.bufs[5]};
@@ -2875,7 +2895,7 @@ struct Engine {
       if (sym.find("gdn_out_norm_gate_q8_1") != std::string::npos) return {it.bufs[2], it.bufs[3]};
       if (sym.find("qsa_prep_rope_kv") != std::string::npos) return {it.bufs[7], it.bufs[8], it.bufs[9]};
       if (sym.find("qsa_decode_attn_gate_q8_1") != std::string::npos) return {it.bufs[5], it.bufs[6]};
-      if (sym.find("router_topk8_shexp") != std::string::npos) return {it.bufs[3], it.bufs[4], it.bufs[5]};
+      if (sym.find("router_topk8_shexp") != std::string::npos || sym == "fused_router_gemv_topk8_shexp_f32") return {it.bufs[3], it.bufs[4], it.bufs[5]};
       if (sym.find("argmax_stage1") != std::string::npos) return {it.bufs[1], it.bufs[2]};
       if (sym == "hc_write_f32") return {it.bufs[0]};
       if (sym == "mtp_eh_norm_per_hc_f32" || sym == "mtp_eh_norm_pooled_f32") return {it.bufs[4], it.bufs[5]};

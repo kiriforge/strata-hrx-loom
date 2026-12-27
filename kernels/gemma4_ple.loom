@@ -10,6 +10,7 @@
 
 config.def @ple.n_layer = 35 : index
 config.def @ple.dim = 256 : index
+config.def @ple.embd = 1536 : index
 config.def @ple.max_m = 64 : index
 config.def @ple.wg = 256 : index
 
@@ -252,6 +253,83 @@ kernel.def @pf_ple_gate_act_batch() {
     %gelu = scalar.mulf %hg, %one_p : f32
     %y = scalar.mulf %gelu, %u : f32
     view.store %y, %gv[%t, %i] : f32, view<[%max_m]x[%dim]xf32>
+  }
+  kernel.return
+}
+
+// Fused Gemma 4 PLE input gate GEMV (F32) + gelu_tanh activation + multiply by ple_in[l, r].
+// Matches gemv_f32_vec4(w_inp_gate, x) -> dt_ple_gate_act_f32(ple_gate, ple_in, lidx).
+// Portable across Wave32 (gfx1201, gfx11-generic) and Wave64 (gfx942).
+kernel.def @dt_ple_inp_gate_act_f32() {
+  %u = index.constant 1 : index
+  %dim = config.get @ple.dim : index
+  %wg = config.get @ple.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %spw_m1 = index.sub %spw, %u : index
+  %dp = index.add %dim, %spw_m1 : index
+  %gx = index.div %dp, %spw : index
+  kernel.launch.config workgroups(%gx, %u, %u) workgroup_size(%wg, %u, %u) : index
+} launch(%w_inp_gate: buffer, %x: buffer, %ple_in: buffer, %layer_idx: buffer, %ple_gate: buffer) {
+  %base = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %zero = scalar.constant 0.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %one = scalar.constant 1.0 : f32
+  %k_sqrt_2_pi = scalar.constant 0.7978845608 : f32
+  %k_cubic = scalar.constant 0.044715 : f32
+  %nl = config.get @ple.n_layer : index
+  %dim = config.get @ple.dim : index
+  %embd = config.get @ple.embd : index
+  %wg = config.get @ple.wg : index
+  %sg = target.subgroup.size : index
+  %spw = index.div %wg, %sg : index
+  %step4 = index.mul %sg, %c4 : index
+  %bx = kernel.workgroup.id<x> : index
+  %subg = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %rbase = index.mul %bx, %spw : index
+  %row = index.add %rbase, %subg : index
+  %valid = index.cmp ult, %row, %dim : index
+  %l4 = index.mul %lane, %c4 : index
+  %w_na, %x_na, %p_na, %l_na, %o_na = buffer.assume.noalias %w_inp_gate, %x, %ple_in, %layer_idx, %ple_gate : buffer, buffer, buffer, buffer, buffer
+  %wv = buffer.view %w_na[%base] : buffer -> view<[%dim]x[%embd]xf32>
+  %xv = buffer.view %x_na[%base] : buffer -> view<[%embd]xf32>
+  %pv = buffer.view %p_na[%base] : buffer -> view<[%nl]x[%dim]xf32>
+  %lv = buffer.view %l_na[%base] : buffer -> view<1xi32>
+  %ov = buffer.view %o_na[%base] : buffer -> view<[%dim]xf32>
+  %sum = scf.if %valid -> (f32) {
+    %acc = scf.for %c = [%l4 to %embd step %step4](%a = %zero : f32) -> (f32) {
+      %ww = vector.load %wv[%row, %c] : view<[%dim]x[%embd]xf32> -> vector<4xf32>
+      %xx = vector.load %xv[%c] : view<[%embd]xf32> -> vector<4xf32>
+      %d = vector.dotf %ww, %xx, %a : vector<4xf32>, vector<4xf32>, f32
+      scf.yield %d : f32
+    }
+    scf.yield %acc : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %g = kernel.subgroup.reduce<addf> %sum : f32
+  %is0 = index.cmp eq, %lane, %c0 : index
+  %l_i = view.load %lv[%c0] : view<1xi32> -> i32
+  %l = index.cast %l_i : i32 to index
+  %l_ok = index.cmp ult, %l, %nl : index
+  %st0 = scalar.andi %valid, %is0 : i1
+  %do_st = scalar.andi %st0, %l_ok : i1
+  scf.if %do_st {
+    %u = view.load %pv[%l, %row] : view<[%nl]x[%dim]xf32> -> f32
+    %g2 = scalar.mulf %g, %g : f32
+    %g3 = scalar.mulf %g2, %g : f32
+    %cg3 = scalar.mulf %k_cubic, %g3 : f32
+    %inner = scalar.addf %g, %cg3 : f32
+    %arg = scalar.mulf %k_sqrt_2_pi, %inner : f32
+    %th = func.call @ple_tanh(%arg) : (f32) -> (f32)
+    %one_p = scalar.addf %one, %th : f32
+    %hg = scalar.mulf %half, %g : f32
+    %gelu = scalar.mulf %hg, %one_p : f32
+    %y = scalar.mulf %gelu, %u : f32
+    view.store %y, %ov[%row] : f32, view<[%dim]xf32>
   }
   kernel.return
 }

@@ -89,6 +89,7 @@ struct hrx_hal_runtime_t {
   iree_hal_device_t* device;
   iree_hal_queue_t* dispatch_queue;
   iree_hal_queue_t* transfer_queue;
+  int dispatch_queue_has_transfer;
   iree_hal_physical_device_affinity_t physical_affinity;
   loomc_target_environment_t* target_env;
   loomc_context_t* context;
@@ -212,6 +213,9 @@ int hrx_hal_runtime_create(const char* device_uri,
         iree_all_bits_set(fam->role_flags,
                           IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_DISPATCH)) {
       rt->dispatch_queue = iree_hal_device_queue(rt->device, i, 0);
+      rt->dispatch_queue_has_transfer =
+          iree_all_bits_set(fam->role_flags,
+                            IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_TRANSFER) ? 1 : 0;
       rt->physical_affinity = fam->physical_device_affinity;
     }
     if (iree_all_bits_set(fam->role_flags,
@@ -1489,12 +1493,22 @@ int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
   if (validate_buf_range(read_buffer, 0, read_size, "hrx_hal_cmdbuf_submit_io(read)", err_buf, err_cap) != 0) return -1;
 
   // upload (v1) -> execute (v2) -> download (v3); default (NULL) transfer barriers keep system visibility on both ends.
+  // Use dispatch_queue for per-token synchronous IO when STRATA_HRX_IO_SAME_QUEUE=1 (default) to avoid
+  // 2 cross-queue semaphore handoffs (~0.68 ms/tok on Muse-30B-IQ3_XXS) while keeping transfer_queue distinct for async H2D streaming.
+  static int io_same_queue_cached = -1;
+  if (io_same_queue_cached < 0) {
+    const char* eq = getenv("STRATA_HRX_IO_SAME_QUEUE");
+    io_same_queue_cached = (eq && eq[0] != '\0') ? (atoi(eq) != 0 ? 1 : 0) : 1;
+  }
+  iree_hal_queue_t* io_q = (io_same_queue_cached && rt->dispatch_queue_has_transfer)
+                               ? rt->dispatch_queue
+                               : rt->transfer_queue;
   uint64_t v1 = c->timeline + 1, v2 = c->timeline + 2, v3 = c->timeline + 3;
   iree_hal_semaphore_list_t s1 = {1, &c->sem, &v1}, s2 = {1, &c->sem, &v2}, s3 = {1, &c->sem, &v3};
   uint64_t accepted = c->timeline;
   const char* stage = "io_upload";
   c->io_t0 = now_us();
-  iree_status_t st = iree_hal_queue_transfer(rt->transfer_queue, iree_hal_semaphore_list_empty(), s1, write_count, ops, NULL);
+  iree_status_t st = iree_hal_queue_transfer(io_q, iree_hal_semaphore_list_empty(), s1, write_count, ops, NULL);
   if (iree_status_is_ok(st)) {
     accepted = v1;
     stage = "io_exec";
@@ -1504,7 +1518,7 @@ int hrx_hal_cmdbuf_submit_io(hrx_hal_runtime_t* rt, hrx_hal_cmdbuf_t* c,
   if (iree_status_is_ok(st)) {
     accepted = v2;
     stage = "io_download";
-    st = iree_hal_queue_download_linear(rt->transfer_queue, s2, s3, read_buffer->handle, 0, read_dst, read_size, NULL);
+    st = iree_hal_queue_download_linear(io_q, s2, s3, read_buffer->handle, 0, read_dst, read_size, NULL);
   }
   if (iree_status_is_ok(st)) {
     c->timeline = v3;
