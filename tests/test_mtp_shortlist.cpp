@@ -40,14 +40,15 @@ static void test_bit_packing_exact() {
   std::mt19937 rng(123);
   std::normal_distribution<float> dist(0.0f, 1.0f);
   std::vector<std::vector<float>> w_orig(vocab, std::vector<float>(dim));
+  std::vector<std::vector<float>> w_rot(vocab, std::vector<float>(dim));
   for (uint32_t c = 0; c < vocab; ++c) {
     for (uint32_t d = 0; d < dim; ++d) w_orig[c][d] = dist(rng);
-    std::vector<float> wr = w_orig[c];
-    strata::msl::fwht128_blocks(wr.data(), dim);
+    w_rot[c] = w_orig[c];
+    strata::msl::fwht128_blocks(w_rot[c].data(), dim);
     double abs_sum = 0.0;
-    for (uint32_t d = 0; d < dim; ++d) abs_sum += std::fabs((double)wr[d]);
+    for (uint32_t d = 0; d < dim; ++d) abs_sum += std::fabs((double)w_rot[c][d]);
     idx.row_scale[c] = (float)(abs_sum / (double)dim);
-    strata::msl::pack_signs_col(wr.data(), c, vocab, idx.signs.data());
+    strata::msl::pack_signs_col(w_rot[c].data(), c, vocab, idx.signs.data());
   }
 
   // Test that score matches direct sign dot product identically.
@@ -55,25 +56,31 @@ static void test_bit_packing_exact() {
   for (uint32_t d = 0; d < dim; ++d) x[d] = dist(rng);
   auto scores = strata::msl::ref_score_cols(idx, x.data());
 
-  // Direct calculation without bit packing
+  // Direct calculation without bit packing (same quantization clamping as ref_score_cols)
   std::vector<float> xw = x;
   strata::msl::fwht128_blocks(xw.data(), dim);
   float peak = 0.0f;
   for (uint32_t d = 0; d < dim; ++d) peak = std::max(peak, std::fabs(xw[d]));
-  const float scale = 127.0f / peak;
+  const float scale = 127.0f / std::max(peak, 1.0e-10f);
   std::vector<int8_t> xq(dim);
-  for (uint32_t d = 0; d < dim; ++d) xq[d] = (int8_t)std::clamp((int)std::lround(xw[d] * scale), -127, 127);
+  for (uint32_t d = 0; d < dim; ++d) {
+    const float v = std::isfinite(xw[d]) ? (xw[d] * scale) : 0.0f;
+    xq[d] = (int8_t)std::clamp((int32_t)std::lround(std::clamp(v, -127.0f, 127.0f)), -127, 127);
+  }
 
   float max_err = 0.0f;
   for (uint32_t c = 0; c < vocab; ++c) {
-    std::vector<float> wr = w_orig[c];
-    strata::msl::fwht128_blocks(wr.data(), dim);
+    const auto& wr = w_rot[c];
     int32_t ref_dot = 0;
     for (uint32_t d = 0; d < dim; ++d) ref_dot += (wr[d] >= 0.0f ? 1 : -1) * (int32_t)xq[d];
     float ref_sc = (float)ref_dot * idx.row_scale[c];
-    max_err = std::max(max_err, std::fabs(ref_sc - scores[c]));
+    float err = std::fabs(ref_sc - scores[c]);
+    if (err > max_err) max_err = err;
   }
-  assert(max_err < 1e-4f);
+  if (max_err >= 1e-4f) {
+    std::fprintf(stderr, "FAIL: max_err=%.6e\n", max_err);
+    assert(max_err < 1e-4f);
+  }
 
   // Recall test: pick a random row as x (+ noise), verify top-1 is inside top-8.
   int hit1 = 0, hit8 = 0;
