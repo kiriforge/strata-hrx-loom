@@ -324,7 +324,7 @@ static inline int hrx_kcache_cleanup_stale_tmp(const char* dir) {
   do {
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
     uint64_t mtime_100ns = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)fd.ftLastWriteTime.dwLowDateTime;
-    if (now_100ns > mtime_100ns && (now_100ns - mtime_100ns) < stale_100ns) continue;
+    if (mtime_100ns >= now_100ns || (now_100ns - mtime_100ns) < stale_100ns) continue;
     char full[1100];
     int fn = (dir[dlen - 1] == '\\' || dir[dlen - 1] == '/')
                  ? snprintf(full, sizeof(full), "%s%s", dir, fd.cFileName)
@@ -347,7 +347,7 @@ static inline int hrx_kcache_cleanup_stale_tmp(const char* dir) {
     if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
     struct stat st;
     if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-    if (now_t > 0 && st.st_mtime <= now_t && (now_t - st.st_mtime) < 300) continue;
+    if (now_t > 0 && (st.st_mtime >= now_t || (now_t - st.st_mtime) < 300)) continue;
     if (remove(full) == 0) ++removed;
   }
   closedir(d);

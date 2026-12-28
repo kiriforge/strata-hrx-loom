@@ -2932,9 +2932,17 @@ int main() {
     fs::create_directories(d, ec);
     // Verify stale .tmp cleanup and max-byte LRU pruning (P2-2/3)
     {
-      std::ofstream(d / "stale.hrxkc.123.tmp", std::ios::binary) << "tmp";
+      std::ofstream(d / "fresh.hrxkc.123.tmp", std::ios::binary) << "tmp";
+      HRX_CHECK(hrx_kcache_cleanup_stale_tmp(d.string().c_str()) == 0);
+      HRX_CHECK(fs::exists(d / "fresh.hrxkc.123.tmp"));
+      std::ofstream(d / "stale.hrxkc.456.tmp", std::ios::binary) << "old";
+      fs::last_write_time(d / "stale.hrxkc.456.tmp",
+                          fs::file_time_type::clock::now() - std::chrono::minutes(10), ec);
+      HRX_CHECK(!ec);
       HRX_CHECK(hrx_kcache_cleanup_stale_tmp(d.string().c_str()) == 1);
-      HRX_CHECK(!fs::exists(d / "stale.hrxkc.123.tmp"));
+      HRX_CHECK(!fs::exists(d / "stale.hrxkc.456.tmp"));
+      HRX_CHECK(fs::exists(d / "fresh.hrxkc.123.tmp"));
+      fs::remove(d / "fresh.hrxkc.123.tmp", ec);
       std::ofstream(d / "a.hrxkc", std::ios::binary) << std::string(100, 'a');
       std::ofstream(d / "b.hrxkc", std::ios::binary) << std::string(100, 'b');
       std::ofstream(d / "c.hrxkc", std::ios::binary) << std::string(100, 'c');
