@@ -3,7 +3,7 @@
 All notable changes to Strata HRX-Loom are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.1] - Unreleased
+## [0.3.1] - 2026-12-28
 
 ### Added
 - Per-layer `feed_forward_length` GGUF array metadata (`meta_n_ff_per_layer` / `DenseConfig::layer_n_ff(l)`), enabling real Gemma 4 models with heterogeneous FFN widths (e.g., `gemma-4-E2B-it`: 15 layers `6144`, 20 layers `12288`).
