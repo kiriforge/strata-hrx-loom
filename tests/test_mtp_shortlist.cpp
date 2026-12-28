@@ -69,16 +69,27 @@ static void test_bit_packing_exact() {
   }
 
   float max_err = 0.0f;
+  uint32_t worst_c = 0;
+  float worst_ref = 0.0f, worst_got = 0.0f, worst_sc = 0.0f;
+  int32_t worst_rdot = 0;
   for (uint32_t c = 0; c < vocab; ++c) {
     const auto& wr = w_rot[c];
     int32_t ref_dot = 0;
     for (uint32_t d = 0; d < dim; ++d) ref_dot += (wr[d] >= 0.0f ? 1 : -1) * (int32_t)xq[d];
     float ref_sc = (float)ref_dot * idx.row_scale[c];
     float err = std::fabs(ref_sc - scores[c]);
-    if (err > max_err) max_err = err;
+    if (err > max_err) {
+      max_err = err;
+      worst_c = c;
+      worst_ref = ref_sc;
+      worst_got = scores[c];
+      worst_sc = idx.row_scale[c];
+      worst_rdot = ref_dot;
+    }
   }
   if (max_err >= 1e-4f) {
-    std::fprintf(stderr, "FAIL: max_err=%.6e\n", max_err);
+    std::fprintf(stderr, "FAIL: c=%u max_err=%.6e ref=%.6f got=%.6f row_scale=%.6f ref_dot=%d\n",
+                 worst_c, max_err, worst_ref, worst_got, worst_sc, worst_rdot);
     assert(max_err < 1e-4f);
   }
 
